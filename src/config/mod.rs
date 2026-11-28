@@ -36,6 +36,18 @@ pub const MIN_PITCH_STEP: f32 = 0.01;
 pub const MAX_PITCH_STEP: f32 = 0.50;
 pub const DEFAULT_PITCH_STEP: f32 = 0.05;
 
+/// Default and minimum logical window dimensions persisted across restarts.
+pub const DEFAULT_WINDOW_WIDTH: f32 = 840.0;
+pub const DEFAULT_WINDOW_HEIGHT: f32 = 470.0;
+pub const MIN_WINDOW_WIDTH: f32 = 640.0;
+pub const MIN_WINDOW_HEIGHT: f32 = 420.0;
+const MAX_WINDOW_WIDTH: f32 = 7680.0;
+const MAX_WINDOW_HEIGHT: f32 = 4320.0;
+const MIN_WINDOW_POS_X: f32 = -3840.0;
+const MAX_WINDOW_POS_X: f32 = 7680.0;
+const MIN_WINDOW_POS_Y: f32 = -2160.0;
+const MAX_WINDOW_POS_Y: f32 = 4320.0;
+
 /// Steps playback speed by `delta`, clamped to `[MIN_PLAYBACK_SPEED, MAX_PLAYBACK_SPEED]`
 /// and rounded to 4 decimal places to avoid floating-point drift across repeated presses.
 pub fn step_playback_speed(current: f32, delta: f32) -> f32 {
@@ -438,6 +450,14 @@ pub struct AppConfig {
     pub audio: AudioRoutingConfig,
     pub theme: ThemeConfig,
     pub user_presets: Vec<NamedTheme>,
+    #[serde(default)]
+    pub window_width: Option<f32>,
+    #[serde(default)]
+    pub window_height: Option<f32>,
+    #[serde(default)]
+    pub window_x: Option<f32>,
+    #[serde(default)]
+    pub window_y: Option<f32>,
 }
 
 impl Default for AppConfig {
@@ -453,6 +473,10 @@ impl Default for AppConfig {
             audio: AudioRoutingConfig::default(),
             theme: ThemeConfig::default(),
             user_presets: Vec::new(),
+            window_width: None,
+            window_height: None,
+            window_x: None,
+            window_y: None,
         }
     }
 }
@@ -946,6 +970,71 @@ impl AppConfig {
         {
             self.theme.active_user_preset = None;
         }
+
+        self.window_width = sanitize_window_dim(self.window_width, MIN_WINDOW_WIDTH, MAX_WINDOW_WIDTH);
+        self.window_height =
+            sanitize_window_dim(self.window_height, MIN_WINDOW_HEIGHT, MAX_WINDOW_HEIGHT);
+        self.window_x = sanitize_window_coord(self.window_x, MIN_WINDOW_POS_X, MAX_WINDOW_POS_X);
+        self.window_y = sanitize_window_coord(self.window_y, MIN_WINDOW_POS_Y, MAX_WINDOW_POS_Y);
+    }
+
+    /// Returns initial logical `[width, height]` for `ViewportBuilder::with_inner_size`.
+    pub fn resolved_window_size(&self) -> [f32; 2] {
+        let width = sanitize_window_dim(self.window_width, MIN_WINDOW_WIDTH, MAX_WINDOW_WIDTH)
+            .unwrap_or(DEFAULT_WINDOW_WIDTH);
+        let height = sanitize_window_dim(self.window_height, MIN_WINDOW_HEIGHT, MAX_WINDOW_HEIGHT)
+            .unwrap_or(DEFAULT_WINDOW_HEIGHT);
+        [width, height]
+    }
+
+    /// Returns initial logical `[x, y]` window position if both coordinates are saved and valid.
+    pub fn resolved_window_position(&self) -> Option<[f32; 2]> {
+        let x = sanitize_window_coord(self.window_x, MIN_WINDOW_POS_X, MAX_WINDOW_POS_X)?;
+        let y = sanitize_window_coord(self.window_y, MIN_WINDOW_POS_Y, MAX_WINDOW_POS_Y)?;
+        Some([x, y])
+    }
+
+    /// Records updated logical window size/position and returns `true` when any field changed.
+    pub fn update_window_geometry(
+        &mut self,
+        inner_size: Option<[f32; 2]>,
+        outer_pos: Option<[f32; 2]>,
+    ) -> bool {
+        let mut changed = false;
+
+        if let Some([w, h]) = inner_size
+            && let (Some(cw), Some(ch)) = (
+                sanitize_window_dim(Some(w.round()), MIN_WINDOW_WIDTH, MAX_WINDOW_WIDTH),
+                sanitize_window_dim(Some(h.round()), MIN_WINDOW_HEIGHT, MAX_WINDOW_HEIGHT),
+            )
+        {
+            if self.window_width != Some(cw) {
+                self.window_width = Some(cw);
+                changed = true;
+            }
+            if self.window_height != Some(ch) {
+                self.window_height = Some(ch);
+                changed = true;
+            }
+        }
+
+        if let Some([x, y]) = outer_pos
+            && let (Some(cx), Some(cy)) = (
+                sanitize_window_coord(Some(x.round()), MIN_WINDOW_POS_X, MAX_WINDOW_POS_X),
+                sanitize_window_coord(Some(y.round()), MIN_WINDOW_POS_Y, MAX_WINDOW_POS_Y),
+            )
+        {
+            if self.window_x != Some(cx) {
+                self.window_x = Some(cx);
+                changed = true;
+            }
+            if self.window_y != Some(cy) {
+                self.window_y = Some(cy);
+                changed = true;
+            }
+        }
+
+        changed
     }
 
     /// Returns a human-readable label of any conflicting sound or global shortcut owner for `shortcut`.
@@ -1370,6 +1459,53 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn window_geometry_sanitizes_clamps_and_roundtrips() {
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.resolved_window_size(), [840.0, 470.0]);
+        assert_eq!(cfg.resolved_window_position(), None);
+
+        // Clamp tiny saved sizes up to minimum bounds and preserve valid negative multi-monitor x.
+        cfg.window_width = Some(300.0);
+        cfg.window_height = Some(200.0);
+        cfg.window_x = Some(-1200.0);
+        cfg.window_y = Some(120.0);
+        cfg.sanitize();
+        assert_eq!(cfg.resolved_window_size(), [640.0, 420.0]);
+        assert_eq!(cfg.resolved_window_position(), Some([-1200.0, 120.0]));
+
+        // Reject Windows minimized sentinel (-32000.0) and non-finite inputs.
+        cfg.window_x = Some(-32000.0);
+        cfg.window_y = Some(-32000.0);
+        cfg.window_width = Some(f32::NAN);
+        cfg.sanitize();
+        assert_eq!(cfg.resolved_window_size(), [840.0, 420.0]);
+        assert_eq!(cfg.resolved_window_position(), None);
+
+        assert!(cfg.update_window_geometry(Some([1120.0, 680.0]), Some([140.0, 90.0])));
+        assert!(!cfg.update_window_geometry(Some([1120.0, 680.0]), Some([140.0, 90.0])));
+
+        let dir = std::env::temp_dir().join(format!("wawefx_win_geom_{}", Uuid::new_v4()));
+        let path = dir.join("config.json");
+        cfg.save_to_path(&path).expect("save window geometry");
+        let loaded = AppConfig::load_from_path(&path).expect("load window geometry");
+        assert_eq!(loaded.resolved_window_size(), [1120.0, 680.0]);
+        assert_eq!(loaded.resolved_window_position(), Some([140.0, 90.0]));
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+fn sanitize_window_dim(value: Option<f32>, min: f32, max: f32) -> Option<f32> {
+    value
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|v| v.clamp(min, max))
+}
+
+fn sanitize_window_coord(value: Option<f32>, min: f32, max: f32) -> Option<f32> {
+    value
+        .filter(|v| v.is_finite() && *v >= min && *v <= max)
+        .map(|v| if v == 0.0 { 0.0 } else { v })
 }
 
 pub fn sanitize_filename_stem(stem: &str) -> String {

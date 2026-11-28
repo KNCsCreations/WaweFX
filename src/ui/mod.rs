@@ -26,7 +26,8 @@ pub const LOGO_PNG_BYTES: &[u8] = include_bytes!("../../assets/logo.png");
 use crate::audio::yt_downloader::{self, YoutubeDownloadEvent};
 use crate::audio::{AudioDeviceList, AudioEngine, PREVIEW_SOUND_ID};
 use crate::config::{
-    AppConfig, ShortcutOwner, SoundItem, rgb_to_color32, sanitize_trim_range, step_playback_speed,
+    AppConfig, ShortcutOwner, SoundItem, ThemeConfig, rgb_to_color32, sanitize_trim_range,
+    step_playback_speed,
 };
 use crate::hotkeys::{HotkeyAction, HotkeyService};
 use crate::sync::{DesktopSyncNotice, SyncServerHandle};
@@ -399,6 +400,8 @@ pub struct WaweFxApp {
     pending_video_drops: Vec<PendingVideoDrop>,
     status_toast: Option<(String, Instant)>,
     last_playback_state: (bool, Option<String>),
+    applied_theme: Option<ThemeConfig>,
+    window_geometry_dirty_since: Option<Instant>,
 }
 
 struct PendingVideoDrop {
@@ -440,7 +443,32 @@ impl WaweFxApp {
             pending_video_drops: Vec::new(),
             status_toast: None,
             last_playback_state,
+            applied_theme: None,
+            window_geometry_dirty_since: None,
         }
+    }
+
+    fn capture_window_geometry(&mut self, ctx: &egui::Context) -> bool {
+        let (minimized, maximized, inner_rect, outer_rect) = ctx.input(|i| {
+            let vp = i.viewport();
+            (
+                vp.minimized.unwrap_or(false),
+                vp.maximized.unwrap_or(false),
+                vp.inner_rect,
+                vp.outer_rect,
+            )
+        });
+
+        if !minimized && !maximized {
+            let inner_size = inner_rect.map(|r| [r.width(), r.height()]);
+            let outer_pos = outer_rect.map(|r| [r.min.x, r.min.y]);
+            if self.config.update_window_geometry(inner_size, outer_pos) {
+                self.window_geometry_dirty_since = Some(Instant::now());
+            }
+        }
+
+        self.window_geometry_dirty_since
+            .is_some_and(|since| since.elapsed() >= Duration::from_millis(600))
     }
 
     fn poll_pending_video_drops(&mut self) -> bool {
@@ -668,8 +696,23 @@ fn duplicate_sound_in_config(config: &mut AppConfig, sound_id: &str) -> bool {
 }
 
 impl eframe::App for WaweFxApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        rgb_to_color32(self.config.theme.bg_main).to_normalized_gamma_f32()
+    }
+
+    fn on_exit(&mut self) {
+        if self.window_geometry_dirty_since.take().is_some()
+            && let Err(err) = self.config.save()
+        {
+            tracing::warn!("Failed to save window geometry on exit: {err:#}");
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        modals::apply_theme_visuals(ctx, &self.config.theme);
+        if self.applied_theme.as_ref() != Some(&self.config.theme) {
+            modals::apply_theme_visuals(ctx, &self.config.theme);
+            self.applied_theme = Some(self.config.theme.clone());
+        }
         self.sync.register_egui_ctx(ctx.clone());
         self.thumbnails.poll(ctx);
 
@@ -685,6 +728,10 @@ impl eframe::App for WaweFxApp {
 
         let mut config_dirty = false;
         let mut sync_dirty = false;
+
+        if self.capture_window_geometry(ctx) {
+            config_dirty = true;
+        }
 
         if self.poll_pending_video_drops() {
             config_dirty = true;
@@ -1119,6 +1166,7 @@ impl eframe::App for WaweFxApp {
         }
 
         if config_dirty {
+            self.window_geometry_dirty_since = None;
             self.hotkeys.sync_bindings(&self.config);
             if let Err(err) = self.config.save() {
                 self.last_error = Some(format!("Failed to save config: {err:#}"));
@@ -1152,6 +1200,8 @@ impl eframe::App for WaweFxApp {
             ctx.request_repaint_after(Duration::from_millis(120));
         } else if self.status_toast.is_some() {
             ctx.request_repaint_after(Duration::from_millis(200));
+        } else if self.window_geometry_dirty_since.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(250));
         } else if matches!(self.active_modal, Some(ActiveModal::Alerts)) {
             ctx.request_repaint_after(Duration::from_millis(250));
         }

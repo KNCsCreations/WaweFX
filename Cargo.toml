@@ -4,7 +4,7 @@ version = "1.0.5"
 edition = "2024"
 
 [dependencies]
-eframe = "0.31"
+eframe = { version = "0.31", default-features = false, features = ["accesskit", "default_fonts", "wgpu", "wayland", "x11"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "ico", "bmp", "gif"] }
 rfd = "0.15"
 global-hotkey = "0.7"
