@@ -435,6 +435,14 @@ fn default_true() -> bool {
     true
 }
 
+/// Active desktop workspace mode toggled from the top toolbar.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum AppMode {
+    #[default]
+    Soundboard,
+    DjMode,
+}
+
 /// Root persistent application configuration serialized to `wawefx_config.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -447,6 +455,8 @@ pub struct AppConfig {
     pub pitch_reset_shortcut: Option<String>,
     #[serde(default = "default_true")]
     pub allow_overlap: bool,
+    #[serde(default)]
+    pub active_mode: AppMode,
     pub audio: AudioRoutingConfig,
     pub theme: ThemeConfig,
     pub user_presets: Vec<NamedTheme>,
@@ -470,6 +480,7 @@ impl Default for AppConfig {
             pitch_down_shortcut: None,
             pitch_reset_shortcut: None,
             allow_overlap: true,
+            active_mode: AppMode::Soundboard,
             audio: AudioRoutingConfig::default(),
             theme: ThemeConfig::default(),
             user_presets: Vec::new(),
@@ -1492,6 +1503,21 @@ mod tests {
         let loaded = AppConfig::load_from_path(&path).expect("load window geometry");
         assert_eq!(loaded.resolved_window_size(), [1120.0, 680.0]);
         assert_eq!(loaded.resolved_window_position(), Some([140.0, 90.0]));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn app_mode_defaults_to_soundboard_and_roundtrips() {
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.active_mode, AppMode::Soundboard);
+
+        let dir = std::env::temp_dir().join(format!("wawefx_mode_cfg_{}", Uuid::new_v4()));
+        let path = dir.join("config.json");
+        cfg.active_mode = AppMode::DjMode;
+        cfg.save_to_path(&path).expect("save dj mode config");
+
+        let loaded = AppConfig::load_from_path(&path).expect("load dj mode config");
+        assert_eq!(loaded.active_mode, AppMode::DjMode);
         let _ = fs::remove_dir_all(&dir);
     }
 }

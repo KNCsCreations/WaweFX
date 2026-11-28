@@ -1,3 +1,4 @@
+pub mod dj;
 pub mod grid;
 pub mod modals;
 pub mod toolbar;
@@ -24,10 +25,10 @@ const FALLBACK_GIF_DELAY: Duration = Duration::from_millis(50);
 pub const LOGO_PNG_BYTES: &[u8] = include_bytes!("../../assets/logo.png");
 
 use crate::audio::yt_downloader::{self, YoutubeDownloadEvent};
-use crate::audio::{AudioDeviceList, AudioEngine, PREVIEW_SOUND_ID};
+use crate::audio::{AudioDeviceList, AudioEngine, DeckId, PREVIEW_SOUND_ID};
 use crate::config::{
-    AppConfig, ShortcutOwner, SoundItem, ThemeConfig, rgb_to_color32, sanitize_trim_range,
-    step_playback_speed,
+    AppConfig, AppMode, ShortcutOwner, SoundItem, ThemeConfig, rgb_to_color32,
+    sanitize_trim_range, step_playback_speed,
 };
 use crate::hotkeys::{HotkeyAction, HotkeyService};
 use crate::sync::{DesktopSyncNotice, SyncServerHandle};
@@ -560,6 +561,11 @@ impl WaweFxApp {
         if self.audio.active_sound_id().as_deref() == Some(sound_id) {
             self.audio.stop();
         }
+        for deck in [DeckId::A, DeckId::B] {
+            if self.audio.deck_snapshot(deck).sound_id.as_deref() == Some(sound_id) {
+                self.audio.unload_deck_track(deck);
+            }
+        }
         let removed_assets = self
             .config
             .sounds
@@ -886,22 +892,26 @@ impl eframe::App for WaweFxApp {
             self.active_modal = Some(ActiveModal::Settings);
         }
 
-        // Right-Docked Vertical Pitch / Speed Slider
-        let pitch_changed = egui::SidePanel::right("wawefx_pitch_panel")
-            .resizable(false)
-            .exact_width(44.0)
-            .show_separator_line(false)
-            .frame(egui::Frame::NONE.fill(bg_main))
-            .show(ctx, |ui| {
-                if is_any_modal_open {
-                    ui.disable();
-                }
-                toolbar::render_vertical_pitch_panel(ui, &mut self.config, &self.audio)
-            })
-            .inner;
-        if pitch_changed {
-            config_dirty = true;
-            sync_dirty = true;
+        let is_dj_mode = self.config.active_mode == AppMode::DjMode;
+
+        // Right-Docked Vertical Pitch / Speed Slider (Soundboard mode only)
+        if !is_dj_mode {
+            let pitch_changed = egui::SidePanel::right("wawefx_pitch_panel")
+                .resizable(false)
+                .exact_width(44.0)
+                .show_separator_line(false)
+                .frame(egui::Frame::NONE.fill(bg_main))
+                .show(ctx, |ui| {
+                    if is_any_modal_open {
+                        ui.disable();
+                    }
+                    toolbar::render_vertical_pitch_panel(ui, &mut self.config, &self.audio)
+                })
+                .inner;
+            if pitch_changed {
+                config_dirty = true;
+                sync_dirty = true;
+            }
         }
 
         let accent = rgb_to_color32(self.config.theme.accent_color);
@@ -920,8 +930,9 @@ impl eframe::App for WaweFxApp {
                     || (f.path.is_none() && f.mime.is_empty())
             });
 
-        // Main Soundboard Canvas / Grid (never shifts layout during external file drag-hover)
-        let inner_margin = if self.config.sounds.is_empty() && self.last_error.is_none() {
+        // Main Workspace Canvas (Soundboard Grid or DJ Mode Console)
+        let inner_margin = if !is_dj_mode && self.config.sounds.is_empty() && self.last_error.is_none()
+        {
             0
         } else {
             16
@@ -946,17 +957,46 @@ impl eframe::App for WaweFxApp {
                     ui.add_space(8.0);
                 }
 
-                grid::render_sound_grid(
-                    ui,
-                    &mut self.config,
-                    &self.audio,
-                    &mut self.thumbnails,
-                    hovered_image_drop,
-                    drop_pointer_pos,
-                )
+                if is_dj_mode {
+                    (
+                        grid::GridAction::default(),
+                        dj::render_dj_mode(ui, &self.config, &self.audio, &mut self.thumbnails),
+                    )
+                } else {
+                    (
+                        grid::render_sound_grid(
+                            ui,
+                            &mut self.config,
+                            &self.audio,
+                            &mut self.thumbnails,
+                            hovered_image_drop,
+                            drop_pointer_pos,
+                        ),
+                        dj::DjAction::default(),
+                    )
+                }
             });
         let central_rect = panel_resp.response.rect;
-        let grid_action = panel_resp.inner;
+        let (grid_action, dj_action) = panel_resp.inner;
+
+        if let Some(jingle_id) = dj_action.play_jingle_id {
+            self.play_sound_by_id(&jingle_id);
+            sync_dirty = true;
+        }
+        if let Some((deck, sound_id)) = dj_action.load_deck
+            && let Some(sound) = self.config.sounds.iter().find(|s| s.id == sound_id).cloned()
+        {
+            match self.audio.load_deck_track(deck, &sound) {
+                Ok(()) => self.last_error = None,
+                Err(err) => {
+                    self.last_error = Some(format!(
+                        "Failed to load '{}' onto {}: {err:#}",
+                        sound.title,
+                        deck.label()
+                    ));
+                }
+            }
+        }
 
         if hovered_image_drop {
             self.last_hovered_image_pad_id = grid_action.hovered_image_pad_id.clone();
@@ -1192,7 +1232,7 @@ impl eframe::App for WaweFxApp {
         if !hovered_files.is_empty() {
             ctx.request_repaint();
             ctx.request_repaint_after(Duration::from_millis(16));
-        } else if self.audio.is_playing() {
+        } else if self.audio.is_playing() || self.audio.any_deck_playing() {
             ctx.request_repaint_after(Duration::from_millis(33));
         } else if !self.pending_video_drops.is_empty() {
             ctx.request_repaint_after(Duration::from_millis(50));

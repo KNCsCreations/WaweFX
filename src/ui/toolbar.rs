@@ -4,8 +4,8 @@ use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, Strok
 
 use crate::audio::AudioEngine;
 use crate::config::{
-    AppConfig, MAX_PLAYBACK_SPEED, MAX_STREAM_VOLUME, MIN_PLAYBACK_SPEED, MIN_STREAM_VOLUME,
-    rgb_to_color32,
+    AppConfig, AppMode, MAX_PLAYBACK_SPEED, MAX_STREAM_VOLUME, MIN_PLAYBACK_SPEED,
+    MIN_STREAM_VOLUME, rgb_to_color32,
 };
 use crate::updater::{self, UpdateInfo};
 
@@ -56,6 +56,7 @@ pub fn render_toolbar(
     let y0 = bar_rect.min.y;
     let has_selection = config.selected_sound_id.is_some();
     let is_playing = audio.is_playing();
+    let is_dj_mode = config.active_mode == AppMode::DjMode;
 
     // --- Left Group: Soundboard CRUD (`+`, `-`, `...`) ---
     let add_rect = Rect::from_min_size(Pos2::new(x0 + 10.0, y0 + 10.0), Vec2::splat(25.0));
@@ -105,23 +106,45 @@ pub fn render_toolbar(
         action.edit_selected = true;
     }
 
-    // --- Transport Controls (`Play`, `Stop`, `Overlap`) ---
-    let play_rect = Rect::from_min_size(Pos2::new(x0 + 118.0, y0 + 10.0), Vec2::splat(25.0));
-    let play_fill = if is_playing { accent } else { icon_primary };
-    if paint_circle_icon_button(ui, "tb_play", play_rect, play_fill, bg_toolbar, "Play Selected Sound", |p, c, bg| {
-        p.circle_filled(c, 12.5, play_fill);
-        let pts = vec![
-            Pos2::new(c.x - 3.6, c.y - 5.4),
-            Pos2::new(c.x + 6.0, c.y),
-            Pos2::new(c.x - 3.6, c.y + 5.4),
-        ];
-        p.add(egui::Shape::convex_polygon(pts, bg, Stroke::NONE));
-    }) {
-        action.play_selected = true;
+    // --- Mode Switcher (`Soundboard` | `DJ Mode`) ---
+    let mode_rect = Rect::from_min_size(Pos2::new(x0 + 106.0, y0 + 11.0), Vec2::new(148.0, 23.0));
+    if paint_mode_switcher(
+        ui,
+        mode_rect,
+        &mut config.active_mode,
+        accent,
+        icon_secondary,
+        text_col_or(text_color),
+    ) {
+        action.config_dirty = true;
     }
 
-    let stop_rect = Rect::from_min_size(Pos2::new(x0 + 149.0, y0 + 10.0), Vec2::splat(25.0));
-    if paint_circle_icon_button(ui, "tb_stop", stop_rect, icon_primary, bg_toolbar, "Stop Playback", |p, c, bg| {
+    // --- Transport Controls (`Play`, `Stop`, `Overlap`) ---
+    let mut next_x = mode_rect.max.x + 12.0;
+    if !is_dj_mode {
+        let play_rect = Rect::from_min_size(Pos2::new(next_x, y0 + 10.0), Vec2::splat(25.0));
+        let play_fill = if is_playing { accent } else { icon_primary };
+        if paint_circle_icon_button(ui, "tb_play", play_rect, play_fill, bg_toolbar, "Play Selected Sound", |p, c, bg| {
+            p.circle_filled(c, 12.5, play_fill);
+            let pts = vec![
+                Pos2::new(c.x - 3.6, c.y - 5.4),
+                Pos2::new(c.x + 6.0, c.y),
+                Pos2::new(c.x - 3.6, c.y + 5.4),
+            ];
+            p.add(egui::Shape::convex_polygon(pts, bg, Stroke::NONE));
+        }) {
+            action.play_selected = true;
+        }
+        next_x = play_rect.max.x + 6.0;
+    }
+
+    let stop_rect = Rect::from_min_size(Pos2::new(next_x, y0 + 10.0), Vec2::splat(25.0));
+    let stop_tip = if is_dj_mode {
+        "Stop Jingle Playback"
+    } else {
+        "Stop Playback"
+    };
+    if paint_circle_icon_button(ui, "tb_stop", stop_rect, icon_primary, bg_toolbar, stop_tip, |p, c, bg| {
         p.circle_filled(c, 12.5, icon_primary);
         let sq = Rect::from_center_size(c, Vec2::splat(9.0));
         p.rect_filled(sq, 1.2, bg);
@@ -141,7 +164,7 @@ pub fn render_toolbar(
         text_color,
     );
     let overlap_w = (overlap_galley.size().x + 16.0).max(80.0);
-    let overlap_rect = Rect::from_min_size(Pos2::new(x0 + 184.0, y0 + 11.5), Vec2::new(overlap_w, 22.0));
+    let overlap_rect = Rect::from_min_size(Pos2::new(stop_rect.max.x + 10.0, y0 + 11.5), Vec2::new(overlap_w, 22.0));
     if paint_overlap_toggle_pill(
         ui,
         overlap_rect,
@@ -158,12 +181,12 @@ pub fn render_toolbar(
     }
 
     // --- Right Cluster Anchor ---
-    let right_base = (bar_rect.max.x - 240.0).max(overlap_rect.max.x + 80.0);
+    let right_base = (bar_rect.max.x - 240.0).max(overlap_rect.max.x + 16.0);
 
     // --- Center Horizontal Timeline / Seek Bar (+ optional Update Pill Badge) ---
-    let slider_left = (overlap_rect.max.x + 16.0).min(right_base - 95.0);
+    let slider_left = overlap_rect.max.x + 16.0;
     let badge_right_limit = right_base - 14.0;
-    let mut slider_right = (right_base - 30.0).max(slider_left + 60.0);
+    let mut slider_right = right_base - 24.0;
 
     if let Some(info) = update_info {
         let label = format!("New version available (v{})", info.version);
@@ -175,20 +198,17 @@ pub fn render_toolbar(
             Color32::WHITE
         };
         let galley = ui.painter().layout_no_wrap(label, font.clone(), badge_fg);
-        let max_badge_w = (badge_right_limit - (slider_left + 64.0)).max(0.0);
+        let reserved_slider = if is_dj_mode { 0.0 } else { 64.0 };
+        let max_badge_w = (badge_right_limit - (slider_left + reserved_slider)).max(0.0);
         let desired_w = galley.size().x + 16.0;
-        let badge_w = if desired_w <= max_badge_w {
-            desired_w
-        } else {
-            max_badge_w.min(desired_w)
-        };
+        let badge_w = desired_w.min(max_badge_w);
 
         if badge_w >= 84.0 {
             let badge_rect = Rect::from_min_size(
                 Pos2::new(badge_right_limit - badge_w, y0 + 11.5),
                 Vec2::new(badge_w, 22.0),
             );
-            slider_right = (badge_rect.min.x - 14.0).max(slider_left + 50.0);
+            slider_right = badge_rect.min.x - 14.0;
 
             let badge_resp = ui
                 .interact(badge_rect, ui.id().with("tb_update_badge"), Sense::click())
@@ -236,20 +256,22 @@ pub fn render_toolbar(
         }
     }
 
-    let slider_rect = Rect::from_min_max(
-        Pos2::new(slider_left, y0 + 15.0),
-        Pos2::new(slider_right, y0 + 31.0),
-    );
-    if paint_timeline_seek_bar(
-        ui,
-        slider_rect,
-        audio,
-        config,
-        gauge_color,
-        accent,
-        text_color,
-    ) {
-        action.seeked = true;
+    if !is_dj_mode && slider_right - slider_left >= 44.0 {
+        let slider_rect = Rect::from_min_max(
+            Pos2::new(slider_left, y0 + 15.0),
+            Pos2::new(slider_right, y0 + 31.0),
+        );
+        if paint_timeline_seek_bar(
+            ui,
+            slider_rect,
+            audio,
+            config,
+            gauge_color,
+            accent,
+            text_color,
+        ) {
+            action.seeked = true;
+        }
     }
 
     // --- Left Volume Gauge Knob (Mic Stream Volume) ---
@@ -366,6 +388,125 @@ fn paint_circle_icon_button(
     }
     draw_fn(painter, center, cutout);
     resp.on_hover_text(tooltip).clicked()
+}
+
+fn paint_mode_switcher(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    active_mode: &mut AppMode,
+    accent: Color32,
+    icon_secondary: Color32,
+    text_color: Color32,
+) -> bool {
+    let mut changed = false;
+    let rounding = CornerRadius::same(11);
+    let container_fill = Color32::from_rgba_unmultiplied(
+        icon_secondary.r(),
+        icon_secondary.g(),
+        icon_secondary.b(),
+        24,
+    );
+    let container_stroke = Color32::from_rgba_unmultiplied(
+        icon_secondary.r(),
+        icon_secondary.g(),
+        icon_secondary.b(),
+        90,
+    );
+    ui.painter().rect_filled(rect, rounding, container_fill);
+    ui.painter().rect_stroke(
+        rect,
+        rounding,
+        Stroke::new(1.0_f32, container_stroke),
+        StrokeKind::Inside,
+    );
+
+    let split_x = rect.min.x + rect.width() * 0.54;
+    let sb_rect = Rect::from_min_max(rect.min, Pos2::new(split_x, rect.max.y)).shrink(2.0);
+    let dj_rect = Rect::from_min_max(Pos2::new(split_x, rect.min.y), rect.max).shrink(2.0);
+
+    let sb_resp = ui
+        .interact(sb_rect, ui.id().with("tb_mode_sb"), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("Soundboard Grid Mode");
+    let dj_resp = ui
+        .interact(dj_rect, ui.id().with("tb_mode_dj"), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("Dual-Deck DJ Mode");
+
+    let luma = 0.299 * accent.r() as f32 + 0.587 * accent.g() as f32 + 0.114 * accent.b() as f32;
+    let active_fg = if luma > 175.0 {
+        Color32::from_rgb(0x2B, 0x25, 0x20)
+    } else {
+        Color32::WHITE
+    };
+
+    let draw_seg = |painter: &egui::Painter,
+                    seg_rect: Rect,
+                    label: &str,
+                    is_active: bool,
+                    hovered: bool| {
+        if is_active {
+            let fill = if hovered { brighten_color(accent, 14) } else { accent };
+            painter.rect_filled(seg_rect, CornerRadius::same(9), fill);
+            painter.text(
+                seg_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                label,
+                egui::FontId::proportional(10.5),
+                active_fg,
+            );
+        } else {
+            if hovered {
+                painter.rect_filled(
+                    seg_rect,
+                    CornerRadius::same(9),
+                    Color32::from_rgba_unmultiplied(
+                        icon_secondary.r(),
+                        icon_secondary.g(),
+                        icon_secondary.b(),
+                        28,
+                    ),
+                );
+            }
+            painter.text(
+                seg_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                label,
+                egui::FontId::proportional(10.5),
+                dim_color(text_color, 0.78),
+            );
+        }
+    };
+
+    let p = ui.painter();
+    draw_seg(
+        p,
+        sb_rect,
+        "Soundboard",
+        *active_mode == AppMode::Soundboard,
+        sb_resp.hovered(),
+    );
+    draw_seg(
+        p,
+        dj_rect,
+        "DJ Mode",
+        *active_mode == AppMode::DjMode,
+        dj_resp.hovered(),
+    );
+
+    if sb_resp.clicked() && *active_mode != AppMode::Soundboard {
+        *active_mode = AppMode::Soundboard;
+        changed = true;
+    } else if dj_resp.clicked() && *active_mode != AppMode::DjMode {
+        *active_mode = AppMode::DjMode;
+        changed = true;
+    }
+
+    changed
+}
+
+fn text_col_or(color: Color32) -> Color32 {
+    color
 }
 
 fn paint_overlap_toggle_pill(

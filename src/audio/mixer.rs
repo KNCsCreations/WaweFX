@@ -13,7 +13,8 @@ use cpal::{FromSample, Sample, SampleFormat, SizedSample, Stream, StreamConfig};
 use rodio::Source;
 
 use crate::audio::{
-    ActiveSound, AudioBackend, AudioDeviceList, AudioEngineStatus, DecodedSoundBuffer,
+    ActiveSound, AudioBackend, AudioDeviceList, AudioEngineStatus, DECK_MAX_GAIN, DECK_MIN_GAIN,
+    DeckId, DeckSnapshot, DecodedSoundBuffer, crossfader_gains,
 };
 use crate::config::{
     AudioRoutingConfig, MAX_PLAYBACK_SPEED, MAX_STREAM_VOLUME, MIN_PLAYBACK_SPEED,
@@ -558,8 +559,219 @@ struct SharedMixerState {
     leader_stream: AtomicU8,
     pending_tracks: Mutex<Vec<QueuedTrack>>,
     active_sound_id: RwLock<Option<String>>,
+    crossfader_bits: AtomicU32,
+    decks: [SharedDeckState; 2],
     mic_ring: LockFreeStereoRingBuffer,
     status: RwLock<AudioEngineStatus>,
+}
+
+struct SharedDeckState {
+    loaded_sound: RwLock<Option<ActiveSound>>,
+    load_epoch: AtomicU64,
+    seek_epoch: AtomicU64,
+    seek_target_frame_bits: AtomicU64,
+    pos_frames_bits: AtomicU64,
+    cue_frame_bits: AtomicU64,
+    total_frames: AtomicUsize,
+    loop_start_frame: AtomicUsize,
+    loop_end_frame: AtomicUsize,
+    is_playing: AtomicBool,
+    loop_enabled: AtomicBool,
+    pitch_bits: AtomicU32,
+    gain_bits: AtomicU32,
+    peak_level_bits: AtomicU32,
+}
+
+impl SharedDeckState {
+    fn new() -> Self {
+        Self {
+            loaded_sound: RwLock::new(None),
+            load_epoch: AtomicU64::new(0),
+            seek_epoch: AtomicU64::new(0),
+            seek_target_frame_bits: AtomicU64::new(0.0f64.to_bits()),
+            pos_frames_bits: AtomicU64::new(0.0f64.to_bits()),
+            cue_frame_bits: AtomicU64::new(0.0f64.to_bits()),
+            total_frames: AtomicUsize::new(0),
+            loop_start_frame: AtomicUsize::new(0),
+            loop_end_frame: AtomicUsize::new(0),
+            is_playing: AtomicBool::new(false),
+            loop_enabled: AtomicBool::new(false),
+            pitch_bits: AtomicU32::new(1.0f32.to_bits()),
+            gain_bits: AtomicU32::new(1.0f32.to_bits()),
+            peak_level_bits: AtomicU32::new(0.0f32.to_bits()),
+        }
+    }
+
+    #[inline]
+    fn pitch(&self) -> f32 {
+        f32::from_bits(self.pitch_bits.load(Ordering::Relaxed))
+            .clamp(MIN_PLAYBACK_SPEED, MAX_PLAYBACK_SPEED)
+    }
+
+    #[inline]
+    fn gain(&self) -> f32 {
+        f32::from_bits(self.gain_bits.load(Ordering::Relaxed))
+            .clamp(DECK_MIN_GAIN, DECK_MAX_GAIN)
+    }
+}
+
+struct StreamDeckState {
+    local_load_epoch: u64,
+    local_seek_epoch: u64,
+    sound: Option<ActiveSound>,
+    pos_frames: f64,
+    total_frames: usize,
+    loop_start_frame: usize,
+    loop_end_frame: usize,
+    pitch_smoother: PitchSmoother,
+    reached_end: bool,
+}
+
+impl StreamDeckState {
+    fn new(out_rate: f64) -> Self {
+        Self {
+            local_load_epoch: 0,
+            local_seek_epoch: 0,
+            sound: None,
+            pos_frames: 0.0,
+            total_frames: 0,
+            loop_start_frame: 0,
+            loop_end_frame: 0,
+            pitch_smoother: PitchSmoother::new(1.0, out_rate),
+            reached_end: false,
+        }
+    }
+
+    fn sync_from_shared(&mut self, shared_deck: &SharedDeckState) {
+        let le = shared_deck.load_epoch.load(Ordering::Acquire);
+        if le != self.local_load_epoch
+            && let Ok(guard) = shared_deck.loaded_sound.try_read()
+        {
+            self.sound = guard.clone();
+            if let Some(ref sound) = self.sound {
+                let (trim_s, trim_e) = sound.effective_frame_bounds();
+                self.total_frames = sound.frame_count.min(sound.samples.len() / 2);
+                self.loop_start_frame = trim_s;
+                self.loop_end_frame = trim_e;
+                self.pos_frames = f64::from_bits(shared_deck.pos_frames_bits.load(Ordering::Acquire))
+                    .clamp(0.0, self.total_frames as f64);
+                self.reached_end = false;
+            } else {
+                self.total_frames = 0;
+                self.loop_start_frame = 0;
+                self.loop_end_frame = 0;
+                self.pos_frames = 0.0;
+                self.reached_end = false;
+            }
+            self.local_load_epoch = le;
+            self.local_seek_epoch = shared_deck.seek_epoch.load(Ordering::Acquire);
+        }
+
+        let se = shared_deck.seek_epoch.load(Ordering::Acquire);
+        if se != self.local_seek_epoch {
+            let max_frame = self.total_frames.saturating_sub(1) as f64;
+            let target = f64::from_bits(shared_deck.seek_target_frame_bits.load(Ordering::Acquire));
+            self.pos_frames = target.clamp(0.0, max_frame);
+            self.reached_end = false;
+            self.local_seek_epoch = se;
+        }
+    }
+
+    #[inline]
+    fn next_frame(
+        &mut self,
+        base_rate_step: f64,
+        is_playing: bool,
+        loop_enabled: bool,
+        deck_gain: f32,
+        xfade_gain: f32,
+        stream_gain_scale: f32,
+    ) -> ((f32, f32), f32) {
+        let Some(ref sound) = self.sound else {
+            return ((0.0, 0.0), 0.0);
+        };
+        if !is_playing || self.reached_end || self.total_frames == 0 {
+            return ((0.0, 0.0), 0.0);
+        }
+
+        let step = self.pitch_smoother.next_speed() * base_rate_step;
+        if loop_enabled && self.loop_end_frame > self.loop_start_frame {
+            let start = self.loop_start_frame as f64;
+            let end = self.loop_end_frame as f64;
+            let span = (end - start).max(1.0);
+            if self.pos_frames < start || self.pos_frames >= end {
+                self.pos_frames = start + (self.pos_frames - start).rem_euclid(span);
+            }
+            if let Some((l, r)) = sample_stereo_linear_bounded(
+                &sound.samples,
+                self.pos_frames,
+                self.loop_end_frame,
+            ) {
+                let ch_gain = deck_gain * sound.volume_trim;
+                let out_scale = ch_gain * xfade_gain * stream_gain_scale;
+                let meter = l.abs().max(r.abs()) * ch_gain;
+                self.pos_frames += step;
+                if self.pos_frames >= end {
+                    self.pos_frames = start + (self.pos_frames - start).rem_euclid(span);
+                }
+                return ((l * out_scale, r * out_scale), meter);
+            }
+            return ((0.0, 0.0), 0.0);
+        }
+
+        if let Some((l, r)) =
+            sample_stereo_linear_bounded(&sound.samples, self.pos_frames, self.total_frames)
+        {
+            let ch_gain = deck_gain * sound.volume_trim;
+            let out_scale = ch_gain * xfade_gain * stream_gain_scale;
+            let meter = l.abs().max(r.abs()) * ch_gain;
+            self.pos_frames += step;
+            if self.pos_frames >= self.total_frames as f64 {
+                self.reached_end = true;
+            }
+            ((l * out_scale, r * out_scale), meter)
+        } else {
+            self.reached_end = true;
+            ((0.0, 0.0), 0.0)
+        }
+    }
+
+    fn publish_leader_state(
+        &self,
+        shared_deck: &SharedDeckState,
+        buffer_peak: f32,
+        is_playing: bool,
+    ) {
+        let prev_peak = f32::from_bits(shared_deck.peak_level_bits.load(Ordering::Relaxed));
+        let next_peak = if !is_playing || self.sound.is_none() {
+            let decayed = prev_peak * 0.72;
+            if decayed < 1e-4 { 0.0 } else { decayed }
+        } else if buffer_peak >= prev_peak {
+            buffer_peak.clamp(0.0, DECK_MAX_GAIN)
+        } else {
+            (prev_peak * 0.85).max(buffer_peak).clamp(0.0, DECK_MAX_GAIN)
+        };
+        shared_deck
+            .peak_level_bits
+            .store(next_peak.to_bits(), Ordering::Relaxed);
+
+        let same_epoch = shared_deck.load_epoch.load(Ordering::Acquire) == self.local_load_epoch
+            && shared_deck.seek_epoch.load(Ordering::Acquire) == self.local_seek_epoch;
+        if !same_epoch || !is_playing {
+            return;
+        }
+
+        if self.reached_end {
+            shared_deck.is_playing.store(false, Ordering::Release);
+            shared_deck
+                .pos_frames_bits
+                .store((self.total_frames as f64).to_bits(), Ordering::Release);
+        } else {
+            shared_deck
+                .pos_frames_bits
+                .store(self.pos_frames.clamp(0.0, self.total_frames as f64).to_bits(), Ordering::Release);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -742,6 +954,8 @@ impl SharedMixerState {
             leader_stream: AtomicU8::new(LEADER_FALLBACK),
             pending_tracks: Mutex::new(Vec::new()),
             active_sound_id: RwLock::new(None),
+            crossfader_bits: AtomicU32::new(0.0f32.to_bits()),
+            decks: [SharedDeckState::new(), SharedDeckState::new()],
             mic_ring: LockFreeStereoRingBuffer::new(),
             status: RwLock::new(AudioEngineStatus {
                 backend_name: "Software Mixer + Loopback",
@@ -771,6 +985,17 @@ impl SharedMixerState {
     #[inline]
     fn headphones_volume(&self) -> f32 {
         f32::from_bits(self.headphones_volume_bits.load(Ordering::Relaxed))
+    }
+
+    #[inline]
+    fn crossfader(&self) -> f32 {
+        f32::from_bits(self.crossfader_bits.load(Ordering::Relaxed)).clamp(-1.0, 1.0)
+    }
+
+    #[inline]
+    fn any_deck_playing(&self) -> bool {
+        self.decks[0].is_playing.load(Ordering::Acquire)
+            || self.decks[1].is_playing.load(Ordering::Acquire)
     }
 }
 
@@ -1066,6 +1291,235 @@ impl AudioBackend for SoftwareMixerBackend {
     fn available_devices(&self) -> AudioDeviceList {
         enumerate_cpal_devices()
     }
+
+    fn deck_load(&self, deck: DeckId, sound: ActiveSound) {
+        let state = &self.shared.decks[deck.index()];
+        let (trim_s, trim_e) = sound.effective_frame_bounds();
+        let total = sound.frame_count.min(sound.samples.len() / 2);
+
+        state.is_playing.store(false, Ordering::Release);
+        state.total_frames.store(total, Ordering::Release);
+        state.loop_start_frame.store(trim_s, Ordering::Release);
+        state.loop_end_frame.store(trim_e, Ordering::Release);
+        let init_frame = trim_s as f64;
+        state
+            .pos_frames_bits
+            .store(init_frame.to_bits(), Ordering::Release);
+        state
+            .cue_frame_bits
+            .store(init_frame.to_bits(), Ordering::Release);
+        state
+            .seek_target_frame_bits
+            .store(init_frame.to_bits(), Ordering::Release);
+        state
+            .peak_level_bits
+            .store(0.0f32.to_bits(), Ordering::Release);
+
+        if let Ok(mut guard) = state.loaded_sound.write() {
+            *guard = Some(sound);
+        }
+        state.load_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn deck_unload(&self, deck: DeckId) {
+        let state = &self.shared.decks[deck.index()];
+        state.is_playing.store(false, Ordering::Release);
+        state.total_frames.store(0, Ordering::Release);
+        state.loop_start_frame.store(0, Ordering::Release);
+        state.loop_end_frame.store(0, Ordering::Release);
+        state
+            .pos_frames_bits
+            .store(0.0f64.to_bits(), Ordering::Release);
+        state
+            .cue_frame_bits
+            .store(0.0f64.to_bits(), Ordering::Release);
+        state
+            .seek_target_frame_bits
+            .store(0.0f64.to_bits(), Ordering::Release);
+        state
+            .peak_level_bits
+            .store(0.0f32.to_bits(), Ordering::Release);
+        if let Ok(mut guard) = state.loaded_sound.write() {
+            *guard = None;
+        }
+        state.load_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn deck_play_pause(&self, deck: DeckId) {
+        let state = &self.shared.decks[deck.index()];
+        let total = state.total_frames.load(Ordering::Acquire);
+        if total == 0 {
+            return;
+        }
+        let currently_playing = state.is_playing.load(Ordering::Acquire);
+        if currently_playing {
+            state.is_playing.store(false, Ordering::Release);
+            return;
+        }
+
+        let cur = f64::from_bits(state.pos_frames_bits.load(Ordering::Acquire));
+        if cur >= (total.saturating_sub(1)) as f64 {
+            let restart_frame = if state.loop_enabled.load(Ordering::Acquire) {
+                state.loop_start_frame.load(Ordering::Acquire) as f64
+            } else {
+                0.0
+            };
+            state
+                .seek_target_frame_bits
+                .store(restart_frame.to_bits(), Ordering::Release);
+            state
+                .pos_frames_bits
+                .store(restart_frame.to_bits(), Ordering::Release);
+            state.seek_epoch.fetch_add(1, Ordering::AcqRel);
+        }
+        state.is_playing.store(true, Ordering::Release);
+    }
+
+    fn deck_stop(&self, deck: DeckId) {
+        let state = &self.shared.decks[deck.index()];
+        state.is_playing.store(false, Ordering::Release);
+        let cue = f64::from_bits(state.cue_frame_bits.load(Ordering::Acquire));
+        let total = state.total_frames.load(Ordering::Acquire);
+        let clamped = cue.clamp(0.0, total.saturating_sub(1) as f64);
+        state
+            .seek_target_frame_bits
+            .store(clamped.to_bits(), Ordering::Release);
+        state
+            .pos_frames_bits
+            .store(clamped.to_bits(), Ordering::Release);
+        state
+            .peak_level_bits
+            .store(0.0f32.to_bits(), Ordering::Release);
+        state.seek_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn deck_seek(&self, deck: DeckId, seconds: f32) {
+        let state = &self.shared.decks[deck.index()];
+        let total = state.total_frames.load(Ordering::Acquire);
+        if total == 0 {
+            return;
+        }
+        let max_frame = total.saturating_sub(1) as f64;
+        let target = (seconds.max(0.0) as f64 * TARGET_SAMPLE_RATE as f64).clamp(0.0, max_frame);
+        state
+            .seek_target_frame_bits
+            .store(target.to_bits(), Ordering::Release);
+        state
+            .pos_frames_bits
+            .store(target.to_bits(), Ordering::Release);
+        state.seek_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn deck_set_cue_point(&self, deck: DeckId) {
+        let state = &self.shared.decks[deck.index()];
+        let total = state.total_frames.load(Ordering::Acquire);
+        if total == 0 {
+            return;
+        }
+        let cur = f64::from_bits(state.pos_frames_bits.load(Ordering::Acquire))
+            .clamp(0.0, total.saturating_sub(1) as f64);
+        state
+            .cue_frame_bits
+            .store(cur.to_bits(), Ordering::Release);
+    }
+
+    fn deck_jump_to_cue(&self, deck: DeckId) {
+        let state = &self.shared.decks[deck.index()];
+        let total = state.total_frames.load(Ordering::Acquire);
+        if total == 0 {
+            return;
+        }
+        let cue = f64::from_bits(state.cue_frame_bits.load(Ordering::Acquire))
+            .clamp(0.0, total.saturating_sub(1) as f64);
+        state
+            .seek_target_frame_bits
+            .store(cue.to_bits(), Ordering::Release);
+        state
+            .pos_frames_bits
+            .store(cue.to_bits(), Ordering::Release);
+        state.seek_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn deck_toggle_loop(&self, deck: DeckId) {
+        let state = &self.shared.decks[deck.index()];
+        let prev = state.loop_enabled.load(Ordering::Acquire);
+        let next = !prev;
+        state.loop_enabled.store(next, Ordering::Release);
+        if next {
+            let ls = state.loop_start_frame.load(Ordering::Acquire) as f64;
+            let le = state.loop_end_frame.load(Ordering::Acquire) as f64;
+            let cur = f64::from_bits(state.pos_frames_bits.load(Ordering::Acquire));
+            if le > ls && (cur < ls || cur >= le) {
+                state
+                    .seek_target_frame_bits
+                    .store(ls.to_bits(), Ordering::Release);
+                state
+                    .pos_frames_bits
+                    .store(ls.to_bits(), Ordering::Release);
+                state.seek_epoch.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+    }
+
+    fn deck_set_pitch(&self, deck: DeckId, pitch: f32) {
+        let clamped = pitch.clamp(MIN_PLAYBACK_SPEED, MAX_PLAYBACK_SPEED);
+        self.shared.decks[deck.index()]
+            .pitch_bits
+            .store(clamped.to_bits(), Ordering::Relaxed);
+    }
+
+    fn deck_set_gain(&self, deck: DeckId, gain: f32) {
+        let clamped = gain.clamp(DECK_MIN_GAIN, DECK_MAX_GAIN);
+        self.shared.decks[deck.index()]
+            .gain_bits
+            .store(clamped.to_bits(), Ordering::Relaxed);
+    }
+
+    fn deck_snapshot(&self, deck: DeckId) -> DeckSnapshot {
+        let state = &self.shared.decks[deck.index()];
+        let sr = TARGET_SAMPLE_RATE as f64;
+        let (sound_id, title) = state
+            .loaded_sound
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().map(|s| (Some(s.id.clone()), Some(s.title.clone()))))
+            .unwrap_or((None, None));
+        let total = state.total_frames.load(Ordering::Acquire);
+        let ls = state.loop_start_frame.load(Ordering::Acquire);
+        let le = state.loop_end_frame.load(Ordering::Acquire);
+        let pos_frames = f64::from_bits(state.pos_frames_bits.load(Ordering::Acquire));
+        let cue_frames = f64::from_bits(state.cue_frame_bits.load(Ordering::Acquire));
+
+        DeckSnapshot {
+            sound_id,
+            title,
+            duration_secs: (total as f64 / sr) as f32,
+            position_secs: (pos_frames / sr) as f32,
+            cue_secs: (cue_frames / sr) as f32,
+            trim_start_secs: (ls as f64 / sr) as f32,
+            trim_end_secs: (le as f64 / sr) as f32,
+            is_playing: state.is_playing.load(Ordering::Acquire),
+            loop_enabled: state.loop_enabled.load(Ordering::Acquire),
+            pitch: state.pitch(),
+            gain: state.gain(),
+            peak_level: f32::from_bits(state.peak_level_bits.load(Ordering::Relaxed)),
+        }
+    }
+
+    fn set_crossfader(&self, value: f32) {
+        let clamped = value.clamp(-1.0, 1.0);
+        self.shared
+            .crossfader_bits
+            .store(clamped.to_bits(), Ordering::Relaxed);
+    }
+
+    fn crossfader(&self) -> f32 {
+        self.shared.crossfader()
+    }
+
+    fn any_deck_playing(&self) -> bool {
+        self.shared.any_deck_playing()
+    }
 }
 
 fn device_display_name(dev: &cpal::Device) -> Option<String> {
@@ -1118,7 +1572,7 @@ fn audio_manager_loop(
 
     loop {
         let timeout = if shared.leader_stream.load(Ordering::Acquire) == LEADER_FALLBACK
-            && shared.is_playing.load(Ordering::Acquire)
+            && (shared.is_playing.load(Ordering::Acquire) || shared.any_deck_playing())
         {
             Duration::from_millis(16)
         } else {
@@ -1166,12 +1620,50 @@ fn audio_manager_loop(
             last_fps_tick = now;
         }
 
-        if shared.leader_stream.load(Ordering::Acquire) == LEADER_FALLBACK
-            && shared.is_playing.load(Ordering::Acquire)
-            && !shared.scrub_paused.load(Ordering::Acquire)
-        {
-            advance_fallback_clock(&shared, dt);
+        if shared.leader_stream.load(Ordering::Acquire) == LEADER_FALLBACK {
+            if shared.is_playing.load(Ordering::Acquire)
+                && !shared.scrub_paused.load(Ordering::Acquire)
+            {
+                advance_fallback_clock(&shared, dt);
+            }
+            for deck in &shared.decks {
+                if deck.is_playing.load(Ordering::Acquire) {
+                    advance_deck_fallback_clock(deck, dt);
+                }
+            }
         }
+    }
+}
+
+fn advance_deck_fallback_clock(deck: &SharedDeckState, dt_secs: f64) {
+    let total = deck.total_frames.load(Ordering::Acquire);
+    if total == 0 {
+        deck.is_playing.store(false, Ordering::Release);
+        return;
+    }
+
+    let speed = deck.pitch() as f64;
+    let cur = f64::from_bits(deck.pos_frames_bits.load(Ordering::Acquire));
+    let next = cur + dt_secs * TARGET_SAMPLE_RATE as f64 * speed;
+    let loop_enabled = deck.loop_enabled.load(Ordering::Acquire);
+    if loop_enabled {
+        let ls = deck.loop_start_frame.load(Ordering::Acquire) as f64;
+        let le = deck.loop_end_frame.load(Ordering::Acquire) as f64;
+        if le > ls {
+            let wrapped = ls + (next - ls).rem_euclid(le - ls);
+            deck.pos_frames_bits
+                .store(wrapped.to_bits(), Ordering::Release);
+            return;
+        }
+    }
+
+    if next >= total as f64 {
+        deck.is_playing.store(false, Ordering::Release);
+        deck.pos_frames_bits
+            .store((total as f64).to_bits(), Ordering::Release);
+    } else {
+        deck.pos_frames_bits
+            .store(next.to_bits(), Ordering::Release);
     }
 }
 
@@ -1542,6 +2034,10 @@ where
     let role_leader_id = role.leader_id();
 
     let mut track_state = StreamTrackState::default();
+    let mut deck_states = [
+        StreamDeckState::new(out_rate),
+        StreamDeckState::new(out_rate),
+    ];
 
     let mut mic_resampler = MicPassthroughResampler::new();
     let mut pitch_smoother = PitchSmoother::new(shared.speed() as f64, out_rate);
@@ -1550,10 +2046,28 @@ where
         .build_output_stream(
             *config,
             move |output: &mut [T], _| {
-                // 1. Synchronize active soundboard voices (stop epoch, newly triggered sounds, seek).
+                // 1. Synchronize active soundboard voices & dual DJ decks.
                 track_state.sync_from_shared(&shared);
                 let had_tracks_before_buffer = !track_state.local_tracks.is_empty();
                 let before_primary_id = track_state.local_tracks.last().map(|t| t.instance_id);
+
+                let mut deck_playing = [false; 2];
+                let mut deck_loop = [false; 2];
+                let mut deck_gain = [1.0f32; 2];
+                for i in 0..2 {
+                    deck_states[i].sync_from_shared(&shared.decks[i]);
+                    deck_playing[i] = shared.decks[i].is_playing.load(Ordering::Acquire);
+                    deck_loop[i] = shared.decks[i].loop_enabled.load(Ordering::Acquire);
+                    deck_gain[i] = shared.decks[i].gain();
+                    let target_pitch = shared.decks[i].pitch() as f64;
+                    if !deck_playing[i] || deck_states[i].sound.is_none() {
+                        deck_states[i].pitch_smoother.snap_to(target_pitch);
+                    } else {
+                        deck_states[i].pitch_smoother.set_target(target_pitch);
+                    }
+                }
+                let (xfade_a, xfade_b) = crossfader_gains(shared.crossfader());
+                let deck_xfade = [xfade_a, xfade_b];
 
                 let playing_flag = shared.is_playing.load(Ordering::Acquire)
                     && !shared.scrub_paused.load(Ordering::Acquire);
@@ -1595,6 +2109,7 @@ where
                 }
 
                 let gain_scale = if stream_enabled { stream_vol } else { 0.0 };
+                let mut deck_buf_peaks = [0.0f32; 2];
 
                 for out_frame in output.chunks_exact_mut(out_channels) {
                     let (sound_l, sound_r) =
@@ -1605,16 +2120,39 @@ where
                             (0.0, 0.0)
                         };
 
+                    let ((da_l, da_r), peak_a) = deck_states[0].next_frame(
+                        base_rate_step,
+                        deck_playing[0],
+                        deck_loop[0],
+                        deck_gain[0],
+                        deck_xfade[0],
+                        gain_scale,
+                    );
+                    let ((db_l, db_r), peak_b) = deck_states[1].next_frame(
+                        base_rate_step,
+                        deck_playing[1],
+                        deck_loop[1],
+                        deck_gain[1],
+                        deck_xfade[1],
+                        gain_scale,
+                    );
+                    if peak_a > deck_buf_peaks[0] {
+                        deck_buf_peaks[0] = peak_a;
+                    }
+                    if peak_b > deck_buf_peaks[1] {
+                        deck_buf_peaks[1] = peak_b;
+                    }
+
                     // Physical mic passthrough runs strictly at 1.0x (`mic_rate / out_rate`),
-                    // completely isolated from soundboard `speed`.
+                    // completely isolated from soundboard/deck pitch controls.
                     let (mic_l, mic_r) = if passthrough_active {
                         mic_resampler.next_stereo_frame(&shared.mic_ring, mic_rate, out_rate)
                     } else {
                         (0.0, 0.0)
                     };
 
-                    let mix_l = soft_clip(mic_l + sound_l);
-                    let mix_r = soft_clip(mic_r + sound_r);
+                    let mix_l = soft_clip(mic_l + sound_l + da_l + db_l);
+                    let mix_r = soft_clip(mic_r + sound_r + da_r + db_r);
 
                     if out_channels == 1 {
                         let mono = 0.5 * (mix_l + mix_r);
@@ -1634,6 +2172,15 @@ where
                     had_tracks_before_buffer,
                     before_primary_id,
                 );
+                if is_leader {
+                    for i in 0..2 {
+                        deck_states[i].publish_leader_state(
+                            &shared.decks[i],
+                            deck_buf_peaks[i],
+                            deck_playing[i],
+                        );
+                    }
+                }
             },
             |err| {
                 tracing::warn!("Audio output stream error: {err}");
@@ -2090,6 +2637,88 @@ mod tests {
             (seeked_l - 0.35).abs() < 0.02,
             "expected seek inside [2,6) around 0.35, got {seeked_l}"
         );
+    }
+
+    #[test]
+    fn equal_power_crossfader_curve_preserves_center_loudness() {
+        let (a_left, b_left) = crossfader_gains(-1.0);
+        assert!((a_left - 1.0).abs() < 1e-5);
+        assert!(b_left.abs() < 1e-5);
+
+        let (a_mid, b_mid) = crossfader_gains(0.0);
+        let expected_mid = std::f32::consts::FRAC_1_SQRT_2;
+        assert!((a_mid - expected_mid).abs() < 1e-5);
+        assert!((b_mid - expected_mid).abs() < 1e-5);
+        // Constant power: a^2 + b^2 == 1.0 (never dips 3 dB like linear fade)
+        assert!((a_mid * a_mid + b_mid * b_mid - 1.0).abs() < 1e-5);
+
+        let (a_right, b_right) = crossfader_gains(1.0);
+        assert!(a_right.abs() < 1e-5);
+        assert!((b_right - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn dual_decks_mix_independently_with_loop_cue_pitch_and_crossfader() {
+        let backend = SoftwareMixerBackend::new_headless(&AudioRoutingConfig::default());
+        let shared = backend.shared_state();
+
+        let make_const_sound = |id: &str, val: f32, frames: usize, trim_s: usize, trim_e: usize| {
+            let samples = vec![val; frames * 2];
+            Arc::new(ActiveSoundData {
+                id: id.to_string(),
+                title: id.to_string(),
+                samples: Arc::new(samples),
+                frame_count: frames,
+                trim_start_frame: trim_s,
+                trim_end_frame: trim_e,
+                volume_trim: 1.0,
+            })
+        };
+
+        // Deck A has 8 frames at 0.4, loop bounds [2, 5). Deck B has 8 frames at 0.2.
+        backend.deck_load(DeckId::A, make_const_sound("a", 0.4, 8, 2, 5));
+        backend.deck_load(DeckId::B, make_const_sound("b", 0.2, 8, 0, 8));
+
+        backend.deck_set_gain(DeckId::A, 1.0);
+        backend.deck_set_gain(DeckId::B, 0.5);
+        backend.deck_set_pitch(DeckId::A, 1.0);
+        backend.deck_set_pitch(DeckId::B, 1.5);
+        backend.deck_toggle_loop(DeckId::A);
+        backend.deck_play_pause(DeckId::A);
+        backend.deck_play_pause(DeckId::B);
+
+        let mut deck_a = StreamDeckState::new(TARGET_SAMPLE_RATE as f64);
+        let mut deck_b = StreamDeckState::new(TARGET_SAMPLE_RATE as f64);
+        deck_a.sync_from_shared(&shared.decks[DeckId::A.index()]);
+        deck_b.sync_from_shared(&shared.decks[DeckId::B.index()]);
+        deck_a.pitch_smoother.snap_to(1.0);
+        deck_b.pitch_smoother.snap_to(1.5);
+
+        // Full left crossfader: only Deck A sounds.
+        backend.set_crossfader(-1.0);
+        let (xa, xb) = crossfader_gains(backend.crossfader());
+        let ((la, _), peak_a) = deck_a.next_frame(1.0, true, true, 1.0, xa, 1.0);
+        let ((lb, _), _) = deck_b.next_frame(1.0, true, false, 0.5, xb, 1.0);
+        assert!((la + lb - 0.4).abs() < 1e-5);
+        assert!((peak_a - 0.4).abs() < 1e-5);
+
+        // Advance Deck A past loop_end_frame=5 to verify wrap into [2, 5).
+        for _ in 0..6 {
+            let _ = deck_a.next_frame(1.0, true, true, 1.0, 1.0, 1.0);
+        }
+        assert!(!deck_a.reached_end);
+        assert!(deck_a.pos_frames >= 2.0 && deck_a.pos_frames < 5.0);
+
+        // Cue point seek & stop behavior.
+        backend.deck_seek(DeckId::A, 3.0 / TARGET_SAMPLE_RATE as f32);
+        backend.deck_set_cue_point(DeckId::A);
+        backend.deck_seek(DeckId::A, 6.0 / TARGET_SAMPLE_RATE as f32);
+        backend.deck_jump_to_cue(DeckId::A);
+        deck_a.sync_from_shared(&shared.decks[DeckId::A.index()]);
+        assert!((deck_a.pos_frames - 3.0).abs() < 0.01);
+
+        backend.deck_stop(DeckId::A);
+        assert!(!backend.deck_snapshot(DeckId::A).is_playing);
     }
 }
 

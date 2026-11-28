@@ -13,6 +13,76 @@ use crate::config::{AppConfig, AudioRoutingConfig, SoundItem, sanitize_trim_rang
 /// Special sound ID used while auditioning trimmed slices inside the sound editor modal.
 pub const PREVIEW_SOUND_ID: &str = "__wawefx_trim_preview__";
 
+/// Allowed per-deck gain range (`0.0` muted to `1.5` boost) in DJ Mode.
+pub const DECK_MIN_GAIN: f32 = 0.0;
+pub const DECK_MAX_GAIN: f32 = 1.5;
+
+/// Identifies one of the two independent DJ Mode playback decks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DeckId {
+    A = 0,
+    B = 1,
+}
+
+impl DeckId {
+    /// Zero-based deck array index (`0` for Deck A, `1` for Deck B).
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    /// Display label (`Deck A` or `Deck B`).
+    pub const fn label(self) -> &'static str {
+        match self {
+            DeckId::A => "Deck A",
+            DeckId::B => "Deck B",
+        }
+    }
+}
+
+/// Computes equal-power cosine/sine `(deck_a_gain, deck_b_gain)` weights from crossfader position
+/// in `[-1.0, +1.0]` (`-1.0` = full Deck A, `0.0` = equal-power center, `+1.0` = full Deck B).
+pub fn crossfader_gains(crossfader: f32) -> (f32, f32) {
+    let t = (crossfader.clamp(-1.0, 1.0) + 1.0) * 0.5;
+    let angle = t * std::f32::consts::FRAC_PI_2;
+    (angle.cos().max(0.0), angle.sin().max(0.0))
+}
+
+/// Live UI telemetry snapshot for one DJ deck.
+#[derive(Debug, Clone)]
+pub struct DeckSnapshot {
+    pub sound_id: Option<String>,
+    pub title: Option<String>,
+    pub duration_secs: f32,
+    pub position_secs: f32,
+    pub cue_secs: f32,
+    pub trim_start_secs: f32,
+    pub trim_end_secs: f32,
+    pub is_playing: bool,
+    pub loop_enabled: bool,
+    pub pitch: f32,
+    pub gain: f32,
+    pub peak_level: f32,
+}
+
+impl Default for DeckSnapshot {
+    fn default() -> Self {
+        Self {
+            sound_id: None,
+            title: None,
+            duration_secs: 0.0,
+            position_secs: 0.0,
+            cue_secs: 0.0,
+            trim_start_secs: 0.0,
+            trim_end_secs: 0.0,
+            is_playing: false,
+            loop_enabled: false,
+            pitch: 1.0,
+            gain: 1.0,
+            peak_level: 0.0,
+        }
+    }
+}
+
 /// Decoded and normalized stereo 48 kHz PCM audio buffer held in memory.
 #[derive(Debug, Clone)]
 pub struct DecodedSoundBuffer {
@@ -129,6 +199,28 @@ pub trait AudioBackend: Send + Sync {
     fn active_sound_id(&self) -> Option<String>;
     fn status_snapshot(&self) -> AudioEngineStatus;
     fn available_devices(&self) -> AudioDeviceList;
+
+    // --- Dual-Deck DJ Mode controls ---
+    fn deck_load(&self, _deck: DeckId, _sound: ActiveSound) {}
+    fn deck_unload(&self, _deck: DeckId) {}
+    fn deck_play_pause(&self, _deck: DeckId) {}
+    fn deck_stop(&self, _deck: DeckId) {}
+    fn deck_seek(&self, _deck: DeckId, _seconds: f32) {}
+    fn deck_set_cue_point(&self, _deck: DeckId) {}
+    fn deck_jump_to_cue(&self, _deck: DeckId) {}
+    fn deck_toggle_loop(&self, _deck: DeckId) {}
+    fn deck_set_pitch(&self, _deck: DeckId, _pitch: f32) {}
+    fn deck_set_gain(&self, _deck: DeckId, _gain: f32) {}
+    fn deck_snapshot(&self, _deck: DeckId) -> DeckSnapshot {
+        DeckSnapshot::default()
+    }
+    fn set_crossfader(&self, _value: f32) {}
+    fn crossfader(&self) -> f32 {
+        0.0
+    }
+    fn any_deck_playing(&self) -> bool {
+        false
+    }
 }
 
 /// High-level WaweFX audio controller coordinating decoded buffers and backend routing.
@@ -180,6 +272,15 @@ impl AudioEngine {
             *prev_guard = Some((resolved, decoded));
         }
         Ok((duration, peaks))
+    }
+
+    /// Returns cached downsampled waveform peaks for `path` without blocking on file decode.
+    pub fn cached_waveform_peaks(&self, path: &Path) -> Option<Arc<Vec<f32>>> {
+        let resolved = AppConfig::resolve_asset_path(path);
+        self.waveform_cache
+            .read()
+            .ok()
+            .and_then(|guard| guard.get(&resolved).cloned())
     }
 
     /// Returns cached downsampled waveform peaks for `path`, decoding once if not cached yet.
@@ -392,5 +493,86 @@ impl AudioEngine {
 
     pub fn available_devices(&self) -> AudioDeviceList {
         self.backend.available_devices()
+    }
+
+    /// Loads a [`SoundItem`] into DJ Deck A or B (decoding and caching PCM/waveform on first load).
+    pub fn load_deck_track(&self, deck: DeckId, sound: &SoundItem) -> Result<()> {
+        let cached = self
+            .decoded_cache
+            .read()
+            .ok()
+            .and_then(|guard| guard.get(&sound.id).cloned());
+
+        let buffer = match cached {
+            Some(buf) => buf,
+            None => self.decode_and_cache(sound)?,
+        };
+
+        let (trim_start_frame, trim_end_frame) =
+            compute_trim_frame_bounds(buffer.frame_count, sound.trim_start, sound.trim_end);
+
+        let active = Arc::new(ActiveSoundData {
+            id: sound.id.clone(),
+            title: sound.title.clone(),
+            samples: buffer.samples,
+            frame_count: buffer.frame_count,
+            trim_start_frame,
+            trim_end_frame,
+            volume_trim: sound.volume_trim,
+        });
+        self.backend.deck_load(deck, active);
+        Ok(())
+    }
+
+    pub fn unload_deck_track(&self, deck: DeckId) {
+        self.backend.deck_unload(deck);
+    }
+
+    pub fn deck_play_pause(&self, deck: DeckId) {
+        self.backend.deck_play_pause(deck);
+    }
+
+    pub fn deck_stop(&self, deck: DeckId) {
+        self.backend.deck_stop(deck);
+    }
+
+    pub fn deck_seek(&self, deck: DeckId, seconds: f32) {
+        self.backend.deck_seek(deck, seconds);
+    }
+
+    pub fn deck_set_cue_point(&self, deck: DeckId) {
+        self.backend.deck_set_cue_point(deck);
+    }
+
+    pub fn deck_jump_to_cue(&self, deck: DeckId) {
+        self.backend.deck_jump_to_cue(deck);
+    }
+
+    pub fn deck_toggle_loop(&self, deck: DeckId) {
+        self.backend.deck_toggle_loop(deck);
+    }
+
+    pub fn deck_set_pitch(&self, deck: DeckId, pitch: f32) {
+        self.backend.deck_set_pitch(deck, pitch);
+    }
+
+    pub fn deck_set_gain(&self, deck: DeckId, gain: f32) {
+        self.backend.deck_set_gain(deck, gain);
+    }
+
+    pub fn deck_snapshot(&self, deck: DeckId) -> DeckSnapshot {
+        self.backend.deck_snapshot(deck)
+    }
+
+    pub fn set_crossfader(&self, value: f32) {
+        self.backend.set_crossfader(value);
+    }
+
+    pub fn crossfader(&self) -> f32 {
+        self.backend.crossfader()
+    }
+
+    pub fn any_deck_playing(&self) -> bool {
+        self.backend.any_deck_playing()
     }
 }

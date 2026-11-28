@@ -1,0 +1,1351 @@
+use std::path::PathBuf;
+
+use eframe::egui::{
+    self, Color32, CornerRadius, Id, LayerId, Order, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2,
+};
+
+use crate::audio::{AudioEngine, DECK_MAX_GAIN, DECK_MIN_GAIN, DeckId, DeckSnapshot};
+use crate::config::{AppConfig, MAX_PLAYBACK_SPEED, MIN_PLAYBACK_SPEED, SoundItem, rgb_to_color32};
+use crate::ui::ThumbnailLoader;
+
+/// User actions emitted by the DJ Mode workspace on a single frame.
+#[derive(Debug, Default)]
+pub struct DjAction {
+    pub play_jingle_id: Option<String>,
+    pub load_deck: Option<(DeckId, String)>,
+}
+
+#[derive(Clone, Default)]
+struct DjPadDragState {
+    sound_id: String,
+    title: String,
+    press_pos: Pos2,
+    active: bool,
+}
+
+/// Renders the Phase 1 DJ Mode console (Deck A | Mixer | Deck B) and bottom Sound Library dock.
+pub fn render_dj_mode(
+    ui: &mut egui::Ui,
+    config: &AppConfig,
+    audio: &AudioEngine,
+    thumbnails: &mut ThumbnailLoader,
+) -> DjAction {
+    let mut action = DjAction::default();
+    let theme = &config.theme;
+    let accent_a = rgb_to_color32(theme.accent_color);
+    let accent_b = complementary_deck_b_accent(accent_a);
+    let card_bg = rgb_to_color32(theme.pad_card_bg);
+    let card_hover = rgb_to_color32(theme.pad_card_hover);
+    let surface = rgb_to_color32(theme.bg_toolbar);
+    let divider = rgb_to_color32(theme.toolbar_divider);
+    let track_col = rgb_to_color32(theme.gauge_and_track);
+    let text_col = rgb_to_color32(theme.pad_text);
+
+    let avail = ui.available_rect_before_wrap();
+    let gap = 10.0;
+    let dock_h = (avail.height() * 0.30).clamp(112.0, 128.0);
+    let console_h = (avail.height() - dock_h - gap).max(185.0);
+
+    let console_rect = Rect::from_min_size(avail.min, Vec2::new(avail.width(), console_h));
+    let dock_rect = Rect::from_min_max(
+        Pos2::new(avail.min.x, console_rect.max.y + gap),
+        Pos2::new(avail.max.x, (console_rect.max.y + gap + dock_h).max(avail.max.y)),
+    );
+
+    let mixer_w = (console_rect.width() * 0.24).clamp(176.0, 224.0);
+    let deck_w = ((console_rect.width() - mixer_w - gap * 2.0) * 0.5).max(160.0);
+
+    let deck_a_rect = Rect::from_min_size(console_rect.min, Vec2::new(deck_w, console_rect.height()));
+    let mixer_rect = Rect::from_min_size(
+        Pos2::new(deck_a_rect.max.x + gap, console_rect.min.y),
+        Vec2::new(mixer_w, console_rect.height()),
+    );
+    let deck_b_rect = Rect::from_min_size(
+        Pos2::new(mixer_rect.max.x + gap, console_rect.min.y),
+        Vec2::new(deck_w, console_rect.height()),
+    );
+
+    let drag_key = Id::new("wawefx_dj_pad_drag");
+    let current_drag: Option<DjPadDragState> = ui.data(|d| d.get_temp(drag_key));
+    let pointer_pos = ui.input(|i| i.pointer.interact_pos().or(i.pointer.latest_pos()));
+
+    let drop_hover_a = current_drag
+        .as_ref()
+        .is_some_and(|d| d.active && pointer_pos.is_some_and(|p| deck_a_rect.contains(p)));
+    let drop_hover_b = current_drag
+        .as_ref()
+        .is_some_and(|d| d.active && pointer_pos.is_some_and(|p| deck_b_rect.contains(p)));
+
+    let snap_a = audio.deck_snapshot(DeckId::A);
+    let snap_b = audio.deck_snapshot(DeckId::B);
+
+    let find_audio_path = |sound_id: Option<&str>| -> Option<PathBuf> {
+        let id = sound_id?;
+        config
+            .sounds
+            .iter()
+            .find(|s| s.id == id)
+            .map(|s| s.audio_path.clone())
+    };
+    let path_a = find_audio_path(snap_a.sound_id.as_deref());
+    let path_b = find_audio_path(snap_b.sound_id.as_deref());
+
+    render_deck_panel(
+        ui,
+        DeckId::A,
+        deck_a_rect,
+        &snap_a,
+        path_a.as_deref(),
+        audio,
+        accent_a,
+        surface,
+        card_bg,
+        divider,
+        track_col,
+        text_col,
+        drop_hover_a,
+    );
+
+    render_mixer_panel(
+        ui,
+        mixer_rect,
+        audio,
+        &snap_a,
+        &snap_b,
+        accent_a,
+        accent_b,
+        surface,
+        card_bg,
+        divider,
+        track_col,
+        text_col,
+    );
+
+    render_deck_panel(
+        ui,
+        DeckId::B,
+        deck_b_rect,
+        &snap_b,
+        path_b.as_deref(),
+        audio,
+        accent_b,
+        surface,
+        card_bg,
+        divider,
+        track_col,
+        text_col,
+        drop_hover_b,
+    );
+
+    render_library_dock(
+        ui,
+        dock_rect,
+        config,
+        audio,
+        thumbnails,
+        &snap_a,
+        &snap_b,
+        deck_a_rect,
+        deck_b_rect,
+        accent_a,
+        accent_b,
+        surface,
+        card_bg,
+        card_hover,
+        divider,
+        text_col,
+        &mut action,
+    );
+
+    action
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_deck_panel(
+    ui: &mut egui::Ui,
+    deck: DeckId,
+    rect: Rect,
+    snap: &DeckSnapshot,
+    audio_path: Option<&std::path::Path>,
+    audio: &AudioEngine,
+    deck_accent: Color32,
+    surface: Color32,
+    card_bg: Color32,
+    divider: Color32,
+    track_col: Color32,
+    text_col: Color32,
+    drop_hover: bool,
+) {
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(10), card_bg);
+    let border_stroke = if drop_hover {
+        Stroke::new(2.2_f32, deck_accent)
+    } else if snap.is_playing {
+        Stroke::new(1.5_f32, dim_color(deck_accent, 0.78))
+    } else {
+        Stroke::new(1.0_f32, divider)
+    };
+    painter.rect_stroke(rect, CornerRadius::same(10), border_stroke, StrokeKind::Inside);
+
+    let inner = rect.shrink(10.0);
+    let header_h = 26.0;
+    let header_rect = Rect::from_min_size(inner.min, Vec2::new(inner.width(), header_h));
+    let body_rect = Rect::from_min_max(
+        Pos2::new(inner.min.x, header_rect.max.y + 8.0),
+        inner.max,
+    );
+
+    // Header: Deck badge, loaded title, timestamp, and pitch readout
+    let badge_rect = Rect::from_min_size(header_rect.min, Vec2::new(54.0, 20.0));
+    let badge_fg = contrast_fg(deck_accent);
+    ui.painter()
+        .rect_filled(badge_rect, CornerRadius::same(6), deck_accent);
+    ui.painter().text(
+        badge_rect.center(),
+        egui::Align2::CENTER_CENTER,
+        deck.label().to_ascii_uppercase(),
+        egui::FontId::proportional(10.5),
+        badge_fg,
+    );
+
+    let time_str = format!(
+        "{} / {}",
+        format_mm_ss(snap.position_secs),
+        format_mm_ss(snap.duration_secs)
+    );
+    let right_meta = format!("{time_str}   {:.2}x", snap.pitch);
+    let meta_font = egui::FontId::monospace(10.5);
+    let meta_galley = ui
+        .painter()
+        .layout_no_wrap(right_meta, meta_font, dim_color(text_col, 0.85));
+    let meta_w = meta_galley.size().x;
+    let meta_pos = Pos2::new(
+        header_rect.max.x - meta_w,
+        badge_rect.center().y - meta_galley.size().y * 0.5,
+    );
+    ui.painter().galley(meta_pos, meta_galley, text_col);
+
+    let title_left = badge_rect.max.x + 8.0;
+    let title_right = (meta_pos.x - 8.0).max(title_left + 30.0);
+    let title_rect = Rect::from_min_max(
+        Pos2::new(title_left, header_rect.min.y),
+        Pos2::new(title_right, badge_rect.max.y),
+    );
+    let title_text = snap
+        .title
+        .as_deref()
+        .unwrap_or("Drop track or click A / B below");
+    let title_col = if snap.sound_id.is_some() {
+        text_col
+    } else {
+        dim_color(text_col, 0.55)
+    };
+    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(title_rect), |ui| {
+        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            ui.add(
+                egui::Label::new(egui::RichText::new(title_text).strong().size(12.5).color(title_col))
+                    .truncate(),
+            );
+        });
+    });
+
+    // Split body into left Waveform+Transport and right Pitch strip
+    let pitch_strip_w = 48.0;
+    let pitch_rect = Rect::from_min_max(
+        Pos2::new((body_rect.max.x - pitch_strip_w).max(body_rect.min.x + 80.0), body_rect.min.y),
+        body_rect.max,
+    );
+    let main_rect = Rect::from_min_max(
+        body_rect.min,
+        Pos2::new((pitch_rect.min.x - 8.0).max(body_rect.min.x + 40.0), body_rect.max.y),
+    );
+
+    let transport_h = 30.0;
+    let waveform_rect = Rect::from_min_max(
+        main_rect.min,
+        Pos2::new(main_rect.max.x, (main_rect.max.y - transport_h - 8.0).max(main_rect.min.y + 44.0)),
+    );
+    let transport_rect = Rect::from_min_max(
+        Pos2::new(main_rect.min.x, waveform_rect.max.y + 8.0),
+        main_rect.max,
+    );
+
+    let peaks = audio_path.and_then(|p| audio.cached_waveform_peaks(p));
+    render_waveform_scrubber(
+        ui,
+        deck,
+        waveform_rect,
+        snap,
+        peaks.as_deref().map(|v| v.as_slice()),
+        audio,
+        deck_accent,
+        surface,
+        track_col,
+        text_col,
+        drop_hover,
+    );
+
+    render_deck_transport(ui, deck, transport_rect, snap, audio, deck_accent, surface, text_col);
+    render_vertical_pitch_strip(ui, deck, pitch_rect, snap.pitch, audio, deck_accent, surface, track_col, text_col);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_waveform_scrubber(
+    ui: &mut egui::Ui,
+    deck: DeckId,
+    rect: Rect,
+    snap: &DeckSnapshot,
+    peaks: Option<&[f32]>,
+    audio: &AudioEngine,
+    deck_accent: Color32,
+    surface: Color32,
+    track_col: Color32,
+    text_col: Color32,
+    drop_hover: bool,
+) {
+    let has_track = snap.sound_id.is_some() && snap.duration_secs > 0.0;
+    let resp = ui.interact(
+        rect,
+        ui.id().with(("dj_waveform", deck.index())),
+        if has_track {
+            Sense::click_and_drag()
+        } else {
+            Sense::hover()
+        },
+    );
+
+    let wf_bg = Color32::from_rgba_unmultiplied(
+        (surface.r() as u16 * 3 / 4) as u8,
+        (surface.g() as u16 * 3 / 4) as u8,
+        (surface.b() as u16 * 3 / 4) as u8,
+        255,
+    );
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(7), wf_bg);
+
+    if drop_hover {
+        painter.rect_filled(
+            rect,
+            CornerRadius::same(7),
+            Color32::from_rgba_unmultiplied(deck_accent.r(), deck_accent.g(), deck_accent.b(), 32),
+        );
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            format!("Release to load into {}", deck.label()),
+            egui::FontId::proportional(13.0),
+            deck_accent,
+        );
+        return;
+    }
+
+    if !has_track {
+        painter.line_segment(
+            [
+                Pos2::new(rect.min.x + 10.0, rect.center().y),
+                Pos2::new(rect.max.x - 10.0, rect.center().y),
+            ],
+            Stroke::new(1.0_f32, dim_color(track_col, 0.35)),
+        );
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            format!("No track loaded on {}", deck.label()),
+            egui::FontId::proportional(11.5),
+            dim_color(text_col, 0.5),
+        );
+        return;
+    }
+
+    let dur = snap.duration_secs.max(1e-4);
+    let trim_s_frac = (snap.trim_start_secs / dur).clamp(0.0, 1.0);
+    let trim_e_frac = (snap.trim_end_secs / dur).clamp(0.0, 1.0);
+    let trim_x0 = rect.min.x + trim_s_frac * rect.width();
+    let trim_x1 = rect.min.x + trim_e_frac * rect.width();
+    if trim_x1 > trim_x0 + 1.0 && (trim_s_frac > 0.005 || trim_e_frac < 0.995 || snap.loop_enabled) {
+        let loop_alpha = if snap.loop_enabled { 36 } else { 14 };
+        painter.rect_filled(
+            Rect::from_min_max(Pos2::new(trim_x0, rect.min.y), Pos2::new(trim_x1, rect.max.y)),
+            CornerRadius::ZERO,
+            Color32::from_rgba_unmultiplied(deck_accent.r(), deck_accent.g(), deck_accent.b(), loop_alpha),
+        );
+    }
+
+    let play_frac = (snap.position_secs / dur).clamp(0.0, 1.0);
+    let cue_frac = (snap.cue_secs / dur).clamp(0.0, 1.0);
+    let pad_y = 6.0;
+    let max_half_h = ((rect.height() - pad_y * 2.0) * 0.5).max(6.0);
+    let cy = rect.center().y;
+
+    let bars: &[f32] = peaks.unwrap_or(&[]);
+    let bar_count = bars.len().max(60);
+    let step_x = (rect.width() - 8.0).max(1.0) / bar_count as f32;
+    let bar_w = (step_x * 0.68).clamp(1.5, 4.5);
+
+    for i in 0..bar_count {
+        let frac = (i as f32 + 0.5) / bar_count as f32;
+        let amp = if !bars.is_empty() {
+            bars[i].clamp(0.06, 1.0)
+        } else {
+            0.18
+        };
+        let half_h = amp * max_half_h;
+        let bx = rect.min.x + 4.0 + i as f32 * step_x;
+        let col = if frac <= play_frac {
+            deck_accent
+        } else {
+            dim_color(track_col, 0.52)
+        };
+        painter.rect_filled(
+            Rect::from_center_size(Pos2::new(bx + bar_w * 0.5, cy), Vec2::new(bar_w, half_h * 2.0)),
+            CornerRadius::same(1),
+            col,
+        );
+    }
+
+    // Cue marker (amber)
+    let cue_x = (rect.min.x + cue_frac * rect.width()).clamp(rect.min.x + 2.0, rect.max.x - 2.0);
+    let cue_col = Color32::from_rgb(251, 191, 36);
+    painter.line_segment(
+        [Pos2::new(cue_x, rect.min.y + 2.0), Pos2::new(cue_x, rect.max.y - 2.0)],
+        Stroke::new(1.5_f32, cue_col),
+    );
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            Pos2::new(cue_x - 4.0, rect.min.y + 2.0),
+            Pos2::new(cue_x + 4.0, rect.min.y + 2.0),
+            Pos2::new(cue_x, rect.min.y + 7.5),
+        ],
+        cue_col,
+        Stroke::NONE,
+    ));
+
+    // Live playhead
+    let play_x = (rect.min.x + play_frac * rect.width()).clamp(rect.min.x + 2.0, rect.max.x - 2.0);
+    painter.line_segment(
+        [Pos2::new(play_x, rect.min.y + 1.0), Pos2::new(play_x, rect.max.y - 1.0)],
+        Stroke::new(2.0_f32, Color32::WHITE),
+    );
+
+    if (resp.clicked() || resp.dragged())
+        && let Some(pos) = resp.interact_pointer_pos()
+    {
+        let target_frac = ((pos.x - rect.min.x) / rect.width().max(1.0)).clamp(0.0, 1.0);
+        audio.deck_seek(deck, target_frac * dur);
+        ui.ctx().request_repaint();
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("Click or drag waveform to scrub");
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_deck_transport(
+    ui: &mut egui::Ui,
+    deck: DeckId,
+    rect: Rect,
+    snap: &DeckSnapshot,
+    audio: &AudioEngine,
+    deck_accent: Color32,
+    surface: Color32,
+    text_col: Color32,
+) {
+    let loaded = snap.sound_id.is_some();
+    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(rect), |ui| {
+        ui.horizontal_centered(|ui| {
+            let play_label = if snap.is_playing { "Pause" } else { "Play" };
+            let play_fill = if snap.is_playing {
+                deck_accent
+            } else {
+                surface
+            };
+            let play_fg = if snap.is_playing {
+                contrast_fg(deck_accent)
+            } else {
+                text_col
+            };
+            if ui
+                .add_enabled(
+                    loaded,
+                    egui::Button::new(egui::RichText::new(play_label).strong().color(play_fg))
+                        .fill(play_fill)
+                        .min_size(Vec2::new(54.0, 26.0)),
+                )
+                .clicked()
+            {
+                audio.deck_play_pause(deck);
+            }
+
+            if ui
+                .add_enabled(
+                    loaded,
+                    egui::Button::new("Stop").min_size(Vec2::new(42.0, 26.0)),
+                )
+                .on_hover_text("Stop playback and return to Cue point")
+                .clicked()
+            {
+                audio.deck_stop(deck);
+            }
+
+            if ui
+                .add_enabled(
+                    loaded,
+                    egui::Button::new("Cue").min_size(Vec2::new(40.0, 26.0)),
+                )
+                .on_hover_text("Jump immediately to stored Cue point")
+                .clicked()
+            {
+                audio.deck_jump_to_cue(deck);
+            }
+
+            if ui
+                .add_enabled(
+                    loaded,
+                    egui::Button::new("Set Cue").min_size(Vec2::new(54.0, 26.0)),
+                )
+                .on_hover_text("Save current playhead as Cue point")
+                .clicked()
+            {
+                audio.deck_set_cue_point(deck);
+            }
+
+            let loop_fill = if snap.loop_enabled {
+                deck_accent
+            } else {
+                surface
+            };
+            let loop_fg = if snap.loop_enabled {
+                contrast_fg(deck_accent)
+            } else {
+                text_col
+            };
+            if ui
+                .add_enabled(
+                    loaded,
+                    egui::Button::new(egui::RichText::new("Loop").color(loop_fg))
+                        .fill(loop_fill)
+                        .min_size(Vec2::new(44.0, 26.0)),
+                )
+                .on_hover_text("Loop track between trim bounds (or full track)")
+                .clicked()
+            {
+                audio.deck_toggle_loop(deck);
+            }
+        });
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_vertical_pitch_strip(
+    ui: &mut egui::Ui,
+    deck: DeckId,
+    rect: Rect,
+    pitch: f32,
+    audio: &AudioEngine,
+    deck_accent: Color32,
+    surface: Color32,
+    track_col: Color32,
+    text_col: Color32,
+) {
+    let label_rect = Rect::from_min_size(rect.min, Vec2::new(rect.width(), 14.0));
+    ui.painter().text(
+        label_rect.center(),
+        egui::Align2::CENTER_CENTER,
+        "PITCH",
+        egui::FontId::proportional(9.5),
+        dim_color(text_col, 0.72),
+    );
+
+    let reset_h = 20.0;
+    let reset_rect = Rect::from_min_max(
+        Pos2::new(rect.min.x + 1.0, rect.max.y - reset_h),
+        Pos2::new(rect.max.x - 1.0, rect.max.y),
+    );
+    let slider_rect = Rect::from_min_max(
+        Pos2::new(rect.min.x + 6.0, label_rect.max.y + 4.0),
+        Pos2::new(rect.max.x - 6.0, (reset_rect.min.y - 6.0).max(label_rect.max.y + 44.0)),
+    );
+
+    let mut cur_pitch = pitch;
+    let tip = format!("{} Pitch: {:.2}x (double-click to reset)", deck.label(), pitch);
+    if paint_vertical_fader(
+        ui,
+        ("dj_pitch", deck.index()),
+        slider_rect,
+        &mut cur_pitch,
+        MIN_PLAYBACK_SPEED,
+        MAX_PLAYBACK_SPEED,
+        1.0,
+        deck_accent,
+        surface,
+        track_col,
+        &tip,
+    ) {
+        audio.deck_set_pitch(deck, cur_pitch);
+    }
+
+    let reset_resp = ui
+        .interact(reset_rect, ui.id().with(("dj_pitch_reset", deck.index())), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("Reset pitch to 1.00x");
+    let reset_bg = if (pitch - 1.0).abs() <= 0.005 {
+        surface
+    } else if reset_resp.hovered() {
+        deck_accent
+    } else {
+        dim_color(deck_accent, 0.25)
+    };
+    let reset_fg = if reset_resp.hovered() && (pitch - 1.0).abs() > 0.005 {
+        contrast_fg(deck_accent)
+    } else {
+        text_col
+    };
+    ui.painter().rect_filled(reset_rect, CornerRadius::same(4), reset_bg);
+    ui.painter().text(
+        reset_rect.center(),
+        egui::Align2::CENTER_CENTER,
+        "1.00x",
+        egui::FontId::monospace(9.5),
+        reset_fg,
+    );
+    if reset_resp.clicked() {
+        audio.deck_set_pitch(deck, 1.0);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_mixer_panel(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    audio: &AudioEngine,
+    snap_a: &DeckSnapshot,
+    snap_b: &DeckSnapshot,
+    accent_a: Color32,
+    accent_b: Color32,
+    surface: Color32,
+    card_bg: Color32,
+    divider: Color32,
+    track_col: Color32,
+    text_col: Color32,
+) {
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(10), card_bg);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(10),
+        Stroke::new(1.0_f32, divider),
+        StrokeKind::Inside,
+    );
+
+    let inner = rect.shrink(10.0);
+    let header_rect = Rect::from_min_size(inner.min, Vec2::new(inner.width(), 18.0));
+    painter.text(
+        header_rect.center(),
+        egui::Align2::CENTER_CENTER,
+        "MIXER",
+        egui::FontId::proportional(10.5),
+        dim_color(text_col, 0.78),
+    );
+
+    let xfade_h = 56.0;
+    let xfade_block_rect = Rect::from_min_max(
+        Pos2::new(inner.min.x, (inner.max.y - xfade_h).max(header_rect.max.y + 60.0)),
+        inner.max,
+    );
+    let faders_rect = Rect::from_min_max(
+        Pos2::new(inner.min.x, header_rect.max.y + 8.0),
+        Pos2::new(inner.max.x, (xfade_block_rect.min.y - 10.0).max(header_rect.max.y + 64.0)),
+    );
+
+    // 4-column channel strip: Vol A | Meter A | Meter B | Vol B
+    let strip_gap = 6.0;
+    let meter_w = 12.0;
+    let vol_w = ((faders_rect.width() - meter_w * 2.0 - strip_gap * 3.0) * 0.5).max(26.0);
+
+    let vol_a_col = Rect::from_min_size(faders_rect.min, Vec2::new(vol_w, faders_rect.height()));
+    let meter_a_col = Rect::from_min_size(
+        Pos2::new(vol_a_col.max.x + strip_gap, faders_rect.min.y),
+        Vec2::new(meter_w, faders_rect.height()),
+    );
+    let meter_b_col = Rect::from_min_size(
+        Pos2::new(meter_a_col.max.x + strip_gap, faders_rect.min.y),
+        Vec2::new(meter_w, faders_rect.height()),
+    );
+    let vol_b_col = Rect::from_min_size(
+        Pos2::new(meter_b_col.max.x + strip_gap, faders_rect.min.y),
+        Vec2::new(vol_w, faders_rect.height()),
+    );
+
+    render_channel_fader_col(
+        ui,
+        DeckId::A,
+        "VOL A",
+        vol_a_col,
+        snap_a.gain,
+        audio,
+        accent_a,
+        surface,
+        track_col,
+        text_col,
+    );
+    render_peak_meter(ui.painter(), meter_a_col, snap_a.peak_level / DECK_MAX_GAIN, surface);
+    render_peak_meter(ui.painter(), meter_b_col, snap_b.peak_level / DECK_MAX_GAIN, surface);
+    render_channel_fader_col(
+        ui,
+        DeckId::B,
+        "VOL B",
+        vol_b_col,
+        snap_b.gain,
+        audio,
+        accent_b,
+        surface,
+        track_col,
+        text_col,
+    );
+
+    render_crossfader(
+        ui,
+        xfade_block_rect,
+        audio,
+        accent_a,
+        accent_b,
+        surface,
+        track_col,
+        text_col,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_channel_fader_col(
+    ui: &mut egui::Ui,
+    deck: DeckId,
+    label: &str,
+    rect: Rect,
+    gain: f32,
+    audio: &AudioEngine,
+    deck_accent: Color32,
+    surface: Color32,
+    track_col: Color32,
+    text_col: Color32,
+) {
+    let top_rect = Rect::from_min_size(rect.min, Vec2::new(rect.width(), 14.0));
+    let bot_rect = Rect::from_min_max(
+        Pos2::new(rect.min.x, rect.max.y - 14.0),
+        rect.max,
+    );
+    let fader_rect = Rect::from_min_max(
+        Pos2::new(rect.min.x, top_rect.max.y + 4.0),
+        Pos2::new(rect.max.x, (bot_rect.min.y - 4.0).max(top_rect.max.y + 30.0)),
+    );
+
+    ui.painter().text(
+        top_rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        egui::FontId::proportional(9.5),
+        dim_color(text_col, 0.78),
+    );
+
+    let mut cur_gain = gain;
+    let tip = format!("{} Volume: {:.0}% (double-click to reset)", deck.label(), gain * 100.0);
+    if paint_vertical_fader(
+        ui,
+        ("dj_gain", deck.index()),
+        fader_rect,
+        &mut cur_gain,
+        DECK_MIN_GAIN,
+        DECK_MAX_GAIN,
+        1.0,
+        deck_accent,
+        surface,
+        track_col,
+        &tip,
+    ) {
+        audio.deck_set_gain(deck, cur_gain);
+    }
+
+    ui.painter().text(
+        bot_rect.center(),
+        egui::Align2::CENTER_CENTER,
+        format!("{:.0}%", gain * 100.0),
+        egui::FontId::monospace(9.5),
+        dim_color(text_col, 0.85),
+    );
+}
+
+fn render_peak_meter(painter: &egui::Painter, rect: Rect, normalized_level: f32, surface: Color32) {
+    let meter_rect = Rect::from_min_max(
+        Pos2::new(rect.min.x, rect.min.y + 18.0),
+        Pos2::new(rect.max.x, (rect.max.y - 18.0).max(rect.min.y + 42.0)),
+    );
+    painter.rect_filled(meter_rect, CornerRadius::same(4), surface);
+
+    let segments = 12usize;
+    let pad = 2.0;
+    let inner = meter_rect.shrink(pad);
+    let seg_gap = 2.0;
+    let seg_h = ((inner.height() - seg_gap * (segments - 1) as f32) / segments as f32).max(2.0);
+    let level = normalized_level.clamp(0.0, 1.0);
+    let lit = (level * segments as f32).ceil() as usize;
+
+    for i in 0..segments {
+        let seg_top = inner.max.y - (i + 1) as f32 * seg_h - i as f32 * seg_gap;
+        let seg_rect = Rect::from_min_size(
+            Pos2::new(inner.min.x, seg_top),
+            Vec2::new(inner.width(), seg_h),
+        );
+        let active_col = if i >= 10 {
+            Color32::from_rgb(248, 113, 113)
+        } else if i >= 7 {
+            Color32::from_rgb(251, 191, 36)
+        } else {
+            Color32::from_rgb(52, 211, 153)
+        };
+        let fill = if i < lit {
+            active_col
+        } else {
+            dim_color(active_col, 0.14)
+        };
+        painter.rect_filled(seg_rect, CornerRadius::same(1), fill);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_crossfader(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    audio: &AudioEngine,
+    accent_a: Color32,
+    accent_b: Color32,
+    surface: Color32,
+    track_col: Color32,
+    text_col: Color32,
+) {
+    let label_rect = Rect::from_min_size(rect.min, Vec2::new(rect.width(), 16.0));
+    let xfade = audio.crossfader();
+    let status_text = if xfade.abs() < 0.03 {
+        "XFADE (CENTER)".to_string()
+    } else if xfade < 0.0 {
+        format!("XFADE A {:.0}%", (-xfade) * 100.0)
+    } else {
+        format!("XFADE B {:.0}%", xfade * 100.0)
+    };
+
+    let p = ui.painter();
+    p.text(
+        Pos2::new(label_rect.min.x + 2.0, label_rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        "A",
+        egui::FontId::proportional(10.5),
+        accent_a,
+    );
+    p.text(
+        label_rect.center(),
+        egui::Align2::CENTER_CENTER,
+        status_text,
+        egui::FontId::monospace(9.5),
+        dim_color(text_col, 0.8),
+    );
+    p.text(
+        Pos2::new(label_rect.max.x - 2.0, label_rect.center().y),
+        egui::Align2::RIGHT_CENTER,
+        "B",
+        egui::FontId::proportional(10.5),
+        accent_b,
+    );
+
+    let slider_rect = Rect::from_min_max(
+        Pos2::new(rect.min.x, label_rect.max.y + 6.0),
+        Pos2::new(rect.max.x, (label_rect.max.y + 36.0).min(rect.max.y)),
+    );
+    let resp = ui.interact(
+        slider_rect.expand(4.0),
+        ui.id().with("dj_crossfader"),
+        Sense::click_and_drag(),
+    );
+
+    let cap_w = 18.0;
+    let usable_min = slider_rect.min.x + cap_w * 0.5 + 4.0;
+    let usable_max = (slider_rect.max.x - cap_w * 0.5 - 4.0).max(usable_min + 1.0);
+    let cy = slider_rect.center().y;
+
+    let painter = ui.painter();
+    painter.rect_filled(slider_rect, CornerRadius::same(7), surface);
+    painter.line_segment(
+        [Pos2::new(usable_min, cy), Pos2::new(usable_max, cy)],
+        Stroke::new(3.0_f32, dim_color(track_col, 0.6)),
+    );
+
+    // Center notch and side ticks
+    let cx = (usable_min + usable_max) * 0.5;
+    painter.line_segment(
+        [Pos2::new(cx, slider_rect.min.y + 3.0), Pos2::new(cx, slider_rect.max.y - 3.0)],
+        Stroke::new(1.5_f32, dim_color(text_col, 0.45)),
+    );
+
+    let frac = (xfade.clamp(-1.0, 1.0) + 1.0) * 0.5;
+    let cap_x = usable_min + frac * (usable_max - usable_min);
+    let cap_rect = Rect::from_center_size(
+        Pos2::new(cap_x, cy),
+        Vec2::new(cap_w, (slider_rect.height() - 6.0).max(16.0)),
+    );
+    let cap_accent = if xfade < -0.05 {
+        accent_a
+    } else if xfade > 0.05 {
+        accent_b
+    } else {
+        text_col
+    };
+    painter.rect_filled(cap_rect, CornerRadius::same(4), text_col);
+    painter.line_segment(
+        [Pos2::new(cap_x, cap_rect.min.y + 3.0), Pos2::new(cap_x, cap_rect.max.y - 3.0)],
+        Stroke::new(2.0_f32, cap_accent),
+    );
+
+    if resp.double_clicked() {
+        audio.set_crossfader(0.0);
+    } else if (resp.clicked() || resp.dragged())
+        && let Some(pos) = resp.interact_pointer_pos()
+    {
+        let next = (((pos.x - usable_min) / (usable_max - usable_min)) * 2.0 - 1.0).clamp(-1.0, 1.0);
+        audio.set_crossfader(next);
+    }
+
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("Crossfader A <-> B (double-click to reset to center)");
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_vertical_fader(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    rect: Rect,
+    value: &mut f32,
+    min: f32,
+    max: f32,
+    default_val: f32,
+    accent: Color32,
+    surface: Color32,
+    track_col: Color32,
+    tooltip: &str,
+) -> bool {
+    let mut changed = false;
+    let resp = ui.interact(rect.expand(4.0), ui.id().with(id_salt), Sense::click_and_drag());
+
+    let thumb_h = 12.0;
+    let track_top = rect.min.y + thumb_h * 0.5 + 3.0;
+    let track_bot = (rect.max.y - thumb_h * 0.5 - 3.0).max(track_top + 1.0);
+    let cx = rect.center().x;
+    let span = (max - min).max(1e-4);
+
+    if resp.double_clicked() {
+        *value = default_val;
+        changed = true;
+    } else if (resp.clicked() || resp.dragged())
+        && let Some(pos) = resp.interact_pointer_pos()
+    {
+        let frac = 1.0 - ((pos.y - track_top) / (track_bot - track_top)).clamp(0.0, 1.0);
+        *value = (min + frac * span).clamp(min, max);
+        changed = true;
+    }
+
+    let frac = ((*value - min) / span).clamp(0.0, 1.0);
+    let knob_y = track_bot - frac * (track_bot - track_top);
+    let def_frac = ((default_val - min) / span).clamp(0.0, 1.0);
+    let def_y = track_bot - def_frac * (track_bot - track_top);
+
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(6), surface);
+    painter.line_segment(
+        [Pos2::new(cx, track_top), Pos2::new(cx, track_bot)],
+        Stroke::new(3.0_f32, dim_color(track_col, 0.55)),
+    );
+    painter.line_segment(
+        [Pos2::new(cx - 8.0, def_y), Pos2::new(cx + 8.0, def_y)],
+        Stroke::new(1.2_f32, dim_color(text_col_for_track(track_col), 0.5)),
+    );
+    if track_bot > knob_y {
+        painter.line_segment(
+            [Pos2::new(cx, track_bot), Pos2::new(cx, knob_y)],
+            Stroke::new(3.5_f32, accent),
+        );
+    }
+
+    let knob_rect = Rect::from_center_size(
+        Pos2::new(cx, knob_y),
+        Vec2::new((rect.width() - 6.0).clamp(16.0, 28.0), thumb_h),
+    );
+    painter.rect_filled(knob_rect, CornerRadius::same(3), Color32::WHITE);
+    painter.line_segment(
+        [Pos2::new(knob_rect.min.x + 3.0, knob_y), Pos2::new(knob_rect.max.x - 3.0, knob_y)],
+        Stroke::new(1.5_f32, accent),
+    );
+
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tooltip);
+    changed
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_library_dock(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    config: &AppConfig,
+    audio: &AudioEngine,
+    thumbnails: &mut ThumbnailLoader,
+    snap_a: &DeckSnapshot,
+    snap_b: &DeckSnapshot,
+    deck_a_rect: Rect,
+    deck_b_rect: Rect,
+    accent_a: Color32,
+    accent_b: Color32,
+    surface: Color32,
+    card_bg: Color32,
+    card_hover: Color32,
+    divider: Color32,
+    text_col: Color32,
+    action: &mut DjAction,
+) {
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(10), surface);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(10),
+        Stroke::new(1.0_f32, divider),
+        StrokeKind::Inside,
+    );
+
+    let inner = rect.shrink(10.0);
+    let header_rect = Rect::from_min_size(inner.min, Vec2::new(inner.width(), 18.0));
+    painter.text(
+        Pos2::new(header_rect.min.x, header_rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        "Sound Library & Quick Jingle Dock",
+        egui::FontId::proportional(11.5),
+        text_col,
+    );
+    painter.text(
+        Pos2::new(header_rect.max.x, header_rect.center().y),
+        egui::Align2::RIGHT_CENTER,
+        "Click to trigger jingle • Drag onto Deck A / B or click A / B",
+        egui::FontId::proportional(10.0),
+        dim_color(text_col, 0.58),
+    );
+
+    let scroll_rect = Rect::from_min_max(
+        Pos2::new(inner.min.x, header_rect.max.y + 6.0),
+        inner.max,
+    );
+
+    let drag_key = Id::new("wawefx_dj_pad_drag");
+    let primary_down = ui.input(|i| i.pointer.primary_down());
+    let pointer_pos = ui.input(|i| i.pointer.interact_pos().or(i.pointer.latest_pos()));
+
+    if config.sounds.is_empty() {
+        ui.painter().text(
+            scroll_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "No sounds yet — click (+) in the toolbar or drop audio/video files to add pads.",
+            egui::FontId::proportional(12.0),
+            dim_color(text_col, 0.6),
+        );
+        ui.data_mut(|d| d.remove::<DjPadDragState>(drag_key));
+        return;
+    }
+
+    let tile_h = (scroll_rect.height() - 10.0).clamp(56.0, 78.0);
+    let tile_w = 104.0;
+    let active_jingle_id = audio.active_sound_id();
+
+    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(scroll_rect), |ui| {
+        egui::ScrollArea::horizontal()
+            .id_salt("dj_library_dock_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    for sound in &config.sounds {
+                        render_dock_tile(
+                            ui,
+                            sound,
+                            tile_w,
+                            tile_h,
+                            thumbnails,
+                            active_jingle_id.as_deref() == Some(sound.id.as_str()),
+                            snap_a.sound_id.as_deref() == Some(sound.id.as_str()),
+                            snap_b.sound_id.as_deref() == Some(sound.id.as_str()),
+                            accent_a,
+                            accent_b,
+                            card_bg,
+                            card_hover,
+                            divider,
+                            text_col,
+                            drag_key,
+                            action,
+                        );
+                    }
+                });
+            });
+    });
+
+    // Manage active drag overlay and drop-to-deck completion
+    let mut drag_state: Option<DjPadDragState> = ui.data(|d| d.get_temp(drag_key));
+    if let Some(ref mut drag) = drag_state {
+        if primary_down {
+            if !drag.active
+                && let Some(pos) = pointer_pos
+                && pos.distance(drag.press_pos) > 6.0
+            {
+                drag.active = true;
+            }
+            if drag.active
+                && let Some(pos) = pointer_pos
+            {
+                let target_label = if deck_a_rect.contains(pos) {
+                    format!("Load '{}' -> Deck A", drag.title)
+                } else if deck_b_rect.contains(pos) {
+                    format!("Load '{}' -> Deck B", drag.title)
+                } else {
+                    format!("Drag onto Deck A or Deck B: {}", drag.title)
+                };
+                let ghost_painter = ui
+                    .ctx()
+                    .layer_painter(LayerId::new(Order::Tooltip, Id::new("dj_drag_ghost")));
+                let pill = Rect::from_center_size(
+                    pos + Vec2::new(14.0, -16.0),
+                    Vec2::new(210.0, 26.0),
+                );
+                let pill_accent = if deck_a_rect.contains(pos) {
+                    accent_a
+                } else if deck_b_rect.contains(pos) {
+                    accent_b
+                } else {
+                    divider
+                };
+                ghost_painter.rect_filled(pill, CornerRadius::same(8), card_hover);
+                ghost_painter.rect_stroke(
+                    pill,
+                    CornerRadius::same(8),
+                    Stroke::new(1.5_f32, pill_accent),
+                    StrokeKind::Inside,
+                );
+                ghost_painter.text(
+                    pill.center(),
+                    egui::Align2::CENTER_CENTER,
+                    target_label,
+                    egui::FontId::proportional(11.0),
+                    text_col,
+                );
+            }
+            ui.data_mut(|d| d.insert_temp(drag_key, drag.clone()));
+        } else {
+            if drag.active
+                && let Some(pos) = pointer_pos
+            {
+                if deck_a_rect.contains(pos) {
+                    action.load_deck = Some((DeckId::A, drag.sound_id.clone()));
+                } else if deck_b_rect.contains(pos) {
+                    action.load_deck = Some((DeckId::B, drag.sound_id.clone()));
+                }
+            }
+            ui.data_mut(|d| d.remove::<DjPadDragState>(drag_key));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_dock_tile(
+    ui: &mut egui::Ui,
+    sound: &SoundItem,
+    tile_w: f32,
+    tile_h: f32,
+    thumbnails: &mut ThumbnailLoader,
+    is_jingle_playing: bool,
+    loaded_a: bool,
+    loaded_b: bool,
+    accent_a: Color32,
+    accent_b: Color32,
+    card_bg: Color32,
+    card_hover: Color32,
+    divider: Color32,
+    text_col: Color32,
+    drag_key: Id,
+    action: &mut DjAction,
+) {
+    let (rect, tile_resp) = ui.allocate_exact_size(Vec2::new(tile_w, tile_h), Sense::click_and_drag());
+    let hovered = tile_resp.hovered();
+
+    let bg = if hovered { card_hover } else { card_bg };
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(7), bg);
+
+    if let Some(tex) = thumbnails.texture_for(ui.ctx(), sound) {
+        let img_rect = rect.shrink(1.0);
+        painter.image(
+            tex.id(),
+            img_rect,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+        // Dark bottom scrim so title remains legible over bright cover images
+        let scrim = Rect::from_min_max(
+            Pos2::new(img_rect.min.x, img_rect.max.y - 26.0),
+            img_rect.max,
+        );
+        painter.rect_filled(
+            scrim,
+            CornerRadius {
+                nw: 0,
+                ne: 0,
+                sw: 6,
+                se: 6,
+            },
+            Color32::from_black_alpha(175),
+        );
+    }
+
+    let stroke = if is_jingle_playing {
+        Stroke::new(2.0_f32, accent_a)
+    } else if hovered {
+        Stroke::new(1.4_f32, dim_color(text_col, 0.55))
+    } else {
+        Stroke::new(1.0_f32, divider)
+    };
+    painter.rect_stroke(rect, CornerRadius::same(7), stroke, StrokeKind::Inside);
+
+    // Compact A / B load pills at top corners
+    let pill_sz = Vec2::new(20.0, 16.0);
+    let btn_a_rect = Rect::from_min_size(rect.min + Vec2::splat(4.0), pill_sz);
+    let btn_b_rect = Rect::from_min_size(
+        Pos2::new(rect.max.x - pill_sz.x - 4.0, rect.min.y + 4.0),
+        pill_sz,
+    );
+
+    let a_resp = ui
+        .interact(btn_a_rect, ui.id().with(("dj_load_a", &sound.id)), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(format!("Load '{}' onto Deck A", sound.title));
+    let b_resp = ui
+        .interact(btn_b_rect, ui.id().with(("dj_load_b", &sound.id)), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(format!("Load '{}' onto Deck B", sound.title));
+
+    let show_pills = hovered || loaded_a || loaded_b || a_resp.hovered() || b_resp.hovered();
+    if show_pills {
+        paint_deck_pill(ui.painter(), btn_a_rect, "A", accent_a, loaded_a || a_resp.hovered(), text_col);
+        paint_deck_pill(ui.painter(), btn_b_rect, "B", accent_b, loaded_b || b_resp.hovered(), text_col);
+    }
+
+    let caption_rect = Rect::from_min_max(
+        Pos2::new(rect.min.x + 5.0, rect.max.y - 24.0),
+        Pos2::new(rect.max.x - 5.0, rect.max.y - 3.0),
+    );
+    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(caption_rect), |ui| {
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(&sound.title)
+                        .size(10.5)
+                        .strong()
+                        .color(Color32::WHITE),
+                )
+                .truncate(),
+            );
+            ui.label(
+                egui::RichText::new(sound.formatted_duration())
+                    .size(9.0)
+                    .monospace()
+                    .color(dim_color(Color32::WHITE, 0.72)),
+            );
+        });
+    });
+
+    if a_resp.clicked() {
+        action.load_deck = Some((DeckId::A, sound.id.clone()));
+    } else if b_resp.clicked() {
+        action.load_deck = Some((DeckId::B, sound.id.clone()));
+    } else if tile_resp.drag_started()
+        && let Some(pos) = ui.input(|i| i.pointer.interact_pos())
+    {
+        ui.data_mut(|d| {
+            d.insert_temp(
+                drag_key,
+                DjPadDragState {
+                    sound_id: sound.id.clone(),
+                    title: sound.title.clone(),
+                    press_pos: pos,
+                    active: false,
+                },
+            );
+        });
+    } else if tile_resp.clicked() {
+        action.play_jingle_id = Some(sound.id.clone());
+    }
+}
+
+fn paint_deck_pill(
+    painter: &egui::Painter,
+    rect: Rect,
+    label: &str,
+    accent: Color32,
+    highlighted: bool,
+    text_col: Color32,
+) {
+    let fill = if highlighted {
+        accent
+    } else {
+        Color32::from_black_alpha(170)
+    };
+    let fg = if highlighted {
+        contrast_fg(accent)
+    } else {
+        text_col
+    };
+    painter.rect_filled(rect, CornerRadius::same(4), fill);
+    painter.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        egui::FontId::proportional(9.5),
+        fg,
+    );
+}
+
+fn complementary_deck_b_accent(accent_a: Color32) -> Color32 {
+    if accent_a.b() > accent_a.r().saturating_add(20) {
+        Color32::from_rgb(245, 158, 66)
+    } else {
+        Color32::from_rgb(56, 189, 248)
+    }
+}
+
+fn contrast_fg(bg: Color32) -> Color32 {
+    let luma = 0.299 * bg.r() as f32 + 0.587 * bg.g() as f32 + 0.114 * bg.b() as f32;
+    if luma > 175.0 {
+        Color32::from_rgb(0x2B, 0x25, 0x20)
+    } else {
+        Color32::WHITE
+    }
+}
+
+fn text_col_for_track(track: Color32) -> Color32 {
+    let luma = 0.299 * track.r() as f32 + 0.587 * track.g() as f32 + 0.114 * track.b() as f32;
+    if luma > 160.0 {
+        Color32::WHITE
+    } else {
+        Color32::from_rgb(220, 228, 240)
+    }
+}
+
+fn format_mm_ss(secs: f32) -> String {
+    let total = secs.max(0.0).floor() as u32;
+    format!("{:02}:{:02}", total / 60, total % 60)
+}
+
+fn dim_color(color: Color32, factor: f32) -> Color32 {
+    Color32::from_rgba_unmultiplied(
+        color.r(),
+        color.g(),
+        color.b(),
+        (color.a() as f32 * factor).clamp(0.0, 255.0) as u8,
+    )
+}
