@@ -4,6 +4,7 @@ use eframe::egui::{
     self, Color32, CornerRadius, Id, LayerId, Order, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2,
 };
 
+use crate::audio::bpm::{self, TapTempo};
 use crate::audio::{AudioEngine, DECK_MAX_GAIN, DECK_MIN_GAIN, DeckId, DeckSnapshot};
 use crate::config::{AppConfig, MAX_PLAYBACK_SPEED, MIN_PLAYBACK_SPEED, SoundItem, rgb_to_color32};
 use crate::ui::ThumbnailLoader;
@@ -13,6 +14,7 @@ use crate::ui::ThumbnailLoader;
 pub struct DjAction {
     pub play_jingle_id: Option<String>,
     pub load_deck: Option<(DeckId, String)>,
+    pub set_deck_bpm: Option<(DeckId, f32)>,
 }
 
 #[derive(Clone, Default)]
@@ -95,6 +97,7 @@ pub fn render_dj_mode(
         DeckId::A,
         deck_a_rect,
         &snap_a,
+        &snap_b,
         path_a.as_deref(),
         audio,
         accent_a,
@@ -104,6 +107,7 @@ pub fn render_dj_mode(
         track_col,
         text_col,
         drop_hover_a,
+        &mut action,
     );
 
     render_mixer_panel(
@@ -126,6 +130,7 @@ pub fn render_dj_mode(
         DeckId::B,
         deck_b_rect,
         &snap_b,
+        &snap_a,
         path_b.as_deref(),
         audio,
         accent_b,
@@ -135,6 +140,7 @@ pub fn render_dj_mode(
         track_col,
         text_col,
         drop_hover_b,
+        &mut action,
     );
 
     render_library_dock(
@@ -166,6 +172,7 @@ fn render_deck_panel(
     deck: DeckId,
     rect: Rect,
     snap: &DeckSnapshot,
+    other_snap: &DeckSnapshot,
     audio_path: Option<&std::path::Path>,
     audio: &AudioEngine,
     deck_accent: Color32,
@@ -175,6 +182,7 @@ fn render_deck_panel(
     track_col: Color32,
     text_col: Color32,
     drop_hover: bool,
+    action: &mut DjAction,
 ) {
     let painter = ui.painter();
     painter.rect_filled(rect, CornerRadius::same(10), card_bg);
@@ -188,10 +196,15 @@ fn render_deck_panel(
     painter.rect_stroke(rect, CornerRadius::same(10), border_stroke, StrokeKind::Inside);
 
     let inner = rect.shrink(10.0);
-    let header_h = 26.0;
+    let header_h = 22.0;
     let header_rect = Rect::from_min_size(inner.min, Vec2::new(inner.width(), header_h));
+    let bpm_bar_h = 24.0;
+    let bpm_bar_rect = Rect::from_min_size(
+        Pos2::new(inner.min.x, header_rect.max.y + 4.0),
+        Vec2::new(inner.width(), bpm_bar_h),
+    );
     let body_rect = Rect::from_min_max(
-        Pos2::new(inner.min.x, header_rect.max.y + 8.0),
+        Pos2::new(inner.min.x, bpm_bar_rect.max.y + 6.0),
         inner.max,
     );
 
@@ -213,7 +226,7 @@ fn render_deck_panel(
         format_mm_ss(snap.position_secs),
         format_mm_ss(snap.duration_secs)
     );
-    let right_meta = format!("{time_str}   {:.2}x", snap.pitch);
+    let right_meta = format!("{time_str}  {:.2}x", snap.pitch);
     let meta_font = egui::FontId::monospace(10.5);
     let meta_galley = ui
         .painter()
@@ -249,8 +262,22 @@ fn render_deck_panel(
         });
     });
 
-    // Split body into left Waveform+Transport and right Pitch strip
-    let pitch_strip_w = 48.0;
+    // BPM Readout, Manual Correction (÷2, ×2, TAP), and SYNC Row
+    render_deck_bpm_bar(
+        ui,
+        deck,
+        bpm_bar_rect,
+        snap,
+        other_snap,
+        audio,
+        deck_accent,
+        surface,
+        text_col,
+        action,
+    );
+
+    // Split body into left Waveform+Transport and right Pitch+Nudge strip
+    let pitch_strip_w = 56.0;
     let pitch_rect = Rect::from_min_max(
         Pos2::new((body_rect.max.x - pitch_strip_w).max(body_rect.min.x + 80.0), body_rect.min.y),
         body_rect.max,
@@ -260,13 +287,13 @@ fn render_deck_panel(
         Pos2::new((pitch_rect.min.x - 8.0).max(body_rect.min.x + 40.0), body_rect.max.y),
     );
 
-    let transport_h = 30.0;
+    let transport_h = 28.0;
     let waveform_rect = Rect::from_min_max(
         main_rect.min,
-        Pos2::new(main_rect.max.x, (main_rect.max.y - transport_h - 8.0).max(main_rect.min.y + 44.0)),
+        Pos2::new(main_rect.max.x, (main_rect.max.y - transport_h - 6.0).max(main_rect.min.y + 44.0)),
     );
     let transport_rect = Rect::from_min_max(
-        Pos2::new(main_rect.min.x, waveform_rect.max.y + 8.0),
+        Pos2::new(main_rect.min.x, waveform_rect.max.y + 6.0),
         main_rect.max,
     );
 
@@ -286,7 +313,157 @@ fn render_deck_panel(
     );
 
     render_deck_transport(ui, deck, transport_rect, snap, audio, deck_accent, surface, text_col);
-    render_vertical_pitch_strip(ui, deck, pitch_rect, snap.pitch, audio, deck_accent, surface, track_col, text_col);
+    render_vertical_pitch_strip(
+        ui,
+        deck,
+        pitch_rect,
+        snap.pitch,
+        snap.nudge,
+        snap.sound_id.is_some(),
+        audio,
+        deck_accent,
+        surface,
+        track_col,
+        text_col,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_deck_bpm_bar(
+    ui: &mut egui::Ui,
+    deck: DeckId,
+    rect: Rect,
+    snap: &DeckSnapshot,
+    other_snap: &DeckSnapshot,
+    audio: &AudioEngine,
+    deck_accent: Color32,
+    surface: Color32,
+    text_col: Color32,
+    action: &mut DjAction,
+) {
+    let loaded = snap.sound_id.is_some();
+    let bpm_matched = match (snap.effective_bpm, other_snap.effective_bpm) {
+        (Some(a), Some(b)) => (a - b).abs() < 0.1,
+        _ => false,
+    };
+    let can_sync = snap.effective_bpm.is_some() && other_snap.effective_bpm.is_some();
+
+    let bpm_label = if !loaded {
+        "--.- BPM".to_string()
+    } else if snap.bpm_analyzing {
+        "Analyzing...".to_string()
+    } else if let Some(eff) = snap.effective_bpm {
+        format!("{eff:.1} BPM")
+    } else {
+        "--.- BPM".to_string()
+    };
+
+    let bpm_color = if !loaded || (snap.effective_bpm.is_none() && !snap.bpm_analyzing) {
+        dim_color(text_col, 0.52)
+    } else if snap.bpm_analyzing {
+        deck_accent
+    } else {
+        text_col
+    };
+
+    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(rect), |ui| {
+        ui.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.label(
+                egui::RichText::new(bpm_label)
+                    .monospace()
+                    .strong()
+                    .size(12.0)
+                    .color(bpm_color),
+            );
+
+            let has_bpm = loaded && snap.base_bpm.is_some();
+            if ui
+                .add_enabled(
+                    has_bpm,
+                    egui::Button::new(egui::RichText::new("\u{00f7}2").size(10.5))
+                        .min_size(Vec2::new(24.0, 20.0)),
+                )
+                .on_hover_text("Halve detected BPM (\u{00f7}2)")
+                .clicked()
+                && let Some(base) = snap.base_bpm
+                && let Some(halved) = bpm::clamp_and_round_bpm(base * 0.5)
+            {
+                action.set_deck_bpm = Some((deck, halved));
+            }
+
+            if ui
+                .add_enabled(
+                    has_bpm,
+                    egui::Button::new(egui::RichText::new("\u{00d7}2").size(10.5))
+                        .min_size(Vec2::new(24.0, 20.0)),
+                )
+                .on_hover_text("Double detected BPM (\u{00d7}2)")
+                .clicked()
+                && let Some(base) = snap.base_bpm
+                && let Some(doubled) = bpm::clamp_and_round_bpm(base * 2.0)
+            {
+                action.set_deck_bpm = Some((deck, doubled));
+            }
+
+            if ui
+                .add_enabled(
+                    loaded,
+                    egui::Button::new(egui::RichText::new("TAP").size(10.0).strong())
+                        .min_size(Vec2::new(30.0, 20.0)),
+                )
+                .on_hover_text("Tap repeatedly to set track BPM manually")
+                .clicked()
+            {
+                let tap_key = Id::new(("dj_tap_tempo", deck.index()));
+                let mut tap: TapTempo = ui.data(|d| d.get_temp(tap_key)).unwrap_or_default();
+                let tapped = tap.tap();
+                ui.data_mut(|d| d.insert_temp(tap_key, tap));
+                if let Some(eff_tapped) = tapped
+                    && let Some(base) = bpm::clamp_and_round_bpm(eff_tapped / snap.pitch.max(0.1))
+                {
+                    action.set_deck_bpm = Some((deck, base));
+                }
+            }
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let sync_fill = if bpm_matched {
+                    deck_accent
+                } else {
+                    surface
+                };
+                let sync_fg = if bpm_matched {
+                    contrast_fg(deck_accent)
+                } else {
+                    text_col
+                };
+                let sync_stroke = if can_sync && !bpm_matched {
+                    Stroke::new(1.0_f32, dim_color(deck_accent, 0.7))
+                } else {
+                    Stroke::NONE
+                };
+                if ui
+                    .add_enabled(
+                        can_sync,
+                        egui::Button::new(
+                            egui::RichText::new("SYNC").size(10.5).strong().color(sync_fg),
+                        )
+                        .fill(sync_fill)
+                        .stroke(sync_stroke)
+                        .min_size(Vec2::new(44.0, 20.0)),
+                    )
+                    .on_hover_text(format!(
+                        "Match {} tempo to {} effective BPM",
+                        deck.label(),
+                        deck.other().label()
+                    ))
+                    .clicked()
+                {
+                    audio.deck_sync_to_other(deck);
+                }
+            });
+        });
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -452,6 +629,7 @@ fn render_deck_transport(
     let loaded = snap.sound_id.is_some();
     ui.allocate_new_ui(egui::UiBuilder::new().max_rect(rect), |ui| {
         ui.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
             let play_label = if snap.is_playing { "Pause" } else { "Play" };
             let play_fill = if snap.is_playing {
                 deck_accent
@@ -468,7 +646,7 @@ fn render_deck_transport(
                     loaded,
                     egui::Button::new(egui::RichText::new(play_label).strong().color(play_fg))
                         .fill(play_fill)
-                        .min_size(Vec2::new(54.0, 26.0)),
+                        .min_size(Vec2::new(46.0, 24.0)),
                 )
                 .clicked()
             {
@@ -478,7 +656,7 @@ fn render_deck_transport(
             if ui
                 .add_enabled(
                     loaded,
-                    egui::Button::new("Stop").min_size(Vec2::new(42.0, 26.0)),
+                    egui::Button::new("Stop").min_size(Vec2::new(36.0, 24.0)),
                 )
                 .on_hover_text("Stop playback and return to Cue point")
                 .clicked()
@@ -489,7 +667,7 @@ fn render_deck_transport(
             if ui
                 .add_enabled(
                     loaded,
-                    egui::Button::new("Cue").min_size(Vec2::new(40.0, 26.0)),
+                    egui::Button::new("Cue").min_size(Vec2::new(34.0, 24.0)),
                 )
                 .on_hover_text("Jump immediately to stored Cue point")
                 .clicked()
@@ -500,7 +678,7 @@ fn render_deck_transport(
             if ui
                 .add_enabled(
                     loaded,
-                    egui::Button::new("Set Cue").min_size(Vec2::new(54.0, 26.0)),
+                    egui::Button::new("Set Cue").min_size(Vec2::new(48.0, 24.0)),
                 )
                 .on_hover_text("Save current playhead as Cue point")
                 .clicked()
@@ -523,7 +701,7 @@ fn render_deck_transport(
                     loaded,
                     egui::Button::new(egui::RichText::new("Loop").color(loop_fg))
                         .fill(loop_fill)
-                        .min_size(Vec2::new(44.0, 26.0)),
+                        .min_size(Vec2::new(38.0, 24.0)),
                 )
                 .on_hover_text("Loop track between trim bounds (or full track)")
                 .clicked()
@@ -540,13 +718,15 @@ fn render_vertical_pitch_strip(
     deck: DeckId,
     rect: Rect,
     pitch: f32,
+    current_nudge: f32,
+    loaded: bool,
     audio: &AudioEngine,
     deck_accent: Color32,
     surface: Color32,
     track_col: Color32,
     text_col: Color32,
 ) {
-    let label_rect = Rect::from_min_size(rect.min, Vec2::new(rect.width(), 14.0));
+    let label_rect = Rect::from_min_size(rect.min, Vec2::new(rect.width(), 13.0));
     ui.painter().text(
         label_rect.center(),
         egui::Align2::CENTER_CENTER,
@@ -555,14 +735,27 @@ fn render_vertical_pitch_strip(
         dim_color(text_col, 0.72),
     );
 
-    let reset_h = 20.0;
+    let reset_h = 18.0;
+    let nudge_h = 18.0;
+    let nudge_gap = 3.0;
     let reset_rect = Rect::from_min_max(
         Pos2::new(rect.min.x + 1.0, rect.max.y - reset_h),
         Pos2::new(rect.max.x - 1.0, rect.max.y),
     );
+    let nudge_plus_rect = Rect::from_min_max(
+        Pos2::new(rect.min.x + 1.0, reset_rect.min.y - 4.0 - nudge_h),
+        Pos2::new(rect.max.x - 1.0, reset_rect.min.y - 4.0),
+    );
+    let nudge_minus_rect = Rect::from_min_max(
+        Pos2::new(rect.min.x + 1.0, nudge_plus_rect.min.y - nudge_gap - nudge_h),
+        Pos2::new(rect.max.x - 1.0, nudge_plus_rect.min.y - nudge_gap),
+    );
     let slider_rect = Rect::from_min_max(
-        Pos2::new(rect.min.x + 6.0, label_rect.max.y + 4.0),
-        Pos2::new(rect.max.x - 6.0, (reset_rect.min.y - 6.0).max(label_rect.max.y + 44.0)),
+        Pos2::new(rect.min.x + 10.0, label_rect.max.y + 4.0),
+        Pos2::new(
+            rect.max.x - 10.0,
+            (nudge_minus_rect.min.y - 5.0).max(label_rect.max.y + 36.0),
+        ),
     );
 
     let mut cur_pitch = pitch;
@@ -581,6 +774,40 @@ fn render_vertical_pitch_strip(
         &tip,
     ) {
         audio.deck_set_pitch(deck, cur_pitch);
+    }
+
+    let nudge_minus_held = loaded
+        && paint_momentary_nudge_button(
+            ui,
+            ("dj_nudge_minus", deck.index()),
+            nudge_minus_rect,
+            "< Nudge",
+            deck_accent,
+            surface,
+            text_col,
+            "Hold to temporarily bend tempo -3% (phase align)",
+        );
+    let nudge_plus_held = loaded
+        && paint_momentary_nudge_button(
+            ui,
+            ("dj_nudge_plus", deck.index()),
+            nudge_plus_rect,
+            "Nudge >",
+            deck_accent,
+            surface,
+            text_col,
+            "Hold to temporarily bend tempo +3% (phase align)",
+        );
+
+    let next_nudge = if nudge_minus_held && !nudge_plus_held {
+        -1.0
+    } else if nudge_plus_held && !nudge_minus_held {
+        1.0
+    } else {
+        0.0
+    };
+    if (next_nudge - current_nudge).abs() > 1e-3 {
+        audio.deck_set_nudge(deck, next_nudge);
     }
 
     let reset_resp = ui
@@ -610,6 +837,45 @@ fn render_vertical_pitch_strip(
     if reset_resp.clicked() {
         audio.deck_set_pitch(deck, 1.0);
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_momentary_nudge_button(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    rect: Rect,
+    label: &str,
+    deck_accent: Color32,
+    surface: Color32,
+    text_col: Color32,
+    tooltip: &str,
+) -> bool {
+    let resp = ui
+        .interact(rect, ui.id().with(id_salt), Sense::click_and_drag())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tooltip);
+    let held = resp.is_pointer_button_down_on();
+    let fill = if held {
+        deck_accent
+    } else if resp.hovered() {
+        dim_color(deck_accent, 0.32)
+    } else {
+        surface
+    };
+    let fg = if held {
+        contrast_fg(deck_accent)
+    } else {
+        text_col
+    };
+    ui.painter().rect_filled(rect, CornerRadius::same(4), fill);
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        egui::FontId::proportional(9.5),
+        fg,
+    );
+    held
 }
 
 #[allow(clippy::too_many_arguments)]

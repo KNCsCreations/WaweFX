@@ -14,11 +14,11 @@ use rodio::Source;
 
 use crate::audio::{
     ActiveSound, AudioBackend, AudioDeviceList, AudioEngineStatus, DECK_MAX_GAIN, DECK_MIN_GAIN,
-    DeckId, DeckSnapshot, DecodedSoundBuffer, crossfader_gains,
+    DECK_NUDGE_OFFSET, DeckId, DeckSnapshot, DecodedSoundBuffer, crossfader_gains,
 };
 use crate::config::{
-    AudioRoutingConfig, MAX_PLAYBACK_SPEED, MAX_STREAM_VOLUME, MIN_PLAYBACK_SPEED,
-    MIN_STREAM_VOLUME, TARGET_CHANNELS, TARGET_SAMPLE_RATE,
+    AudioRoutingConfig, MAX_BPM_VALUE, MAX_PLAYBACK_SPEED, MAX_STREAM_VOLUME, MIN_BPM_VALUE,
+    MIN_PLAYBACK_SPEED, MIN_STREAM_VOLUME, TARGET_CHANNELS, TARGET_SAMPLE_RATE,
 };
 
 /// Power-of-two capacity (stereo frames) for the lock-free physical microphone ring buffer.
@@ -580,6 +580,9 @@ struct SharedDeckState {
     pitch_bits: AtomicU32,
     gain_bits: AtomicU32,
     peak_level_bits: AtomicU32,
+    base_bpm_bits: AtomicU32,
+    bpm_analyzing: AtomicBool,
+    nudge_bits: AtomicU32,
 }
 
 impl SharedDeckState {
@@ -599,6 +602,9 @@ impl SharedDeckState {
             pitch_bits: AtomicU32::new(1.0f32.to_bits()),
             gain_bits: AtomicU32::new(1.0f32.to_bits()),
             peak_level_bits: AtomicU32::new(0.0f32.to_bits()),
+            base_bpm_bits: AtomicU32::new(0.0f32.to_bits()),
+            bpm_analyzing: AtomicBool::new(false),
+            nudge_bits: AtomicU32::new(0.0f32.to_bits()),
         }
     }
 
@@ -612,6 +618,24 @@ impl SharedDeckState {
     fn gain(&self) -> f32 {
         f32::from_bits(self.gain_bits.load(Ordering::Relaxed))
             .clamp(DECK_MIN_GAIN, DECK_MAX_GAIN)
+    }
+
+    #[inline]
+    fn base_bpm(&self) -> Option<f32> {
+        let v = f32::from_bits(self.base_bpm_bits.load(Ordering::Acquire));
+        (v.is_finite() && v >= MIN_BPM_VALUE && v <= MAX_BPM_VALUE).then_some(v)
+    }
+
+    #[inline]
+    fn nudge(&self) -> f32 {
+        let n = f32::from_bits(self.nudge_bits.load(Ordering::Relaxed));
+        if n.is_finite() { n.clamp(-1.0, 1.0) } else { 0.0 }
+    }
+
+    #[inline]
+    fn effective_pitch(&self) -> f32 {
+        (self.pitch() * (1.0 + self.nudge() * DECK_NUDGE_OFFSET))
+            .clamp(MIN_PLAYBACK_SPEED, MAX_PLAYBACK_SPEED)
     }
 }
 
@@ -1314,6 +1338,13 @@ impl AudioBackend for SoftwareMixerBackend {
         state
             .peak_level_bits
             .store(0.0f32.to_bits(), Ordering::Release);
+        state
+            .base_bpm_bits
+            .store(0.0f32.to_bits(), Ordering::Release);
+        state.bpm_analyzing.store(false, Ordering::Release);
+        state
+            .nudge_bits
+            .store(0.0f32.to_bits(), Ordering::Release);
 
         if let Ok(mut guard) = state.loaded_sound.write() {
             *guard = Some(sound);
@@ -1338,6 +1369,13 @@ impl AudioBackend for SoftwareMixerBackend {
             .store(0.0f64.to_bits(), Ordering::Release);
         state
             .peak_level_bits
+            .store(0.0f32.to_bits(), Ordering::Release);
+        state
+            .base_bpm_bits
+            .store(0.0f32.to_bits(), Ordering::Release);
+        state.bpm_analyzing.store(false, Ordering::Release);
+        state
+            .nudge_bits
             .store(0.0f32.to_bits(), Ordering::Release);
         if let Ok(mut guard) = state.loaded_sound.write() {
             *guard = None;
@@ -1475,6 +1513,45 @@ impl AudioBackend for SoftwareMixerBackend {
             .store(clamped.to_bits(), Ordering::Relaxed);
     }
 
+    fn deck_set_base_bpm(&self, deck: DeckId, bpm: Option<f32>) {
+        let bits = bpm
+            .and_then(crate::audio::bpm::clamp_and_round_bpm)
+            .unwrap_or(0.0)
+            .to_bits();
+        self.shared.decks[deck.index()]
+            .base_bpm_bits
+            .store(bits, Ordering::Release);
+    }
+
+    fn deck_set_bpm_analyzing(&self, deck: DeckId, analyzing: bool) {
+        self.shared.decks[deck.index()]
+            .bpm_analyzing
+            .store(analyzing, Ordering::Release);
+    }
+
+    fn deck_set_nudge(&self, deck: DeckId, nudge_dir: f32) {
+        let clamped = if nudge_dir.is_finite() {
+            nudge_dir.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        self.shared.decks[deck.index()]
+            .nudge_bits
+            .store(clamped.to_bits(), Ordering::Relaxed);
+    }
+
+    fn deck_sync_to_other(&self, deck: DeckId) -> bool {
+        let this = &self.shared.decks[deck.index()];
+        let other = &self.shared.decks[deck.other().index()];
+        let (Some(this_base), Some(other_base)) = (this.base_bpm(), other.base_bpm()) else {
+            return false;
+        };
+        let target_bpm = other_base * other.pitch();
+        let next_pitch = (target_bpm / this_base).clamp(MIN_PLAYBACK_SPEED, MAX_PLAYBACK_SPEED);
+        this.pitch_bits.store(next_pitch.to_bits(), Ordering::Relaxed);
+        true
+    }
+
     fn deck_snapshot(&self, deck: DeckId) -> DeckSnapshot {
         let state = &self.shared.decks[deck.index()];
         let sr = TARGET_SAMPLE_RATE as f64;
@@ -1489,6 +1566,8 @@ impl AudioBackend for SoftwareMixerBackend {
         let le = state.loop_end_frame.load(Ordering::Acquire);
         let pos_frames = f64::from_bits(state.pos_frames_bits.load(Ordering::Acquire));
         let cue_frames = f64::from_bits(state.cue_frame_bits.load(Ordering::Acquire));
+        let pitch = state.pitch();
+        let base_bpm = state.base_bpm();
 
         DeckSnapshot {
             sound_id,
@@ -1500,9 +1579,13 @@ impl AudioBackend for SoftwareMixerBackend {
             trim_end_secs: (le as f64 / sr) as f32,
             is_playing: state.is_playing.load(Ordering::Acquire),
             loop_enabled: state.loop_enabled.load(Ordering::Acquire),
-            pitch: state.pitch(),
+            pitch,
             gain: state.gain(),
             peak_level: f32::from_bits(state.peak_level_bits.load(Ordering::Relaxed)),
+            base_bpm,
+            effective_bpm: base_bpm.map(|b| b * pitch),
+            bpm_analyzing: state.bpm_analyzing.load(Ordering::Acquire),
+            nudge: state.nudge(),
         }
     }
 
@@ -1642,7 +1725,7 @@ fn advance_deck_fallback_clock(deck: &SharedDeckState, dt_secs: f64) {
         return;
     }
 
-    let speed = deck.pitch() as f64;
+    let speed = deck.effective_pitch() as f64;
     let cur = f64::from_bits(deck.pos_frames_bits.load(Ordering::Acquire));
     let next = cur + dt_secs * TARGET_SAMPLE_RATE as f64 * speed;
     let loop_enabled = deck.loop_enabled.load(Ordering::Acquire);
@@ -2059,7 +2142,7 @@ where
                     deck_playing[i] = shared.decks[i].is_playing.load(Ordering::Acquire);
                     deck_loop[i] = shared.decks[i].loop_enabled.load(Ordering::Acquire);
                     deck_gain[i] = shared.decks[i].gain();
-                    let target_pitch = shared.decks[i].pitch() as f64;
+                    let target_pitch = shared.decks[i].effective_pitch() as f64;
                     if !deck_playing[i] || deck_states[i].sound.is_none() {
                         deck_states[i].pitch_smoother.snap_to(target_pitch);
                     } else {
@@ -2719,6 +2802,46 @@ mod tests {
 
         backend.deck_stop(DeckId::A);
         assert!(!backend.deck_snapshot(DeckId::A).is_playing);
+    }
+
+    #[test]
+    fn deck_sync_matches_other_deck_effective_bpm_and_nudge_bends_pitch() {
+        let backend = SoftwareMixerBackend::new_headless(&AudioRoutingConfig::default());
+        let shared = backend.shared_state();
+
+        let make_track = |id: &str| {
+            Arc::new(ActiveSoundData {
+                id: id.to_string(),
+                title: id.to_string(),
+                samples: Arc::new(vec![0.1; 16]),
+                frame_count: 8,
+                trim_start_frame: 0,
+                trim_end_frame: 8,
+                volume_trim: 1.0,
+            })
+        };
+
+        backend.deck_load(DeckId::A, make_track("track-a"));
+        backend.deck_load(DeckId::B, make_track("track-b"));
+        backend.deck_set_base_bpm(DeckId::A, Some(120.0));
+        backend.deck_set_base_bpm(DeckId::B, Some(128.0));
+        backend.deck_set_pitch(DeckId::B, 1.05); // 134.4 effective BPM
+
+        assert!(backend.deck_sync_to_other(DeckId::A));
+        let snap_a = backend.deck_snapshot(DeckId::A);
+        let snap_b = backend.deck_snapshot(DeckId::B);
+        assert!((snap_a.pitch - 1.12).abs() < 1e-4);
+        assert!(
+            (snap_a.effective_bpm.unwrap() - snap_b.effective_bpm.unwrap()).abs() < 0.05
+        );
+
+        // Nudge bends effective resampling pitch by +/-3% without overwriting stored slider pitch.
+        backend.deck_set_nudge(DeckId::A, 1.0);
+        assert!((shared.decks[DeckId::A.index()].effective_pitch() - 1.12 * 1.03).abs() < 1e-4);
+        backend.deck_set_nudge(DeckId::A, -1.0);
+        assert!((shared.decks[DeckId::A.index()].effective_pitch() - 1.12 * 0.97).abs() < 1e-4);
+        backend.deck_set_nudge(DeckId::A, 0.0);
+        assert!((shared.decks[DeckId::A.index()].effective_pitch() - 1.12).abs() < 1e-4);
     }
 }
 

@@ -1,4 +1,5 @@
 pub mod apo_installer;
+pub mod bpm;
 pub mod mixer;
 pub mod yt_downloader;
 
@@ -16,6 +17,8 @@ pub const PREVIEW_SOUND_ID: &str = "__wawefx_trim_preview__";
 /// Allowed per-deck gain range (`0.0` muted to `1.5` boost) in DJ Mode.
 pub const DECK_MIN_GAIN: f32 = 0.0;
 pub const DECK_MAX_GAIN: f32 = 1.5;
+/// Momentary ±3% pitch-bend offset applied while holding DJ `Nudge -` / `Nudge +`.
+pub const DECK_NUDGE_OFFSET: f32 = 0.03;
 
 /// Identifies one of the two independent DJ Mode playback decks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -28,6 +31,14 @@ impl DeckId {
     /// Zero-based deck array index (`0` for Deck A, `1` for Deck B).
     pub const fn index(self) -> usize {
         self as usize
+    }
+
+    /// Returns the opposite DJ deck (`A <-> B`).
+    pub const fn other(self) -> Self {
+        match self {
+            DeckId::A => DeckId::B,
+            DeckId::B => DeckId::A,
+        }
     }
 
     /// Display label (`Deck A` or `Deck B`).
@@ -62,6 +73,10 @@ pub struct DeckSnapshot {
     pub pitch: f32,
     pub gain: f32,
     pub peak_level: f32,
+    pub base_bpm: Option<f32>,
+    pub effective_bpm: Option<f32>,
+    pub bpm_analyzing: bool,
+    pub nudge: f32,
 }
 
 impl Default for DeckSnapshot {
@@ -79,6 +94,10 @@ impl Default for DeckSnapshot {
             pitch: 1.0,
             gain: 1.0,
             peak_level: 0.0,
+            base_bpm: None,
+            effective_bpm: None,
+            bpm_analyzing: false,
+            nudge: 0.0,
         }
     }
 }
@@ -211,6 +230,12 @@ pub trait AudioBackend: Send + Sync {
     fn deck_toggle_loop(&self, _deck: DeckId) {}
     fn deck_set_pitch(&self, _deck: DeckId, _pitch: f32) {}
     fn deck_set_gain(&self, _deck: DeckId, _gain: f32) {}
+    fn deck_set_base_bpm(&self, _deck: DeckId, _bpm: Option<f32>) {}
+    fn deck_set_bpm_analyzing(&self, _deck: DeckId, _analyzing: bool) {}
+    fn deck_set_nudge(&self, _deck: DeckId, _nudge_dir: f32) {}
+    fn deck_sync_to_other(&self, _deck: DeckId) -> bool {
+        false
+    }
     fn deck_snapshot(&self, _deck: DeckId) -> DeckSnapshot {
         DeckSnapshot::default()
     }
@@ -570,6 +595,30 @@ impl AudioEngine {
 
     pub fn crossfader(&self) -> f32 {
         self.backend.crossfader()
+    }
+
+    /// Returns the already-decoded stereo 48 kHz samples for `sound_id` if cached in memory.
+    pub fn cached_decoded_samples(&self, sound_id: &str) -> Option<Arc<Vec<f32>>> {
+        self.decoded_cache
+            .read()
+            .ok()
+            .and_then(|guard| guard.get(sound_id).map(|b| Arc::clone(&b.samples)))
+    }
+
+    pub fn deck_set_base_bpm(&self, deck: DeckId, bpm: Option<f32>) {
+        self.backend.deck_set_base_bpm(deck, bpm);
+    }
+
+    pub fn deck_set_bpm_analyzing(&self, deck: DeckId, analyzing: bool) {
+        self.backend.deck_set_bpm_analyzing(deck, analyzing);
+    }
+
+    pub fn deck_set_nudge(&self, deck: DeckId, nudge_dir: f32) {
+        self.backend.deck_set_nudge(deck, nudge_dir);
+    }
+
+    pub fn deck_sync_to_other(&self, deck: DeckId) -> bool {
+        self.backend.deck_sync_to_other(deck)
     }
 
     pub fn any_deck_playing(&self) -> bool {

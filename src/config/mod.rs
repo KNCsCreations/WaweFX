@@ -27,6 +27,10 @@ pub const TARGET_SAMPLE_RATE: u32 = 48_000;
 /// Uniform internal audio mixer channel count (stereo).
 pub const TARGET_CHANNELS: u16 = 2;
 
+/// Persistent DJ tempo bounds (30..=300 BPM).
+pub const MIN_BPM_VALUE: f32 = 30.0;
+pub const MAX_BPM_VALUE: f32 = 300.0;
+
 /// Minimum and maximum supported playback speed/pitch factor.
 pub const MIN_PLAYBACK_SPEED: f32 = 0.5;
 pub const MAX_PLAYBACK_SPEED: f32 = 2.0;
@@ -104,6 +108,8 @@ pub struct SoundItem {
     #[serde(default = "default_one")]
     pub trim_end: f32,
     pub shortcut: Option<String>,
+    #[serde(default)]
+    pub bpm: Option<f32>,
 }
 
 impl Default for SoundItem {
@@ -118,6 +124,7 @@ impl Default for SoundItem {
             trim_start: 0.0,
             trim_end: 1.0,
             shortcut: None,
+            bpm: None,
         }
     }
 }
@@ -140,6 +147,7 @@ impl SoundItem {
             trim_start: 0.0,
             trim_end: 1.0,
             shortcut: None,
+            bpm: None,
         }
     }
 
@@ -936,6 +944,10 @@ impl AppConfig {
             let (trim_start, trim_end) = sanitize_trim_range(sound.trim_start, sound.trim_end);
             sound.trim_start = trim_start;
             sound.trim_end = trim_end;
+            sound.bpm = sound
+                .bpm
+                .filter(|v| v.is_finite() && *v >= MIN_BPM_VALUE && *v <= MAX_BPM_VALUE)
+                .map(|v| (v * 10.0).round() / 10.0);
         }
         if let Some(selected) = &self.selected_sound_id
             && !self.sounds.iter().any(|s| &s.id == selected)
@@ -1518,6 +1530,25 @@ mod tests {
 
         let loaded = AppConfig::load_from_path(&path).expect("load dj mode config");
         assert_eq!(loaded.active_mode, AppMode::DjMode);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sound_bpm_sanitizes_and_roundtrips() {
+        let mut cfg = AppConfig::default();
+        let mut valid = SoundItem::new("House Beat", PathBuf::from("sounds/house.mp3"), None, 32.0);
+        valid.bpm = Some(128.04);
+        let mut invalid = SoundItem::new("Bad Bpm", PathBuf::from("sounds/bad.mp3"), None, 5.0);
+        invalid.bpm = Some(999.0);
+        cfg.sounds = vec![valid, invalid];
+
+        let dir = std::env::temp_dir().join(format!("wawefx_bpm_cfg_{}", Uuid::new_v4()));
+        let path = dir.join("config.json");
+        cfg.save_to_path(&path).expect("save bpm config");
+
+        let loaded = AppConfig::load_from_path(&path).expect("load bpm config");
+        assert_eq!(loaded.sounds[0].bpm, Some(128.0));
+        assert_eq!(loaded.sounds[1].bpm, None);
         let _ = fs::remove_dir_all(&dir);
     }
 }

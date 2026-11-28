@@ -24,10 +24,11 @@ const FALLBACK_GIF_DELAY: Duration = Duration::from_millis(50);
 /// Embedded WaweFX brand logo PNG bytes compiled directly into the standalone binary.
 pub const LOGO_PNG_BYTES: &[u8] = include_bytes!("../../assets/logo.png");
 
+use crate::audio::bpm;
 use crate::audio::yt_downloader::{self, YoutubeDownloadEvent};
 use crate::audio::{AudioDeviceList, AudioEngine, DeckId, PREVIEW_SOUND_ID};
 use crate::config::{
-    AppConfig, AppMode, ShortcutOwner, SoundItem, ThemeConfig, rgb_to_color32,
+    AppConfig, AppMode, ShortcutOwner, SoundItem, TARGET_SAMPLE_RATE, ThemeConfig, rgb_to_color32,
     sanitize_trim_range, step_playback_speed,
 };
 use crate::hotkeys::{HotkeyAction, HotkeyService};
@@ -399,10 +400,17 @@ pub struct WaweFxApp {
     last_valid_pointer_pos: Option<egui::Pos2>,
     pending_cover_drop: Option<PendingCoverDrop>,
     pending_video_drops: Vec<PendingVideoDrop>,
+    pending_bpm_jobs: Vec<Receiver<BpmAnalysisResult>>,
     status_toast: Option<(String, Instant)>,
     last_playback_state: (bool, Option<String>),
     applied_theme: Option<ThemeConfig>,
     window_geometry_dirty_since: Option<Instant>,
+}
+
+struct BpmAnalysisResult {
+    deck: DeckId,
+    sound_id: String,
+    bpm: Option<f32>,
 }
 
 struct PendingVideoDrop {
@@ -442,11 +450,94 @@ impl WaweFxApp {
             last_valid_pointer_pos: None,
             pending_cover_drop: None,
             pending_video_drops: Vec::new(),
+            pending_bpm_jobs: Vec::new(),
             status_toast: None,
             last_playback_state,
             applied_theme: None,
             window_geometry_dirty_since: None,
         }
+    }
+
+    fn start_deck_bpm_analysis(&mut self, ctx: &egui::Context, deck: DeckId, sound: &SoundItem) {
+        if let Some(cached_bpm) = sound.bpm {
+            self.audio.deck_set_base_bpm(deck, Some(cached_bpm));
+            self.audio.deck_set_bpm_analyzing(deck, false);
+            return;
+        }
+
+        let Some(samples) = self.audio.cached_decoded_samples(&sound.id) else {
+            self.audio.deck_set_base_bpm(deck, None);
+            self.audio.deck_set_bpm_analyzing(deck, false);
+            return;
+        };
+
+        self.audio.deck_set_base_bpm(deck, None);
+        self.audio.deck_set_bpm_analyzing(deck, true);
+        let sound_id = sound.id.clone();
+        let ui_ctx = ctx.clone();
+        let (tx, rx) = mpsc::channel();
+        if thread::Builder::new()
+            .name("wawefx-bpm-analyze".to_string())
+            .spawn(move || {
+                let detected = bpm::estimate_bpm(&samples, TARGET_SAMPLE_RATE);
+                let _ = tx.send(BpmAnalysisResult {
+                    deck,
+                    sound_id,
+                    bpm: detected,
+                });
+                ui_ctx.request_repaint();
+            })
+            .is_ok()
+        {
+            self.pending_bpm_jobs.push(rx);
+        } else {
+            self.audio.deck_set_bpm_analyzing(deck, false);
+        }
+    }
+
+    fn poll_pending_bpm_jobs(&mut self) -> bool {
+        if self.pending_bpm_jobs.is_empty() {
+            return false;
+        }
+
+        let mut config_dirty = false;
+        let mut remaining = Vec::with_capacity(self.pending_bpm_jobs.len());
+        let jobs = std::mem::take(&mut self.pending_bpm_jobs);
+
+        for rx in jobs {
+            match rx.try_recv() {
+                Ok(res) => {
+                    if self.audio.deck_snapshot(res.deck).sound_id.as_deref()
+                        == Some(res.sound_id.as_str())
+                    {
+                        self.audio.deck_set_base_bpm(res.deck, res.bpm);
+                        self.audio.deck_set_bpm_analyzing(res.deck, false);
+                    }
+                    if let Some(detected) = res.bpm {
+                        if let Some(item) =
+                            self.config.sounds.iter_mut().find(|s| s.id == res.sound_id)
+                            && item.bpm.is_none()
+                        {
+                            item.bpm = Some(detected);
+                            config_dirty = true;
+                        }
+                        let other = res.deck.other();
+                        if self.audio.deck_snapshot(other).sound_id.as_deref()
+                            == Some(res.sound_id.as_str())
+                            && self.audio.deck_snapshot(other).base_bpm.is_none()
+                        {
+                            self.audio.deck_set_base_bpm(other, Some(detected));
+                            self.audio.deck_set_bpm_analyzing(other, false);
+                        }
+                    }
+                }
+                Err(TryRecvError::Empty) => remaining.push(rx),
+                Err(TryRecvError::Disconnected) => {}
+            }
+        }
+
+        self.pending_bpm_jobs = remaining;
+        config_dirty
     }
 
     fn capture_window_geometry(&mut self, ctx: &egui::Context) -> bool {
@@ -651,6 +742,7 @@ impl WaweFxApp {
                 existing.trim_end = trim_end;
                 existing.shortcut = normalized_shortcut;
                 if audio_changed {
+                    existing.bpm = None;
                     self.audio.invalidate_cached_sound(&edit_id);
                 }
                 if image_changed {
@@ -680,6 +772,7 @@ impl WaweFxApp {
                 trim_start,
                 trim_end,
                 shortcut: normalized_shortcut,
+                bpm: None,
             };
             self.config.sounds.push(new_item);
             self.config.selected_sound_id = Some(new_id);
@@ -742,6 +835,9 @@ impl eframe::App for WaweFxApp {
         if self.poll_pending_video_drops() {
             config_dirty = true;
             sync_dirty = true;
+        }
+        if self.poll_pending_bpm_jobs() {
+            config_dirty = true;
         }
 
         self.hotkeys.sync_bindings(&self.config);
@@ -987,13 +1083,31 @@ impl eframe::App for WaweFxApp {
             && let Some(sound) = self.config.sounds.iter().find(|s| s.id == sound_id).cloned()
         {
             match self.audio.load_deck_track(deck, &sound) {
-                Ok(()) => self.last_error = None,
+                Ok(()) => {
+                    self.last_error = None;
+                    self.start_deck_bpm_analysis(ctx, deck, &sound);
+                }
                 Err(err) => {
                     self.last_error = Some(format!(
                         "Failed to load '{}' onto {}: {err:#}",
                         sound.title,
                         deck.label()
                     ));
+                }
+            }
+        }
+        if let Some((deck, new_bpm)) = dj_action.set_deck_bpm {
+            self.audio.deck_set_base_bpm(deck, Some(new_bpm));
+            self.audio.deck_set_bpm_analyzing(deck, false);
+            if let Some(sound_id) = self.audio.deck_snapshot(deck).sound_id {
+                if let Some(item) = self.config.sounds.iter_mut().find(|s| s.id == sound_id) {
+                    item.bpm = Some(new_bpm);
+                    config_dirty = true;
+                }
+                let other = deck.other();
+                if self.audio.deck_snapshot(other).sound_id.as_deref() == Some(sound_id.as_str()) {
+                    self.audio.deck_set_base_bpm(other, Some(new_bpm));
+                    self.audio.deck_set_bpm_analyzing(other, false);
                 }
             }
         }
@@ -1236,6 +1350,8 @@ impl eframe::App for WaweFxApp {
             ctx.request_repaint_after(Duration::from_millis(33));
         } else if !self.pending_video_drops.is_empty() {
             ctx.request_repaint_after(Duration::from_millis(50));
+        } else if !self.pending_bpm_jobs.is_empty() {
+            ctx.request_repaint_after(Duration::from_millis(80));
         } else if self.driver_setup.is_running() {
             ctx.request_repaint_after(Duration::from_millis(120));
         } else if self.status_toast.is_some() {
@@ -2364,6 +2480,7 @@ mod tests {
                 trim_start: 0.1,
                 trim_end: 0.85,
                 shortcut: Some("Ctrl+F1".to_string()),
+                bpm: Some(124.0),
             },
             SoundItem {
                 id: "other-2".to_string(),
@@ -2375,6 +2492,7 @@ mod tests {
                 trim_start: 0.0,
                 trim_end: 1.0,
                 shortcut: None,
+                bpm: None,
             },
         ];
 
