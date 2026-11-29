@@ -16,8 +16,8 @@ use crate::audio::dsp::{DeckDspChain, DeckDspParams, ECHO_DEFAULT_SECS, ECHO_MAX
 use crate::audio::timestretch::SolaTimeStretcher;
 use crate::audio::{
     ActiveSound, AudioBackend, AudioDeviceList, AudioEngineStatus, DECK_MAX_GAIN, DECK_MIN_GAIN,
-    DECK_NUDGE_DOWN_MULTIPLIER, DECK_NUDGE_MAX_MULTIPLIER, DECK_NUDGE_MIN_MULTIPLIER,
-    DECK_NUDGE_UP_MULTIPLIER, DeckId, DeckSnapshot, DecodedSoundBuffer, EqBand, crossfader_gains,
+    DECK_NUDGE_MAX_MULTIPLIER, DECK_NUDGE_MIN_MULTIPLIER, DeckId, DeckSnapshot, DecodedSoundBuffer,
+    EqBand, crossfader_gains,
 };
 use crate::config::{
     AudioRoutingConfig, MAX_BPM_VALUE, MAX_PLAYBACK_SPEED, MAX_STREAM_VOLUME, MIN_BPM_VALUE,
@@ -1065,7 +1065,7 @@ impl StreamDeckState {
         dsp_params: &DeckDspParams,
     ) -> ((f32, f32), (f32, f32), f32) {
         let echo_active = dsp_params.echo_out || self.dsp.has_audible_echo_tail();
-        let Some(ref sound) = self.sound else {
+        if self.sound.is_none() {
             self.transport_gain = 0.0;
             self.was_playing = false;
             self.xfade.reset();
@@ -1079,7 +1079,7 @@ impl StreamDeckState {
                 return ((0.0, 0.0), master, 0.0);
             }
             return ((0.0, 0.0), (0.0, 0.0), 0.0);
-        };
+        }
 
         if !is_playing || self.reached_end || self.total_frames == 0 {
             if self.was_playing {
@@ -1097,19 +1097,25 @@ impl StreamDeckState {
                 } else {
                     effective_rate * base_rate_step
                 };
-                let fade_sample = if let Some(s) = sample_stereo_linear_bounded(
-                    &sound.samples,
-                    self.fade_out_cursor,
-                    self.total_frames,
-                ) {
-                    self.last_raw_sample = s;
-                    s
-                } else {
-                    self.last_raw_sample
+                let (fade_sample, vol_trim) = {
+                    let sound = self.sound.as_ref().expect("checked loaded sound");
+                    let s = sample_stereo_linear_bounded(
+                        &sound.samples,
+                        self.fade_out_cursor,
+                        self.total_frames,
+                    );
+                    (s, sound.volume_trim)
+                };
+                let fade_sample = match fade_sample {
+                    Some(s) => {
+                        self.last_raw_sample = s;
+                        s
+                    }
+                    None => self.last_raw_sample,
                 };
                 self.fade_out_cursor += fade_step;
                 self.transport_gain = (self.transport_gain - self.transport_ramp_step).max(0.0);
-                let g = sound.volume_trim * self.transport_gain;
+                let g = vol_trim * self.transport_gain;
                 let (pre_l, pre_r) =
                     self.dsp
                         .process_pre_fader(fade_sample.0 * g, fade_sample.1 * g);
@@ -1155,10 +1161,10 @@ impl StreamDeckState {
             self.was_sola = use_sola;
         }
 
+        let slip_step = effective_rate * base_rate_step;
         let sampled = if self.roll_active && self.roll_end_frame > self.roll_start_frame {
             // Advance background slip playhead in sync with normal track/loop timeline.
-            let step = effective_rate * base_rate_step;
-            self.slip_pos_frames += step;
+            self.slip_pos_frames += slip_step;
             if loop_enabled && self.loop_end_frame > self.loop_start_frame {
                 let start = self.loop_start_frame as f64;
                 let end = self.loop_end_frame as f64;
@@ -1172,8 +1178,9 @@ impl StreamDeckState {
                     .clamp(0.0, self.total_frames.saturating_sub(1) as f64);
             }
 
+            let samples = &self.sound.as_ref().expect("checked loaded sound").samples;
             Self::sample_raw_range(
-                &sound.samples,
+                samples,
                 &mut self.roll_play_pos,
                 self.roll_start_frame,
                 self.roll_end_frame,
@@ -1184,31 +1191,37 @@ impl StreamDeckState {
                 base_rate_step,
             )
         } else if loop_enabled && self.loop_end_frame > self.loop_start_frame {
-            let out = Self::sample_raw_range(
-                &sound.samples,
-                &mut self.pos_frames,
-                self.loop_start_frame,
-                self.loop_end_frame,
-                true,
-                use_sola,
-                &mut self.sola,
-                effective_rate,
-                base_rate_step,
-            );
+            let out = {
+                let samples = &self.sound.as_ref().expect("checked loaded sound").samples;
+                Self::sample_raw_range(
+                    samples,
+                    &mut self.pos_frames,
+                    self.loop_start_frame,
+                    self.loop_end_frame,
+                    true,
+                    use_sola,
+                    &mut self.sola,
+                    effective_rate,
+                    base_rate_step,
+                )
+            };
             self.slip_pos_frames = self.pos_frames;
             out
         } else {
-            let out = Self::sample_raw_range(
-                &sound.samples,
-                &mut self.pos_frames,
-                0,
-                self.total_frames,
-                false,
-                use_sola,
-                &mut self.sola,
-                effective_rate,
-                base_rate_step,
-            );
+            let out = {
+                let samples = &self.sound.as_ref().expect("checked loaded sound").samples;
+                Self::sample_raw_range(
+                    samples,
+                    &mut self.pos_frames,
+                    0,
+                    self.total_frames,
+                    false,
+                    use_sola,
+                    &mut self.sola,
+                    effective_rate,
+                    base_rate_step,
+                )
+            };
             if out.is_none() || self.pos_frames >= self.total_frames as f64 {
                 self.reached_end = true;
             }
@@ -1223,16 +1236,20 @@ impl StreamDeckState {
                 } else {
                     effective_rate * base_rate_step
                 };
-                let (blended_l, blended_r) =
-                    self.xfade
+                let (blended, vol_trim) = {
+                    let sound = self.sound.as_ref().expect("checked loaded sound");
+                    let b = self
+                        .xfade
                         .blend(&sound.samples, self.total_frames, old_step, (l, r));
-                self.last_raw_sample = (blended_l, blended_r);
+                    (b, sound.volume_trim)
+                };
+                self.last_raw_sample = blended;
                 if let Some(old_cont) = wrapped_from {
                     self.trigger_jump_xfade(old_cont);
                 }
                 self.transport_gain = (self.transport_gain + self.transport_ramp_step).min(1.0);
-                let g = sound.volume_trim * self.transport_gain;
-                (blended_l * g, blended_r * g)
+                let g = vol_trim * self.transport_gain;
+                (blended.0 * g, blended.1 * g)
             }
             None => {
                 if !self.roll_active {
@@ -3073,7 +3090,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audio::ActiveSoundData;
+    use crate::audio::{ActiveSoundData, DECK_NUDGE_DOWN_MULTIPLIER, DECK_NUDGE_UP_MULTIPLIER};
 
     #[test]
     fn lock_free_ring_buffer_wraps_and_preserves_order() {
@@ -3854,20 +3871,39 @@ mod tests {
 
         for &key_lock in &[false, true] {
             backend.deck_set_pitch(DeckId::A, 1.0);
-            backend.deck_set_nudge_multiplier(DeckId::A, DECK_NUDGE_UP_MULTIPLIER);
             deck_a.pitch_smoother.snap_to(1.0);
-            deck_a.snap_nudge_multiplier(DECK_NUDGE_UP_MULTIPLIER as f64);
 
-            let start_pos = deck_a.pos_frames;
-            for _ in 0..12_000 {
+            // Warm up past initial SOLA grain lookahead buffer so rate measurement reflects steady speed.
+            backend.deck_set_nudge_multiplier(DeckId::A, DECK_NUDGE_UP_MULTIPLIER);
+            deck_a.snap_nudge_multiplier(DECK_NUDGE_UP_MULTIPLIER as f64);
+            for _ in 0..2_400 {
                 let _ = deck_a.process_frame(1.0, true, false, key_lock, 1.0, 1.0, &dsp_flat);
             }
-            let advanced = deck_a.pos_frames - start_pos;
-            // At +6% nudge, 12,000 output frames advance ~12,720 source frames (SOLA grain step variance <= 1_500).
+            let up_start = deck_a.pos_frames;
+            for _ in 0..24_000 {
+                let _ = deck_a.process_frame(1.0, true, false, key_lock, 1.0, 1.0, &dsp_flat);
+            }
+            let up_advanced = deck_a.pos_frames - up_start;
             assert!(
-                (advanced - 12_000.0 * 1.06).abs() < 1_500.0,
-                "key_lock={key_lock}: expected ~12720 frames advanced, got {advanced}"
+                (up_advanced - 24_000.0 * 1.06).abs() < 1_200.0,
+                "key_lock={key_lock}: expected ~25440 frames advanced at +6% nudge, got {up_advanced}"
             );
+
+            backend.deck_set_nudge_multiplier(DeckId::A, DECK_NUDGE_DOWN_MULTIPLIER);
+            deck_a.snap_nudge_multiplier(DECK_NUDGE_DOWN_MULTIPLIER as f64);
+            for _ in 0..2_400 {
+                let _ = deck_a.process_frame(1.0, true, false, key_lock, 1.0, 1.0, &dsp_flat);
+            }
+            let down_start = deck_a.pos_frames;
+            for _ in 0..24_000 {
+                let _ = deck_a.process_frame(1.0, true, false, key_lock, 1.0, 1.0, &dsp_flat);
+            }
+            let down_advanced = deck_a.pos_frames - down_start;
+            assert!(
+                (down_advanced - 24_000.0 * 0.94).abs() < 1_200.0,
+                "key_lock={key_lock}: expected ~22560 frames advanced at -6% nudge, got {down_advanced}"
+            );
+            assert!(up_advanced > down_advanced);
             assert!((backend.deck_snapshot(DeckId::A).pitch - 1.0).abs() < 1e-6);
         }
     }
