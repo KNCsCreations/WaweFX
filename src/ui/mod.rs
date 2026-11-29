@@ -743,6 +743,7 @@ impl WaweFxApp {
                 existing.shortcut = normalized_shortcut;
                 if audio_changed {
                     existing.bpm = None;
+                    existing.hot_cues = [None; 4];
                     self.audio.invalidate_cached_sound(&edit_id);
                 }
                 if image_changed {
@@ -773,6 +774,7 @@ impl WaweFxApp {
                 trim_end,
                 shortcut: normalized_shortcut,
                 bpm: None,
+                hot_cues: [None; 4],
             };
             self.config.sounds.push(new_item);
             self.config.selected_sound_id = Some(new_id);
@@ -1110,6 +1112,27 @@ impl eframe::App for WaweFxApp {
                     self.audio.deck_set_bpm_analyzing(other, false);
                 }
             }
+        }
+        if let Some((deck, slot, cue_secs)) = dj_action.set_hot_cue
+            && slot < 4
+            && let Some(sound_id) = self.audio.deck_snapshot(deck).sound_id
+            && let Some(item) = self.config.sounds.iter_mut().find(|s| s.id == sound_id)
+        {
+            let clamped = if item.duration_secs > 0.0 {
+                cue_secs.clamp(0.0, item.duration_secs)
+            } else {
+                cue_secs.max(0.0)
+            };
+            item.hot_cues[slot] = Some(clamped);
+            config_dirty = true;
+        }
+        if let Some((deck, slot)) = dj_action.clear_hot_cue
+            && slot < 4
+            && let Some(sound_id) = self.audio.deck_snapshot(deck).sound_id
+            && let Some(item) = self.config.sounds.iter_mut().find(|s| s.id == sound_id)
+        {
+            item.hot_cues[slot] = None;
+            config_dirty = true;
         }
 
         if hovered_image_drop {
@@ -2481,6 +2504,7 @@ mod tests {
                 trim_end: 0.85,
                 shortcut: Some("Ctrl+F1".to_string()),
                 bpm: Some(124.0),
+                hot_cues: [None; 4],
             },
             SoundItem {
                 id: "other-2".to_string(),
@@ -2493,6 +2517,7 @@ mod tests {
                 trim_end: 1.0,
                 shortcut: None,
                 bpm: None,
+                hot_cues: [None; 4],
             },
         ];
 

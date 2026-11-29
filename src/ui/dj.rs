@@ -5,7 +5,8 @@ use eframe::egui::{
 };
 
 use crate::audio::bpm::{self, TapTempo};
-use crate::audio::{AudioEngine, DECK_MAX_GAIN, DECK_MIN_GAIN, DeckId, DeckSnapshot};
+use crate::audio::dsp::{EQ_MAX_DB, EQ_MIN_DB};
+use crate::audio::{AudioEngine, DECK_MAX_GAIN, DECK_MIN_GAIN, DeckId, DeckSnapshot, EqBand};
 use crate::config::{AppConfig, MAX_PLAYBACK_SPEED, MIN_PLAYBACK_SPEED, SoundItem, rgb_to_color32};
 use crate::ui::ThumbnailLoader;
 
@@ -15,7 +16,18 @@ pub struct DjAction {
     pub play_jingle_id: Option<String>,
     pub load_deck: Option<(DeckId, String)>,
     pub set_deck_bpm: Option<(DeckId, f32)>,
+    pub set_hot_cue: Option<(DeckId, usize, f32)>,
+    pub clear_hot_cue: Option<(DeckId, usize)>,
 }
+
+const HOT_CUE_COLORS: [Color32; 4] = [
+    Color32::from_rgb(239, 68, 68),   // 1: Red
+    Color32::from_rgb(56, 189, 248),  // 2: Cyan
+    Color32::from_rgb(52, 211, 153),  // 3: Green
+    Color32::from_rgb(251, 191, 36),  // 4: Amber
+];
+
+const LOOP_ROLL_BEATS: [(&str, f32); 4] = [("1/4", 0.25), ("1/2", 0.5), ("1", 1.0), ("4", 4.0)];
 
 #[derive(Clone, Default)]
 struct DjPadDragState {
@@ -45,8 +57,8 @@ pub fn render_dj_mode(
 
     let avail = ui.available_rect_before_wrap();
     let gap = 10.0;
-    let dock_h = (avail.height() * 0.30).clamp(112.0, 128.0);
-    let console_h = (avail.height() - dock_h - gap).max(185.0);
+    let dock_h = (avail.height() * 0.27).clamp(104.0, 122.0);
+    let console_h = (avail.height() - dock_h - gap).max(220.0);
 
     let console_rect = Rect::from_min_size(avail.min, Vec2::new(avail.width(), console_h));
     let dock_rect = Rect::from_min_max(
@@ -54,7 +66,7 @@ pub fn render_dj_mode(
         Pos2::new(avail.max.x, (console_rect.max.y + gap + dock_h).max(avail.max.y)),
     );
 
-    let mixer_w = (console_rect.width() * 0.24).clamp(176.0, 224.0);
+    let mixer_w = (console_rect.width() * 0.34).clamp(248.0, 326.0);
     let deck_w = ((console_rect.width() - mixer_w - gap * 2.0) * 0.5).max(160.0);
 
     let deck_a_rect = Rect::from_min_size(console_rect.min, Vec2::new(deck_w, console_rect.height()));
@@ -81,16 +93,19 @@ pub fn render_dj_mode(
     let snap_a = audio.deck_snapshot(DeckId::A);
     let snap_b = audio.deck_snapshot(DeckId::B);
 
-    let find_audio_path = |sound_id: Option<&str>| -> Option<PathBuf> {
-        let id = sound_id?;
+    let find_sound_meta = |sound_id: Option<&str>| -> (Option<PathBuf>, [Option<f32>; 4]) {
+        let Some(id) = sound_id else {
+            return (None, [None; 4]);
+        };
         config
             .sounds
             .iter()
             .find(|s| s.id == id)
-            .map(|s| s.audio_path.clone())
+            .map(|s| (Some(s.audio_path.clone()), s.hot_cues))
+            .unwrap_or((None, [None; 4]))
     };
-    let path_a = find_audio_path(snap_a.sound_id.as_deref());
-    let path_b = find_audio_path(snap_b.sound_id.as_deref());
+    let (path_a, hot_cues_a) = find_sound_meta(snap_a.sound_id.as_deref());
+    let (path_b, hot_cues_b) = find_sound_meta(snap_b.sound_id.as_deref());
 
     render_deck_panel(
         ui,
@@ -99,6 +114,7 @@ pub fn render_dj_mode(
         &snap_a,
         &snap_b,
         path_a.as_deref(),
+        hot_cues_a,
         audio,
         accent_a,
         surface,
@@ -132,6 +148,7 @@ pub fn render_dj_mode(
         &snap_b,
         &snap_a,
         path_b.as_deref(),
+        hot_cues_b,
         audio,
         accent_b,
         surface,
@@ -174,6 +191,7 @@ fn render_deck_panel(
     snap: &DeckSnapshot,
     other_snap: &DeckSnapshot,
     audio_path: Option<&std::path::Path>,
+    hot_cues: [Option<f32>; 4],
     audio: &AudioEngine,
     deck_accent: Color32,
     surface: Color32,
@@ -287,13 +305,21 @@ fn render_deck_panel(
         Pos2::new((pitch_rect.min.x - 8.0).max(body_rect.min.x + 40.0), body_rect.max.y),
     );
 
-    let transport_h = 28.0;
+    let transport_h = 26.0;
+    let perf_h = 44.0;
     let waveform_rect = Rect::from_min_max(
         main_rect.min,
-        Pos2::new(main_rect.max.x, (main_rect.max.y - transport_h - 6.0).max(main_rect.min.y + 44.0)),
+        Pos2::new(
+            main_rect.max.x,
+            (main_rect.max.y - perf_h - transport_h - 12.0).max(main_rect.min.y + 40.0),
+        ),
+    );
+    let perf_rect = Rect::from_min_size(
+        Pos2::new(main_rect.min.x, waveform_rect.max.y + 6.0),
+        Vec2::new(main_rect.width(), perf_h),
     );
     let transport_rect = Rect::from_min_max(
-        Pos2::new(main_rect.min.x, waveform_rect.max.y + 6.0),
+        Pos2::new(main_rect.min.x, perf_rect.max.y + 6.0),
         main_rect.max,
     );
 
@@ -303,6 +329,7 @@ fn render_deck_panel(
         deck,
         waveform_rect,
         snap,
+        hot_cues,
         peaks.as_deref().map(|v| v.as_slice()),
         audio,
         deck_accent,
@@ -310,6 +337,19 @@ fn render_deck_panel(
         track_col,
         text_col,
         drop_hover,
+    );
+
+    render_performance_pads(
+        ui,
+        deck,
+        perf_rect,
+        snap,
+        hot_cues,
+        audio,
+        deck_accent,
+        surface,
+        text_col,
+        action,
     );
 
     render_deck_transport(ui, deck, transport_rect, snap, audio, deck_accent, surface, text_col);
@@ -348,12 +388,19 @@ fn render_deck_bpm_bar(
     };
     let can_sync = snap.effective_bpm.is_some() && other_snap.effective_bpm.is_some();
 
+    let compact_bpm = rect.width() < 265.0;
     let bpm_label = if !loaded {
-        "--.- BPM".to_string()
+        if compact_bpm { "--.-" } else { "--.- BPM" }.to_string()
     } else if snap.bpm_analyzing {
-        "Analyzing...".to_string()
+        if compact_bpm { "BPM..." } else { "Analyzing..." }.to_string()
     } else if let Some(eff) = snap.effective_bpm {
-        format!("{eff:.1} BPM")
+        if compact_bpm {
+            format!("{eff:.1}")
+        } else {
+            format!("{eff:.1} BPM")
+        }
+    } else if compact_bpm {
+        "--.-".to_string()
     } else {
         "--.- BPM".to_string()
     };
@@ -368,12 +415,12 @@ fn render_deck_bpm_bar(
 
     ui.allocate_new_ui(egui::UiBuilder::new().max_rect(rect), |ui| {
         ui.horizontal_centered(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.spacing_mut().item_spacing.x = 3.0;
             ui.label(
                 egui::RichText::new(bpm_label)
                     .monospace()
                     .strong()
-                    .size(12.0)
+                    .size(11.5)
                     .color(bpm_color),
             );
 
@@ -381,8 +428,8 @@ fn render_deck_bpm_bar(
             if ui
                 .add_enabled(
                     has_bpm,
-                    egui::Button::new(egui::RichText::new("\u{00f7}2").size(10.5))
-                        .min_size(Vec2::new(24.0, 20.0)),
+                    egui::Button::new(egui::RichText::new("\u{00f7}2").size(10.0))
+                        .min_size(Vec2::new(21.0, 19.0)),
                 )
                 .on_hover_text("Halve detected BPM (\u{00f7}2)")
                 .clicked()
@@ -395,8 +442,8 @@ fn render_deck_bpm_bar(
             if ui
                 .add_enabled(
                     has_bpm,
-                    egui::Button::new(egui::RichText::new("\u{00d7}2").size(10.5))
-                        .min_size(Vec2::new(24.0, 20.0)),
+                    egui::Button::new(egui::RichText::new("\u{00d7}2").size(10.0))
+                        .min_size(Vec2::new(21.0, 19.0)),
                 )
                 .on_hover_text("Double detected BPM (\u{00d7}2)")
                 .clicked()
@@ -409,8 +456,8 @@ fn render_deck_bpm_bar(
             if ui
                 .add_enabled(
                     loaded,
-                    egui::Button::new(egui::RichText::new("TAP").size(10.0).strong())
-                        .min_size(Vec2::new(30.0, 20.0)),
+                    egui::Button::new(egui::RichText::new("TAP").size(9.5).strong())
+                        .min_size(Vec2::new(28.0, 19.0)),
                 )
                 .on_hover_text("Tap repeatedly to set track BPM manually")
                 .clicked()
@@ -427,6 +474,7 @@ fn render_deck_bpm_bar(
             }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 3.0;
                 let sync_fill = if bpm_matched {
                     deck_accent
                 } else {
@@ -446,11 +494,11 @@ fn render_deck_bpm_bar(
                     .add_enabled(
                         can_sync,
                         egui::Button::new(
-                            egui::RichText::new("SYNC").size(10.5).strong().color(sync_fg),
+                            egui::RichText::new("SYNC").size(10.0).strong().color(sync_fg),
                         )
                         .fill(sync_fill)
                         .stroke(sync_stroke)
-                        .min_size(Vec2::new(44.0, 20.0)),
+                        .min_size(Vec2::new(40.0, 19.0)),
                     )
                     .on_hover_text(format!(
                         "Match {} tempo to {} effective BPM",
@@ -460,6 +508,27 @@ fn render_deck_bpm_bar(
                     .clicked()
                 {
                     audio.deck_sync_to_other(deck);
+                }
+
+                let kl_label = if rect.width() < 260.0 { "KL" } else { "KEY LOCK" };
+                let kl_fill = if snap.key_lock { deck_accent } else { surface };
+                let kl_fg = if snap.key_lock {
+                    contrast_fg(deck_accent)
+                } else {
+                    dim_color(text_col, 0.85)
+                };
+                if ui
+                    .add(
+                        egui::Button::new(
+                            egui::RichText::new(kl_label).size(9.5).strong().color(kl_fg),
+                        )
+                        .fill(kl_fill)
+                        .min_size(Vec2::new(if rect.width() < 260.0 { 24.0 } else { 58.0 }, 19.0)),
+                    )
+                    .on_hover_text("Key Lock / Master Tempo (preserve musical pitch when changing speed)")
+                    .clicked()
+                {
+                    audio.deck_toggle_key_lock(deck);
                 }
             });
         });
@@ -472,6 +541,7 @@ fn render_waveform_scrubber(
     deck: DeckId,
     rect: Rect,
     snap: &DeckSnapshot,
+    hot_cues: [Option<f32>; 4],
     peaks: Option<&[f32]>,
     audio: &AudioEngine,
     deck_accent: Color32,
@@ -597,6 +667,32 @@ fn render_waveform_scrubber(
         Stroke::NONE,
     ));
 
+    // 4 Color-Coded Hot Cue flag markers
+    for (slot_idx, cue_opt) in hot_cues.iter().enumerate() {
+        if let Some(t) = cue_opt {
+            let hc_frac = (*t / dur).clamp(0.0, 1.0);
+            let hc_x =
+                (rect.min.x + hc_frac * rect.width()).clamp(rect.min.x + 2.0, rect.max.x - 2.0);
+            let hc_col = HOT_CUE_COLORS[slot_idx];
+            painter.line_segment(
+                [
+                    Pos2::new(hc_x, rect.min.y + 2.0),
+                    Pos2::new(hc_x, rect.max.y - 2.0),
+                ],
+                Stroke::new(1.5_f32, hc_col),
+            );
+            let flag = Rect::from_min_size(Pos2::new(hc_x, rect.min.y + 2.0), Vec2::new(10.0, 11.0));
+            painter.rect_filled(flag, CornerRadius::same(2), hc_col);
+            painter.text(
+                flag.center(),
+                egui::Align2::CENTER_CENTER,
+                format!("{}", slot_idx + 1),
+                egui::FontId::proportional(8.5),
+                contrast_fg(hc_col),
+            );
+        }
+    }
+
     // Live playhead
     let play_x = (rect.min.x + play_frac * rect.width()).clamp(rect.min.x + 2.0, rect.max.x - 2.0);
     painter.line_segment(
@@ -613,6 +709,180 @@ fn render_waveform_scrubber(
     }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text("Click or drag waveform to scrub");
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_performance_pads(
+    ui: &mut egui::Ui,
+    deck: DeckId,
+    rect: Rect,
+    snap: &DeckSnapshot,
+    hot_cues: [Option<f32>; 4],
+    audio: &AudioEngine,
+    deck_accent: Color32,
+    surface: Color32,
+    text_col: Color32,
+    action: &mut DjAction,
+) {
+    let loaded = snap.sound_id.is_some();
+    let shift_down = ui.input(|i| i.modifiers.shift);
+    let row_h = 20.0;
+    let hc_row = Rect::from_min_size(rect.min, Vec2::new(rect.width(), row_h));
+    let roll_row = Rect::from_min_max(
+        Pos2::new(rect.min.x, hc_row.max.y + 4.0),
+        Pos2::new(rect.max.x, (hc_row.max.y + 4.0 + row_h).min(rect.max.y)),
+    );
+
+    // Row 1: 4 Hot Cues (click empty to store, click active to jump & play, right-click/Shift+click to clear)
+    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(hc_row), |ui| {
+        ui.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.label(
+                egui::RichText::new("CUE")
+                    .size(9.0)
+                    .strong()
+                    .color(dim_color(text_col, 0.65)),
+            );
+            let btn_w = ((hc_row.width() - 32.0 - 12.0) / 4.0).clamp(24.0, 48.0);
+            for (slot_idx, cue_opt) in hot_cues.iter().enumerate() {
+                let col = HOT_CUE_COLORS[slot_idx];
+                let (btn_rect, resp) =
+                    ui.allocate_exact_size(Vec2::new(btn_w, 19.0), Sense::click());
+                let (fill, fg, stroke) = match cue_opt {
+                    Some(_) => (
+                        if resp.hovered() {
+                            brighten_color(col, 16)
+                        } else {
+                            col
+                        },
+                        contrast_fg(col),
+                        Stroke::NONE,
+                    ),
+                    None => (
+                        surface,
+                        if loaded {
+                            dim_color(col, 0.9)
+                        } else {
+                            dim_color(text_col, 0.35)
+                        },
+                        Stroke::new(
+                            1.0_f32,
+                            if loaded {
+                                dim_color(col, 0.55)
+                            } else {
+                                dim_color(text_col, 0.2)
+                            },
+                        ),
+                    ),
+                };
+                ui.painter().rect_filled(btn_rect, CornerRadius::same(4), fill);
+                ui.painter()
+                    .rect_stroke(btn_rect, CornerRadius::same(4), stroke, StrokeKind::Inside);
+                let label = match cue_opt {
+                    Some(t) if btn_w >= 42.0 => format!("{} {}", slot_idx + 1, format_mm_ss(*t)),
+                    _ => format!("{}", slot_idx + 1),
+                };
+                ui.painter().text(
+                    btn_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    label,
+                    egui::FontId::proportional(9.5),
+                    fg,
+                );
+
+                let tip = match cue_opt {
+                    Some(t) => format!(
+                        "Hot Cue {} ({}) — Click to jump & play, Right-click or Shift+Click to clear",
+                        slot_idx + 1,
+                        format_mm_ss(*t)
+                    ),
+                    None => format!(
+                        "Hot Cue {} (Empty) — Click to store playhead ({})",
+                        slot_idx + 1,
+                        format_mm_ss(snap.position_secs)
+                    ),
+                };
+                let resp = resp.on_hover_text(tip);
+                if loaded {
+                    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if resp.secondary_clicked() || (resp.clicked() && shift_down && cue_opt.is_some()) {
+                        action.clear_hot_cue = Some((deck, slot_idx));
+                    } else if resp.clicked() {
+                        match cue_opt {
+                            Some(target_secs) => {
+                                audio.deck_seek(deck, *target_secs);
+                                audio.deck_play(deck);
+                            }
+                            None => {
+                                action.set_hot_cue = Some((deck, slot_idx, snap.position_secs));
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    });
+
+    // Row 2: Momentary Beat-Synced Loop Roll (1/4, 1/2, 1, 4 beats)
+    let mut held_roll: Option<f32> = None;
+    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(roll_row), |ui| {
+        ui.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.label(
+                egui::RichText::new("ROLL")
+                    .size(9.0)
+                    .strong()
+                    .color(dim_color(text_col, 0.65)),
+            );
+            let btn_w = ((roll_row.width() - 36.0 - 12.0) / 4.0).clamp(24.0, 48.0);
+            for &(label, beats) in &LOOP_ROLL_BEATS {
+                let (btn_rect, resp) =
+                    ui.allocate_exact_size(Vec2::new(btn_w, 19.0), Sense::click_and_drag());
+                let held = loaded && resp.is_pointer_button_down_on();
+                if held {
+                    held_roll = Some(beats);
+                }
+                let fill = if held {
+                    deck_accent
+                } else if resp.hovered() && loaded {
+                    dim_color(deck_accent, 0.30)
+                } else {
+                    surface
+                };
+                let fg = if held {
+                    contrast_fg(deck_accent)
+                } else if loaded {
+                    text_col
+                } else {
+                    dim_color(text_col, 0.35)
+                };
+                ui.painter().rect_filled(btn_rect, CornerRadius::same(4), fill);
+                ui.painter().text(
+                    btn_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    label,
+                    egui::FontId::monospace(9.5),
+                    fg,
+                );
+                let r = resp.on_hover_text(format!(
+                    "Hold for {label}-beat Slip Loop Roll (resumes in-time on release)"
+                ));
+                if loaded {
+                    r.on_hover_cursor(egui::CursorIcon::PointingHand);
+                }
+            }
+        });
+    });
+
+    let active_roll = if loaded { held_roll } else { None };
+    let changed = match (active_roll, snap.loop_roll_beats) {
+        (Some(a), Some(b)) => (a - b).abs() > 1e-3,
+        (None, None) => false,
+        _ => true,
+    };
+    if changed {
+        audio.deck_set_loop_roll(deck, active_roll);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -902,68 +1172,56 @@ fn render_mixer_panel(
         StrokeKind::Inside,
     );
 
-    let inner = rect.shrink(10.0);
-    let header_rect = Rect::from_min_size(inner.min, Vec2::new(inner.width(), 18.0));
+    let inner = rect.shrink(9.0);
+    let header_rect = Rect::from_min_size(inner.min, Vec2::new(inner.width(), 16.0));
     painter.text(
         header_rect.center(),
         egui::Align2::CENTER_CENTER,
         "MIXER",
-        egui::FontId::proportional(10.5),
+        egui::FontId::proportional(10.0),
         dim_color(text_col, 0.78),
     );
 
-    let xfade_h = 56.0;
+    let xfade_h = 46.0;
     let xfade_block_rect = Rect::from_min_max(
-        Pos2::new(inner.min.x, (inner.max.y - xfade_h).max(header_rect.max.y + 60.0)),
+        Pos2::new(inner.min.x, (inner.max.y - xfade_h).max(header_rect.max.y + 80.0)),
         inner.max,
     );
-    let faders_rect = Rect::from_min_max(
-        Pos2::new(inner.min.x, header_rect.max.y + 8.0),
-        Pos2::new(inner.max.x, (xfade_block_rect.min.y - 10.0).max(header_rect.max.y + 64.0)),
+    let strips_rect = Rect::from_min_max(
+        Pos2::new(inner.min.x, header_rect.max.y + 6.0),
+        Pos2::new(inner.max.x, (xfade_block_rect.min.y - 6.0).max(header_rect.max.y + 84.0)),
     );
 
-    // 4-column channel strip: Vol A | Meter A | Meter B | Vol B
-    let strip_gap = 6.0;
-    let meter_w = 12.0;
-    let vol_w = ((faders_rect.width() - meter_w * 2.0 - strip_gap * 3.0) * 0.5).max(26.0);
-
-    let vol_a_col = Rect::from_min_size(faders_rect.min, Vec2::new(vol_w, faders_rect.height()));
-    let meter_a_col = Rect::from_min_size(
-        Pos2::new(vol_a_col.max.x + strip_gap, faders_rect.min.y),
-        Vec2::new(meter_w, faders_rect.height()),
-    );
-    let meter_b_col = Rect::from_min_size(
-        Pos2::new(meter_a_col.max.x + strip_gap, faders_rect.min.y),
-        Vec2::new(meter_w, faders_rect.height()),
-    );
-    let vol_b_col = Rect::from_min_size(
-        Pos2::new(meter_b_col.max.x + strip_gap, faders_rect.min.y),
-        Vec2::new(vol_w, faders_rect.height()),
+    // Side-by-side Mixer Channel Strips (Deck A Left | Deck B Right)
+    let strip_gap = 8.0;
+    let strip_w = ((strips_rect.width() - strip_gap) * 0.5).max(80.0);
+    let strip_a = Rect::from_min_size(strips_rect.min, Vec2::new(strip_w, strips_rect.height()));
+    let strip_b = Rect::from_min_size(
+        Pos2::new(strip_a.max.x + strip_gap, strips_rect.min.y),
+        Vec2::new(strip_w, strips_rect.height()),
     );
 
-    render_channel_fader_col(
+    render_mixer_channel_strip(
         ui,
         DeckId::A,
-        "VOL A",
-        vol_a_col,
-        snap_a.gain,
+        strip_a,
+        snap_a,
         audio,
         accent_a,
         surface,
+        divider,
         track_col,
         text_col,
     );
-    render_peak_meter(ui.painter(), meter_a_col, snap_a.peak_level / DECK_MAX_GAIN, surface);
-    render_peak_meter(ui.painter(), meter_b_col, snap_b.peak_level / DECK_MAX_GAIN, surface);
-    render_channel_fader_col(
+    render_mixer_channel_strip(
         ui,
         DeckId::B,
-        "VOL B",
-        vol_b_col,
-        snap_b.gain,
+        strip_b,
+        snap_b,
         audio,
         accent_b,
         surface,
+        divider,
         track_col,
         text_col,
     );
@@ -978,6 +1236,445 @@ fn render_mixer_panel(
         track_col,
         text_col,
     );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_mixer_channel_strip(
+    ui: &mut egui::Ui,
+    deck: DeckId,
+    rect: Rect,
+    snap: &DeckSnapshot,
+    audio: &AudioEngine,
+    deck_accent: Color32,
+    surface: Color32,
+    divider: Color32,
+    track_col: Color32,
+    text_col: Color32,
+) {
+    let strip_bg = Color32::from_rgba_unmultiplied(
+        surface.r(),
+        surface.g(),
+        surface.b(),
+        90,
+    );
+    ui.painter().rect_filled(rect, CornerRadius::same(7), strip_bg);
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(7),
+        Stroke::new(1.0_f32, dim_color(divider, 0.7)),
+        StrokeKind::Inside,
+    );
+
+    let inner = rect.shrink(6.0);
+    let mut y = inner.min.y;
+
+    // 1. PFL / CUE (Headphone icon) + ECHO OUT triggers
+    let top_btn_h = 20.0;
+    let top_gap = 4.0;
+    let half_w = ((inner.width() - top_gap) * 0.5).max(28.0);
+    let pfl_rect = Rect::from_min_size(Pos2::new(inner.min.x, y), Vec2::new(half_w, top_btn_h));
+    let echo_rect = Rect::from_min_size(
+        Pos2::new(pfl_rect.max.x + top_gap, y),
+        Vec2::new(half_w, top_btn_h),
+    );
+    paint_pfl_button(ui, deck, pfl_rect, snap.pfl_cue, audio, deck_accent, surface, text_col);
+    paint_echo_out_button(ui, deck, echo_rect, snap.echo_out, audio, surface, text_col);
+    y += top_btn_h + 5.0;
+
+    // 2. 3-Band EQ (HIGH / MID / LOW) + KILL buttons + Bi-Directional Filter
+    let row_h = 16.0;
+    let row_gap = 3.0;
+    let eq_rows = [
+        ("HI", EqBand::High, snap.eq_high_db, snap.kill_high),
+        ("MID", EqBand::Mid, snap.eq_mid_db, snap.kill_mid),
+        ("LOW", EqBand::Low, snap.eq_low_db, snap.kill_low),
+    ];
+    for (lbl, band, db, killed) in eq_rows {
+        let row_rect = Rect::from_min_size(Pos2::new(inner.min.x, y), Vec2::new(inner.width(), row_h));
+        render_eq_row(
+            ui,
+            deck,
+            band,
+            lbl,
+            row_rect,
+            db,
+            killed,
+            audio,
+            deck_accent,
+            surface,
+            track_col,
+            text_col,
+        );
+        y += row_h + row_gap;
+    }
+
+    let flt_rect = Rect::from_min_size(Pos2::new(inner.min.x, y), Vec2::new(inner.width(), row_h));
+    render_filter_row(ui, deck, flt_rect, snap.filter, audio, surface, track_col, text_col);
+    y += row_h + 6.0;
+
+    // 3. Vertical Channel Volume Fader + Live Peak Meter
+    let fader_area = Rect::from_min_max(
+        Pos2::new(inner.min.x, y),
+        Pos2::new(inner.max.x, inner.max.y.max(y + 44.0)),
+    );
+    let meter_w = 11.0;
+    let vol_gap = 6.0;
+    let vol_w = (fader_area.width() - meter_w - vol_gap).max(24.0);
+    let vol_rect = Rect::from_min_size(fader_area.min, Vec2::new(vol_w, fader_area.height()));
+    let meter_rect = Rect::from_min_size(
+        Pos2::new(vol_rect.max.x + vol_gap, fader_area.min.y),
+        Vec2::new(meter_w, fader_area.height()),
+    );
+
+    let vol_label = match deck {
+        DeckId::A => "VOL A",
+        DeckId::B => "VOL B",
+    };
+    render_channel_fader_col(
+        ui,
+        deck,
+        vol_label,
+        vol_rect,
+        snap.gain,
+        audio,
+        deck_accent,
+        surface,
+        track_col,
+        text_col,
+    );
+    render_peak_meter(ui.painter(), meter_rect, snap.peak_level / DECK_MAX_GAIN, surface);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_pfl_button(
+    ui: &mut egui::Ui,
+    deck: DeckId,
+    rect: Rect,
+    active: bool,
+    audio: &AudioEngine,
+    deck_accent: Color32,
+    surface: Color32,
+    text_col: Color32,
+) {
+    let resp = ui
+        .interact(rect, ui.id().with(("dj_pfl", deck.index())), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(format!(
+            "{} PFL / Headphone Cue (pre-fader preview in headphones only)",
+            deck.label()
+        ));
+    let fill = if active {
+        deck_accent
+    } else if resp.hovered() {
+        dim_color(deck_accent, 0.28)
+    } else {
+        surface
+    };
+    let fg = if active {
+        contrast_fg(deck_accent)
+    } else {
+        text_col
+    };
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(4), fill);
+
+    // Draw clean minimalist headphone glyph + CUE label
+    let icon_c = Pos2::new(rect.min.x + 11.0, rect.center().y + 0.5);
+    p.circle_stroke(icon_c, 4.5, Stroke::new(1.3_f32, fg));
+    p.rect_filled(
+        Rect::from_min_size(Pos2::new(icon_c.x - 5.5, icon_c.y - 0.5), Vec2::new(2.2, 4.2)),
+        CornerRadius::same(1),
+        fg,
+    );
+    p.rect_filled(
+        Rect::from_min_size(Pos2::new(icon_c.x + 3.3, icon_c.y - 0.5), Vec2::new(2.2, 4.2)),
+        CornerRadius::same(1),
+        fg,
+    );
+    p.rect_filled(
+        Rect::from_min_max(
+            Pos2::new(icon_c.x - 3.0, icon_c.y + 2.5),
+            Pos2::new(icon_c.x + 3.0, icon_c.y + 6.0),
+        ),
+        CornerRadius::ZERO,
+        fill,
+    );
+
+    if rect.width() >= 46.0 {
+        p.text(
+            Pos2::new(rect.max.x - 5.0, rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            "PFL",
+            egui::FontId::proportional(9.0),
+            fg,
+        );
+    }
+
+    if resp.clicked() {
+        audio.deck_toggle_pfl(deck);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_echo_out_button(
+    ui: &mut egui::Ui,
+    deck: DeckId,
+    rect: Rect,
+    active: bool,
+    audio: &AudioEngine,
+    surface: Color32,
+    text_col: Color32,
+) {
+    let echo_col = Color32::from_rgb(168, 85, 247);
+    let resp = ui
+        .interact(rect, ui.id().with(("dj_echo_out", deck.index())), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(format!(
+            "{} Echo Out (mutes dry audio & rings BPM-synced stereo echo tail)",
+            deck.label()
+        ));
+    let fill = if active {
+        echo_col
+    } else if resp.hovered() {
+        dim_color(echo_col, 0.28)
+    } else {
+        surface
+    };
+    let fg = if active { Color32::WHITE } else { text_col };
+    ui.painter().rect_filled(rect, CornerRadius::same(4), fill);
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        if rect.width() >= 54.0 { "ECHO OUT" } else { "ECHO" },
+        egui::FontId::proportional(8.8),
+        fg,
+    );
+    if resp.clicked() {
+        audio.deck_toggle_echo_out(deck);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_eq_row(
+    ui: &mut egui::Ui,
+    deck: DeckId,
+    band: EqBand,
+    label: &str,
+    rect: Rect,
+    db: f32,
+    killed: bool,
+    audio: &AudioEngine,
+    deck_accent: Color32,
+    surface: Color32,
+    track_col: Color32,
+    text_col: Color32,
+) {
+    let lbl_w = 22.0;
+    let kill_w = 18.0;
+    let slider_rect = Rect::from_min_max(
+        Pos2::new(rect.min.x + lbl_w + 2.0, rect.min.y),
+        Pos2::new((rect.max.x - kill_w - 4.0).max(rect.min.x + lbl_w + 24.0), rect.max.y),
+    );
+    let kill_rect = Rect::from_min_max(
+        Pos2::new(rect.max.x - kill_w, rect.min.y),
+        rect.max,
+    );
+
+    ui.painter().text(
+        Pos2::new(rect.min.x, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(9.0),
+        if killed {
+            Color32::from_rgb(248, 113, 113)
+        } else {
+            dim_color(text_col, 0.78)
+        },
+    );
+
+    let mut cur_db = db;
+    let tip = format!(
+        "{} {} EQ: {:+.1} dB (double-click to reset to 0 dB)",
+        deck.label(),
+        label,
+        db
+    );
+    if paint_bipolar_horizontal_slider(
+        ui,
+        ("dj_eq", deck.index(), label),
+        slider_rect,
+        &mut cur_db,
+        EQ_MIN_DB,
+        EQ_MAX_DB,
+        0.0,
+        if killed { dim_color(deck_accent, 0.35) } else { deck_accent },
+        if killed { dim_color(deck_accent, 0.35) } else { deck_accent },
+        surface,
+        track_col,
+        &tip,
+    ) {
+        audio.deck_set_eq(deck, band, cur_db);
+    }
+
+    let kill_resp = ui
+        .interact(kill_rect, ui.id().with(("dj_eq_kill", deck.index(), label)), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(format!("{} {} Kill (-60 dB isolation)", deck.label(), label));
+    let kill_red = Color32::from_rgb(220, 60, 60);
+    let k_fill = if killed {
+        kill_red
+    } else if kill_resp.hovered() {
+        dim_color(kill_red, 0.35)
+    } else {
+        surface
+    };
+    let k_fg = if killed {
+        Color32::WHITE
+    } else {
+        dim_color(text_col, 0.72)
+    };
+    ui.painter().rect_filled(kill_rect, CornerRadius::same(3), k_fill);
+    ui.painter().text(
+        kill_rect.center(),
+        egui::Align2::CENTER_CENTER,
+        "K",
+        egui::FontId::proportional(9.0),
+        k_fg,
+    );
+    if kill_resp.clicked() {
+        audio.deck_toggle_eq_kill(deck, band);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_filter_row(
+    ui: &mut egui::Ui,
+    deck: DeckId,
+    rect: Rect,
+    filter: f32,
+    audio: &AudioEngine,
+    surface: Color32,
+    track_col: Color32,
+    text_col: Color32,
+) {
+    let lbl_w = 22.0;
+    let slider_rect = Rect::from_min_max(
+        Pos2::new(rect.min.x + lbl_w + 2.0, rect.min.y),
+        rect.max,
+    );
+    let lpf_col = Color32::from_rgb(56, 189, 248);
+    let hpf_col = Color32::from_rgb(245, 158, 66);
+    let lbl_col = if filter < -0.02 {
+        lpf_col
+    } else if filter > 0.02 {
+        hpf_col
+    } else {
+        dim_color(text_col, 0.78)
+    };
+    ui.painter().text(
+        Pos2::new(rect.min.x, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        if filter < -0.02 {
+            "LPF"
+        } else if filter > 0.02 {
+            "HPF"
+        } else {
+            "FLT"
+        },
+        egui::FontId::proportional(9.0),
+        lbl_col,
+    );
+
+    let mut cur_flt = filter;
+    let tip = if filter < -0.02 {
+        format!("{} Low-Pass Filter ({:.0}%) — double-click to bypass", deck.label(), -filter * 100.0)
+    } else if filter > 0.02 {
+        format!("{} High-Pass Filter ({:.0}%) — double-click to bypass", deck.label(), filter * 100.0)
+    } else {
+        format!("{} LPF / HPF Filter (Bypassed — double-click to center)", deck.label())
+    };
+    if paint_bipolar_horizontal_slider(
+        ui,
+        ("dj_filter", deck.index()),
+        slider_rect,
+        &mut cur_flt,
+        -1.0,
+        1.0,
+        0.0,
+        lpf_col,
+        hpf_col,
+        surface,
+        track_col,
+        &tip,
+    ) {
+        audio.deck_set_filter(deck, cur_flt);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_bipolar_horizontal_slider(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    rect: Rect,
+    value: &mut f32,
+    min: f32,
+    max: f32,
+    center_val: f32,
+    left_col: Color32,
+    right_col: Color32,
+    surface: Color32,
+    track_col: Color32,
+    tooltip: &str,
+) -> bool {
+    let mut changed = false;
+    let resp = ui.interact(rect.expand(2.0), ui.id().with(id_salt), Sense::click_and_drag());
+    let pad_x = 5.0;
+    let x0 = rect.min.x + pad_x;
+    let x1 = (rect.max.x - pad_x).max(x0 + 1.0);
+    let cy = rect.center().y;
+    let span = (max - min).max(1e-4);
+
+    if resp.double_clicked() {
+        *value = center_val;
+        changed = true;
+    } else if (resp.clicked() || resp.dragged())
+        && let Some(pos) = resp.interact_pointer_pos()
+    {
+        let frac = ((pos.x - x0) / (x1 - x0)).clamp(0.0, 1.0);
+        let mut next = (min + frac * span).clamp(min, max);
+        if (next - center_val).abs() < span * 0.025 {
+            next = center_val;
+        }
+        *value = next;
+        changed = true;
+    }
+
+    let frac = ((*value - min) / span).clamp(0.0, 1.0);
+    let c_frac = ((center_val - min) / span).clamp(0.0, 1.0);
+    let kx = x0 + frac * (x1 - x0);
+    let cx = x0 + c_frac * (x1 - x0);
+
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(4), surface);
+    p.line_segment(
+        [Pos2::new(x0, cy), Pos2::new(x1, cy)],
+        Stroke::new(2.5_f32, dim_color(track_col, 0.5)),
+    );
+    p.line_segment(
+        [Pos2::new(cx, rect.min.y + 2.0), Pos2::new(cx, rect.max.y - 2.0)],
+        Stroke::new(1.0_f32, dim_color(track_col, 0.8)),
+    );
+
+    let active_col = if *value < center_val { left_col } else { right_col };
+    if (kx - cx).abs() > 1.0 {
+        p.line_segment([Pos2::new(cx, cy), Pos2::new(kx, cy)], Stroke::new(2.8_f32, active_col));
+    }
+    p.circle_filled(Pos2::new(kx, cy), 4.5, Color32::WHITE);
+    p.circle_stroke(Pos2::new(kx, cy), 4.5, Stroke::new(1.2_f32, active_col));
+
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tooltip);
+    changed
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1613,5 +2310,13 @@ fn dim_color(color: Color32, factor: f32) -> Color32 {
         color.g(),
         color.b(),
         (color.a() as f32 * factor).clamp(0.0, 255.0) as u8,
+    )
+}
+
+fn brighten_color(color: Color32, amount: u8) -> Color32 {
+    Color32::from_rgb(
+        color.r().saturating_add(amount),
+        color.g().saturating_add(amount),
+        color.b().saturating_add(amount),
     )
 }

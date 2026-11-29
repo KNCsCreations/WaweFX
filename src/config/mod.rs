@@ -110,6 +110,8 @@ pub struct SoundItem {
     pub shortcut: Option<String>,
     #[serde(default)]
     pub bpm: Option<f32>,
+    #[serde(default)]
+    pub hot_cues: [Option<f32>; 4],
 }
 
 impl Default for SoundItem {
@@ -125,6 +127,7 @@ impl Default for SoundItem {
             trim_end: 1.0,
             shortcut: None,
             bpm: None,
+            hot_cues: [None; 4],
         }
     }
 }
@@ -148,6 +151,7 @@ impl SoundItem {
             trim_end: 1.0,
             shortcut: None,
             bpm: None,
+            hot_cues: [None; 4],
         }
     }
 
@@ -948,6 +952,17 @@ impl AppConfig {
                 .bpm
                 .filter(|v| v.is_finite() && *v >= MIN_BPM_VALUE && *v <= MAX_BPM_VALUE)
                 .map(|v| (v * 10.0).round() / 10.0);
+            for slot in &mut sound.hot_cues {
+                *slot = slot
+                    .filter(|t| t.is_finite() && *t >= 0.0)
+                    .map(|t| {
+                        if sound.duration_secs > 0.0 {
+                            t.clamp(0.0, sound.duration_secs)
+                        } else {
+                            t.max(0.0)
+                        }
+                    });
+            }
         }
         if let Some(selected) = &self.selected_sound_id
             && !self.sounds.iter().any(|s| &s.id == selected)
@@ -1549,6 +1564,25 @@ mod tests {
         let loaded = AppConfig::load_from_path(&path).expect("load bpm config");
         assert_eq!(loaded.sounds[0].bpm, Some(128.0));
         assert_eq!(loaded.sounds[1].bpm, None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hot_cues_sanitize_and_roundtrip() {
+        let mut cfg = AppConfig::default();
+        let mut item = SoundItem::new("Cue Track", PathBuf::from("sounds/cue.mp3"), None, 60.0);
+        item.hot_cues = [Some(4.5), Some(-2.0), Some(120.0), Some(f32::NAN)];
+        cfg.sounds.push(item);
+
+        let dir = std::env::temp_dir().join(format!("wawefx_hot_cues_{}", Uuid::new_v4()));
+        let path = dir.join("config.json");
+        cfg.save_to_path(&path).expect("save hot cues config");
+
+        let loaded = AppConfig::load_from_path(&path).expect("load hot cues config");
+        assert_eq!(
+            loaded.sounds[0].hot_cues,
+            [Some(4.5), None, Some(60.0), None]
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

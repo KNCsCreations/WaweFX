@@ -1,6 +1,8 @@
 pub mod apo_installer;
 pub mod bpm;
+pub mod dsp;
 pub mod mixer;
+pub mod timestretch;
 pub mod yt_downloader;
 
 use std::collections::HashMap;
@@ -19,6 +21,14 @@ pub const DECK_MIN_GAIN: f32 = 0.0;
 pub const DECK_MAX_GAIN: f32 = 1.5;
 /// Momentary ±3% pitch-bend offset applied while holding DJ `Nudge -` / `Nudge +`.
 pub const DECK_NUDGE_OFFSET: f32 = 0.03;
+
+/// Selects one of the 3 DJ channel EQ bands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EqBand {
+    High,
+    Mid,
+    Low,
+}
 
 /// Identifies one of the two independent DJ Mode playback decks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -77,6 +87,17 @@ pub struct DeckSnapshot {
     pub effective_bpm: Option<f32>,
     pub bpm_analyzing: bool,
     pub nudge: f32,
+    pub eq_high_db: f32,
+    pub eq_mid_db: f32,
+    pub eq_low_db: f32,
+    pub kill_high: bool,
+    pub kill_mid: bool,
+    pub kill_low: bool,
+    pub filter: f32,
+    pub echo_out: bool,
+    pub key_lock: bool,
+    pub pfl_cue: bool,
+    pub loop_roll_beats: Option<f32>,
 }
 
 impl Default for DeckSnapshot {
@@ -98,6 +119,17 @@ impl Default for DeckSnapshot {
             effective_bpm: None,
             bpm_analyzing: false,
             nudge: 0.0,
+            eq_high_db: 0.0,
+            eq_mid_db: 0.0,
+            eq_low_db: 0.0,
+            kill_high: false,
+            kill_mid: false,
+            kill_low: false,
+            filter: 0.0,
+            echo_out: false,
+            key_lock: false,
+            pfl_cue: false,
+            loop_roll_beats: None,
         }
     }
 }
@@ -222,6 +254,7 @@ pub trait AudioBackend: Send + Sync {
     // --- Dual-Deck DJ Mode controls ---
     fn deck_load(&self, _deck: DeckId, _sound: ActiveSound) {}
     fn deck_unload(&self, _deck: DeckId) {}
+    fn deck_play(&self, _deck: DeckId) {}
     fn deck_play_pause(&self, _deck: DeckId) {}
     fn deck_stop(&self, _deck: DeckId) {}
     fn deck_seek(&self, _deck: DeckId, _seconds: f32) {}
@@ -236,6 +269,13 @@ pub trait AudioBackend: Send + Sync {
     fn deck_sync_to_other(&self, _deck: DeckId) -> bool {
         false
     }
+    fn deck_set_eq(&self, _deck: DeckId, _band: EqBand, _db: f32) {}
+    fn deck_toggle_eq_kill(&self, _deck: DeckId, _band: EqBand) {}
+    fn deck_set_filter(&self, _deck: DeckId, _value: f32) {}
+    fn deck_toggle_echo_out(&self, _deck: DeckId) {}
+    fn deck_toggle_key_lock(&self, _deck: DeckId) {}
+    fn deck_toggle_pfl(&self, _deck: DeckId) {}
+    fn deck_set_loop_roll(&self, _deck: DeckId, _beats: Option<f32>) {}
     fn deck_snapshot(&self, _deck: DeckId) -> DeckSnapshot {
         DeckSnapshot::default()
     }
@@ -553,6 +593,10 @@ impl AudioEngine {
         self.backend.deck_unload(deck);
     }
 
+    pub fn deck_play(&self, deck: DeckId) {
+        self.backend.deck_play(deck);
+    }
+
     pub fn deck_play_pause(&self, deck: DeckId) {
         self.backend.deck_play_pause(deck);
     }
@@ -619,6 +663,34 @@ impl AudioEngine {
 
     pub fn deck_sync_to_other(&self, deck: DeckId) -> bool {
         self.backend.deck_sync_to_other(deck)
+    }
+
+    pub fn deck_set_eq(&self, deck: DeckId, band: EqBand, db: f32) {
+        self.backend.deck_set_eq(deck, band, db);
+    }
+
+    pub fn deck_toggle_eq_kill(&self, deck: DeckId, band: EqBand) {
+        self.backend.deck_toggle_eq_kill(deck, band);
+    }
+
+    pub fn deck_set_filter(&self, deck: DeckId, value: f32) {
+        self.backend.deck_set_filter(deck, value);
+    }
+
+    pub fn deck_toggle_echo_out(&self, deck: DeckId) {
+        self.backend.deck_toggle_echo_out(deck);
+    }
+
+    pub fn deck_toggle_key_lock(&self, deck: DeckId) {
+        self.backend.deck_toggle_key_lock(deck);
+    }
+
+    pub fn deck_toggle_pfl(&self, deck: DeckId) {
+        self.backend.deck_toggle_pfl(deck);
+    }
+
+    pub fn deck_set_loop_roll(&self, deck: DeckId, beats: Option<f32>) {
+        self.backend.deck_set_loop_roll(deck, beats);
     }
 
     pub fn any_deck_playing(&self) -> bool {
