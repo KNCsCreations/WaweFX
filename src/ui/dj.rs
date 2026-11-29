@@ -854,14 +854,19 @@ fn render_performance_pads(
                 if held {
                     held_roll = Some(beats);
                 }
-                let fill = if held {
+                let remote_active = loaded
+                    && snap
+                        .loop_roll_beats
+                        .is_some_and(|b| (b - beats).abs() <= 1e-3);
+                let active = held || remote_active;
+                let fill = if active {
                     deck_accent
                 } else if resp.hovered() && loaded {
                     dim_color(deck_accent, 0.30)
                 } else {
                     surface
                 };
-                let fg = if held {
+                let fg = if active {
                     contrast_fg(deck_accent)
                 } else if loaded {
                     text_col
@@ -886,14 +891,19 @@ fn render_performance_pads(
         });
     });
 
-    let active_roll = if loaded { held_roll } else { None };
-    let changed = match (active_roll, snap.loop_roll_beats) {
+    let cur_local_roll = if loaded { held_roll } else { None };
+    let local_roll_key = Id::new(("dj_local_roll_held", deck.index()));
+    let prev_local_roll: Option<f32> = ui.data(|d| d.get_temp(local_roll_key)).unwrap_or(None);
+    let local_changed = match (cur_local_roll, prev_local_roll) {
         (Some(a), Some(b)) => (a - b).abs() > 1e-3,
         (None, None) => false,
         _ => true,
     };
-    if changed {
-        audio.deck_set_loop_roll(deck, active_roll);
+    if local_changed {
+        ui.data_mut(|d| {
+            d.insert_temp(local_roll_key, cur_local_roll);
+        });
+        audio.deck_set_loop_roll(deck, cur_local_roll);
     }
 }
 
@@ -1122,6 +1132,7 @@ fn render_vertical_pitch_strip(
         nudge_minus_rect,
         "Nudge -",
         loaded,
+        loaded && current_nudge_mult < 0.99,
         deck_accent,
         surface,
         text_col,
@@ -1133,13 +1144,14 @@ fn render_vertical_pitch_strip(
         nudge_plus_rect,
         "Nudge +",
         loaded,
+        loaded && current_nudge_mult > 1.01,
         deck_accent,
         surface,
         text_col,
         "Hold to temporarily bend tempo +6% (phase align)",
     );
 
-    let next_mult = if !loaded {
+    let cur_local_nudge = if !loaded {
         1.0
     } else if nudge_minus_held && !nudge_plus_held {
         DECK_NUDGE_DOWN_MULTIPLIER
@@ -1148,8 +1160,13 @@ fn render_vertical_pitch_strip(
     } else {
         1.0
     };
-    if (next_mult - current_nudge_mult).abs() > 1e-4 {
-        audio.deck_set_nudge_multiplier(deck, next_mult);
+    let local_nudge_key = Id::new(("dj_local_nudge_held", deck.index()));
+    let prev_local_nudge: f32 = ui.data(|d| d.get_temp(local_nudge_key)).unwrap_or(1.0);
+    if (cur_local_nudge - prev_local_nudge).abs() > 1e-4 {
+        ui.data_mut(|d| {
+            d.insert_temp(local_nudge_key, cur_local_nudge);
+        });
+        audio.deck_set_nudge_multiplier(deck, cur_local_nudge);
     }
 
     let reset_resp = ui
@@ -1188,6 +1205,7 @@ fn paint_momentary_nudge_button(
     rect: Rect,
     label: &str,
     enabled: bool,
+    active_highlight: bool,
     deck_accent: Color32,
     surface: Color32,
     text_col: Color32,
@@ -1210,14 +1228,15 @@ fn paint_momentary_nudge_button(
     if held {
         ui.ctx().request_repaint();
     }
-    let fill = if held {
+    let lit = held || active_highlight;
+    let fill = if lit {
         deck_accent
     } else if enabled && resp.hovered() {
         dim_color(deck_accent, 0.32)
     } else {
         surface
     };
-    let fg = if held {
+    let fg = if lit {
         contrast_fg(deck_accent)
     } else if enabled {
         text_col
@@ -1465,31 +1484,31 @@ fn paint_pfl_button(
     let p = ui.painter();
     p.rect_filled(rect, CornerRadius::same(4), fill);
 
-    // Draw clean minimalist headphone glyph + CUE label
-    let icon_c = Pos2::new(rect.min.x + 11.0, rect.center().y + 0.5);
-    p.circle_stroke(icon_c, 4.5, Stroke::new(1.3_f32, fg));
+    // Draw clean minimalist headphone glyph + PFL label
+    let icon_c = Pos2::new(rect.min.x + 9.0, rect.center().y + 0.5);
+    p.circle_stroke(icon_c, 4.0, Stroke::new(1.3_f32, fg));
     p.rect_filled(
-        Rect::from_min_size(Pos2::new(icon_c.x - 5.5, icon_c.y - 0.5), Vec2::new(2.2, 4.2)),
+        Rect::from_min_size(Pos2::new(icon_c.x - 5.0, icon_c.y - 0.5), Vec2::new(2.0, 3.8)),
         CornerRadius::same(1),
         fg,
     );
     p.rect_filled(
-        Rect::from_min_size(Pos2::new(icon_c.x + 3.3, icon_c.y - 0.5), Vec2::new(2.2, 4.2)),
+        Rect::from_min_size(Pos2::new(icon_c.x + 3.0, icon_c.y - 0.5), Vec2::new(2.0, 3.8)),
         CornerRadius::same(1),
         fg,
     );
     p.rect_filled(
         Rect::from_min_max(
-            Pos2::new(icon_c.x - 3.0, icon_c.y + 2.5),
-            Pos2::new(icon_c.x + 3.0, icon_c.y + 6.0),
+            Pos2::new(icon_c.x - 2.8, icon_c.y + 2.2),
+            Pos2::new(icon_c.x + 2.8, icon_c.y + 5.5),
         ),
         CornerRadius::ZERO,
         fill,
     );
 
-    if rect.width() >= 46.0 {
+    if rect.width() >= 34.0 {
         p.text(
-            Pos2::new(rect.max.x - 5.0, rect.center().y),
+            Pos2::new(rect.max.x - 4.0, rect.center().y),
             egui::Align2::RIGHT_CENTER,
             "PFL",
             egui::FontId::proportional(9.0),
