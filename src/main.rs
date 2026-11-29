@@ -3,6 +3,7 @@
 pub mod audio;
 pub mod config;
 pub mod hotkeys;
+pub mod midi;
 pub mod sync;
 pub mod ui;
 pub mod updater;

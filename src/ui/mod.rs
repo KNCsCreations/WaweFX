@@ -1,5 +1,6 @@
 pub mod dj;
 pub mod grid;
+pub mod midi_learn;
 pub mod modals;
 pub mod toolbar;
 
@@ -25,14 +26,23 @@ const FALLBACK_GIF_DELAY: Duration = Duration::from_millis(50);
 pub const LOGO_PNG_BYTES: &[u8] = include_bytes!("../../assets/logo.png");
 
 use crate::audio::bpm;
+use crate::audio::dsp::{EQ_MAX_DB, EQ_MIN_DB};
 use crate::audio::yt_downloader::{self, YoutubeDownloadEvent};
-use crate::audio::{AudioDeviceList, AudioEngine, DeckId, PREVIEW_SOUND_ID};
+use crate::audio::{
+    AudioDeviceList, AudioEngine, DECK_MAX_GAIN, DECK_MIN_GAIN, DECK_NUDGE_DOWN_MULTIPLIER,
+    DECK_NUDGE_UP_MULTIPLIER, DeckId, EqBand, PREVIEW_SOUND_ID,
+};
 use crate::config::{
-    AppConfig, AppMode, ShortcutOwner, SoundItem, TARGET_SAMPLE_RATE, ThemeConfig, rgb_to_color32,
+    AppConfig, AppMode, MAX_PLAYBACK_SPEED, MIN_PLAYBACK_SPEED, MidiBindingKey, MidiTarget,
+    ShortcutOwner, SoundItem, TARGET_SAMPLE_RATE, ThemeConfig, rgb_to_color32,
     sanitize_trim_range, step_playback_speed,
 };
 use crate::hotkeys::{HotkeyAction, HotkeyService};
+use crate::midi::{
+    DeckLedState, MidiEvent, MidiLedSnapshot, MidiManager, midi_deck_to_deck_id,
+};
 use crate::sync::{DesktopSyncNotice, SyncServerHandle};
+use crate::ui::midi_learn::{MidiLearnAction, MidiLearnContext};
 use crate::ui::modals::{ActiveModal, DriverSetupState, SoundModalDraft};
 use crate::updater::UpdateChecker;
 
@@ -393,9 +403,15 @@ pub struct WaweFxApp {
     pub cached_devices: AudioDeviceList,
     pub driver_setup: DriverSetupState,
     pub hotkeys: HotkeyService,
+    pub midi: MidiManager,
     pub updater: UpdateChecker,
     pub local_ip: String,
     pub last_error: Option<String>,
+    midi_learn_active: bool,
+    midi_learn_armed: Option<MidiTarget>,
+    midi_nudge_held: [[bool; 2]; 2],
+    midi_roll_held: [[bool; 4]; 2],
+    midi_cc_button_down: HashMap<MidiBindingKey, bool>,
     last_hovered_image_pad_id: Option<String>,
     last_valid_pointer_pos: Option<egui::Pos2>,
     pending_cover_drop: Option<PendingCoverDrop>,
@@ -432,6 +448,7 @@ impl WaweFxApp {
         let last_playback_state = (audio.is_playing(), audio.active_sound_id());
         let mut hotkeys = HotkeyService::new(ctx);
         hotkeys.sync_bindings(&config);
+        let midi = MidiManager::new(ctx.clone(), config.midi_device.clone());
         let updater = UpdateChecker::spawn(ctx.clone());
 
         Self {
@@ -443,9 +460,15 @@ impl WaweFxApp {
             cached_devices,
             driver_setup: DriverSetupState::default(),
             hotkeys,
+            midi,
             updater,
             local_ip,
             last_error: None,
+            midi_learn_active: false,
+            midi_learn_armed: None,
+            midi_nudge_held: [[false; 2]; 2],
+            midi_roll_held: [[false; 4]; 2],
+            midi_cc_button_down: HashMap::new(),
             last_hovered_image_pad_id: None,
             last_valid_pointer_pos: None,
             pending_cover_drop: None,
@@ -818,6 +841,7 @@ impl eframe::App for WaweFxApp {
         }
         self.sync.register_egui_ctx(ctx.clone());
         self.thumbnails.poll(ctx);
+        self.midi.maybe_auto_reconnect();
 
         let (hovered_files, dropped_files) =
             ctx.input(|i| (i.raw.hovered_files.clone(), i.raw.dropped_files.clone()));
@@ -831,6 +855,23 @@ impl eframe::App for WaweFxApp {
 
         let mut config_dirty = false;
         let mut sync_dirty = false;
+
+        if self.midi_learn_active
+            && self.active_modal.is_none()
+            && ctx.input(|i| i.key_pressed(egui::Key::Escape))
+        {
+            if self.midi_learn_armed.take().is_none() {
+                self.midi_learn_active = false;
+            }
+        }
+
+        let (midi_cfg_dirty, midi_sync_dirty) = self.poll_and_dispatch_midi(ctx);
+        if midi_cfg_dirty {
+            config_dirty = true;
+        }
+        if midi_sync_dirty {
+            sync_dirty = true;
+        }
 
         if self.capture_window_geometry(ctx) {
             config_dirty = true;
@@ -954,6 +995,15 @@ impl eframe::App for WaweFxApp {
         let bg_toolbar = rgb_to_color32(self.config.theme.bg_toolbar);
         let bg_main = rgb_to_color32(self.config.theme.bg_main);
         let is_any_modal_open = self.active_modal.is_some() || self.pending_cover_drop.is_some();
+        let midi_status = self.midi.status();
+        let midi_connected = midi_status.connected_device.is_some();
+        let learn_ctx = MidiLearnContext::new(
+            self.midi_learn_active,
+            self.midi_learn_armed,
+            &self.config.midi_mappings,
+            midi_connected,
+        );
+        let mut pending_learn_action = MidiLearnAction::default();
 
         // Top Pixel-Accurate Toolbar
         let available_update = self.updater.available_update();
@@ -971,9 +1021,16 @@ impl eframe::App for WaweFxApp {
                     &self.audio,
                     show_alert_badge,
                     available_update.as_ref(),
+                    &learn_ctx,
                 )
             })
             .inner;
+
+        pending_learn_action.merge_from(tb_action.midi_learn);
+        if tb_action.toggle_midi_learn {
+            self.midi_learn_active = !self.midi_learn_active;
+            self.midi_learn_armed = None;
+        }
 
         if tb_action.config_dirty {
             config_dirty = true;
@@ -1019,6 +1076,7 @@ impl eframe::App for WaweFxApp {
         }
         if tb_action.open_settings {
             self.cached_devices = self.audio.available_devices();
+            self.midi.refresh_ports();
             self.active_modal = Some(ActiveModal::Settings);
         }
 
@@ -1026,7 +1084,7 @@ impl eframe::App for WaweFxApp {
 
         // Right-Docked Vertical Pitch / Speed Slider (Soundboard mode only)
         if !is_dj_mode {
-            let pitch_changed = egui::SidePanel::right("wawefx_pitch_panel")
+            let (pitch_changed, pitch_learn) = egui::SidePanel::right("wawefx_pitch_panel")
                 .resizable(false)
                 .exact_width(44.0)
                 .show_separator_line(false)
@@ -1035,9 +1093,15 @@ impl eframe::App for WaweFxApp {
                     if is_any_modal_open {
                         ui.disable();
                     }
-                    toolbar::render_vertical_pitch_panel(ui, &mut self.config, &self.audio)
+                    toolbar::render_vertical_pitch_panel(
+                        ui,
+                        &mut self.config,
+                        &self.audio,
+                        &learn_ctx,
+                    )
                 })
                 .inner;
+            pending_learn_action.merge_from(pitch_learn);
             if pitch_changed {
                 config_dirty = true;
                 sync_dirty = true;
@@ -1090,7 +1154,13 @@ impl eframe::App for WaweFxApp {
                 if is_dj_mode {
                     (
                         grid::GridAction::default(),
-                        dj::render_dj_mode(ui, &self.config, &self.audio, &mut self.thumbnails),
+                        dj::render_dj_mode(
+                            ui,
+                            &self.config,
+                            &self.audio,
+                            &mut self.thumbnails,
+                            &learn_ctx,
+                        ),
                     )
                 } else {
                     (
@@ -1101,6 +1171,7 @@ impl eframe::App for WaweFxApp {
                             &mut self.thumbnails,
                             hovered_image_drop,
                             drop_pointer_pos,
+                            &learn_ctx,
                         ),
                         dj::DjAction::default(),
                     )
@@ -1108,6 +1179,11 @@ impl eframe::App for WaweFxApp {
             });
         let central_rect = panel_resp.response.rect;
         let (grid_action, dj_action) = panel_resp.inner;
+        pending_learn_action.merge_from(grid_action.midi_learn);
+        pending_learn_action.merge_from(dj_action.midi_learn);
+        if self.apply_midi_learn_ui_action(pending_learn_action) {
+            config_dirty = true;
+        }
 
         if let Some(jingle_id) = dj_action.play_jingle_id {
             self.play_sound_by_id(&jingle_id);
@@ -1242,6 +1318,21 @@ impl eframe::App for WaweFxApp {
                 rgb_to_color32(self.config.theme.bg_toolbar),
                 rgb_to_color32(self.config.theme.pad_text),
             );
+        } else if self.midi_learn_active && !is_any_modal_open {
+            let banner = if let Some(target) = self.midi_learn_armed {
+                format!("Waiting for MIDI input for {}... (Esc to cancel)", target.display_name())
+            } else {
+                "MIDI Learn Active — Left-click a control to map • Right-click to clear (Esc to exit)"
+                    .to_string()
+            };
+            paint_top_drop_banner(
+                ctx,
+                central_rect,
+                &banner,
+                egui::Color32::from_rgb(245, 158, 11),
+                rgb_to_color32(self.config.theme.bg_toolbar),
+                rgb_to_color32(self.config.theme.pad_text),
+            );
         } else if let Some((ref toast, _)) = self.status_toast {
             paint_floating_hint_pill(
                 ctx,
@@ -1317,6 +1408,8 @@ impl eframe::App for WaweFxApp {
                 &self.cached_devices,
                 &status,
                 self.hotkeys.status(),
+                &midi_status,
+                self.midi_learn_active,
                 &self.driver_setup,
                 &update_state,
                 &self.local_ip,
@@ -1327,6 +1420,26 @@ impl eframe::App for WaweFxApp {
                 self.config = modal_cfg;
                 config_dirty = true;
                 sync_dirty = true;
+            }
+            if outcome.refresh_midi_ports {
+                self.midi.refresh_ports();
+            }
+            if outcome.reconnect_midi {
+                self.midi.connect_device(self.config.midi_device.clone());
+            }
+            if outcome.clear_all_midi_mappings {
+                self.config.midi_mappings.clear();
+                self.midi_learn_armed = None;
+                config_dirty = true;
+                self.status_toast = Some(("Cleared all MIDI mappings".to_string(), Instant::now()));
+            }
+            let mut close_modal = outcome.close_modal;
+            if outcome.toggle_midi_learn {
+                self.midi_learn_active = !self.midi_learn_active;
+                self.midi_learn_armed = None;
+                if self.midi_learn_active {
+                    close_modal = true;
+                }
             }
             if outcome.refresh_hotkey_permissions {
                 self.hotkeys.refresh_permissions();
@@ -1356,8 +1469,9 @@ impl eframe::App for WaweFxApp {
             }
             if outcome.open_settings {
                 self.cached_devices = self.audio.available_devices();
+                self.midi.refresh_ports();
                 self.active_modal = Some(ActiveModal::Settings);
-            } else if !outcome.close_modal {
+            } else if !close_modal {
                 self.active_modal = Some(modal);
             } else {
                 if !saved_sound
@@ -1396,6 +1510,8 @@ impl eframe::App for WaweFxApp {
             self.sync.publish_state(&self.config, &self.audio);
         }
 
+        self.sync_midi_leds();
+
         // Animate the playing pad's bottom progress bar smoothly while audio is playing,
         // keep external drag-and-drop hover highlighting responsive at ~60 Hz,
         // and refresh live callback telemetry or background setup progress.
@@ -1411,15 +1527,364 @@ impl eframe::App for WaweFxApp {
             ctx.request_repaint_after(Duration::from_millis(50));
         } else if !self.pending_bpm_jobs.is_empty() {
             ctx.request_repaint_after(Duration::from_millis(80));
+        } else if self.midi_learn_armed.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(100));
         } else if self.driver_setup.is_running() {
             ctx.request_repaint_after(Duration::from_millis(120));
         } else if self.status_toast.is_some() {
             ctx.request_repaint_after(Duration::from_millis(200));
-        } else if self.window_geometry_dirty_since.is_some() {
+        } else if self.window_geometry_dirty_since.is_some()
+            || self.midi.is_waiting_for_reconnect()
+        {
             ctx.request_repaint_after(Duration::from_millis(250));
-        } else if matches!(self.active_modal, Some(ActiveModal::Alerts)) {
+        } else if matches!(self.active_modal, Some(ActiveModal::Alerts | ActiveModal::Settings)) {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
+    }
+}
+
+impl WaweFxApp {
+    fn apply_midi_learn_ui_action(&mut self, action: MidiLearnAction) -> bool {
+        let mut config_dirty = false;
+        if let Some(target) = action.clear_target {
+            if self.config.clear_midi_bindings_for_target(target) {
+                config_dirty = true;
+                self.status_toast = Some((
+                    format!("Cleared MIDI mapping for {}", target.display_name()),
+                    Instant::now(),
+                ));
+            }
+            if self.midi_learn_armed == Some(target) {
+                self.midi_learn_armed = None;
+            }
+        }
+        if let Some(target) = action.arm_target {
+            self.midi_learn_armed = Some(target);
+        }
+        config_dirty
+    }
+
+    fn poll_and_dispatch_midi(&mut self, ctx: &egui::Context) -> (bool, bool) {
+        let events = self.midi.poll_events();
+        if events.is_empty() {
+            return (false, false);
+        }
+
+        let mut config_dirty = false;
+        let mut sync_dirty = false;
+
+        for ev in events {
+            let key = ev.binding_key();
+            if self.midi_learn_active
+                && let Some(target) = self.midi_learn_armed
+            {
+                if ev.is_learnable_trigger() {
+                    self.config.bind_midi(key, target);
+                    self.midi.reset_takeover_target(target);
+                    self.midi_learn_armed = None;
+                    config_dirty = true;
+                    self.status_toast = Some((
+                        format!("Mapped {} -> {}", key.short_label(), target.display_name()),
+                        Instant::now(),
+                    ));
+                }
+                continue;
+            }
+
+            let Some(target) = self.config.midi_mappings.get(&key).copied() else {
+                continue;
+            };
+
+            let (pressed_edge, released_edge, raw_val) = match ev {
+                MidiEvent::NoteOn { .. } => (true, false, 127u8),
+                MidiEvent::NoteOff { .. } => (false, true, 0u8),
+                MidiEvent::ControlChange { value, .. } => {
+                    if !target.is_continuous() {
+                        let was_down = self.midi_cc_button_down.get(&key).copied().unwrap_or(false);
+                        let now_down = value >= 64;
+                        self.midi_cc_button_down.insert(key, now_down);
+                        (!was_down && now_down, was_down && !now_down, value)
+                    } else {
+                        (false, false, value)
+                    }
+                }
+            };
+
+            let (d_cfg, d_sync) =
+                self.apply_midi_target(target, pressed_edge, released_edge, raw_val);
+            config_dirty |= d_cfg;
+            sync_dirty |= d_sync;
+        }
+
+        ctx.request_repaint();
+        (config_dirty, sync_dirty)
+    }
+
+    fn apply_midi_target(
+        &mut self,
+        target: MidiTarget,
+        pressed_edge: bool,
+        released_edge: bool,
+        raw_val: u8,
+    ) -> (bool, bool) {
+        let mut config_dirty = false;
+        let mut sync_dirty = false;
+        let midi_norm = (raw_val as f32 / 127.0).clamp(0.0, 1.0);
+
+        match target {
+            MidiTarget::DeckPlayPause(d) if pressed_edge => {
+                let deck = midi_deck_to_deck_id(d);
+                self.audio.deck_cancel_delay_play(deck);
+                self.audio.deck_play_pause(deck);
+                sync_dirty = true;
+            }
+            MidiTarget::DeckDelayPlay(d) if pressed_edge => {
+                let deck = midi_deck_to_deck_id(d);
+                self.audio.deck_toggle_delay_play(deck);
+                sync_dirty = true;
+            }
+            MidiTarget::DeckCue(d) if pressed_edge => {
+                self.audio.deck_jump_to_cue(midi_deck_to_deck_id(d));
+                sync_dirty = true;
+            }
+            MidiTarget::DeckLoop(d) if pressed_edge => {
+                self.audio.deck_toggle_loop(midi_deck_to_deck_id(d));
+                sync_dirty = true;
+            }
+            MidiTarget::DeckSync(d) if pressed_edge => {
+                self.audio.deck_sync_to_other(midi_deck_to_deck_id(d));
+                sync_dirty = true;
+            }
+            MidiTarget::DeckKeyLock(d) if pressed_edge => {
+                self.audio.deck_toggle_key_lock(midi_deck_to_deck_id(d));
+                sync_dirty = true;
+            }
+            MidiTarget::DeckPfl(d) if pressed_edge => {
+                self.audio.deck_toggle_pfl(midi_deck_to_deck_id(d));
+                sync_dirty = true;
+            }
+            MidiTarget::DeckEchoOut(d) if pressed_edge => {
+                self.audio.deck_toggle_echo_out(midi_deck_to_deck_id(d));
+                sync_dirty = true;
+            }
+            MidiTarget::DeckKillHigh(d) if pressed_edge => {
+                self.audio
+                    .deck_toggle_eq_kill(midi_deck_to_deck_id(d), EqBand::High);
+                sync_dirty = true;
+            }
+            MidiTarget::DeckKillMid(d) if pressed_edge => {
+                self.audio
+                    .deck_toggle_eq_kill(midi_deck_to_deck_id(d), EqBand::Mid);
+                sync_dirty = true;
+            }
+            MidiTarget::DeckKillLow(d) if pressed_edge => {
+                self.audio
+                    .deck_toggle_eq_kill(midi_deck_to_deck_id(d), EqBand::Low);
+                sync_dirty = true;
+            }
+            MidiTarget::DeckNudgeDown(d) | MidiTarget::DeckNudgeUp(d)
+                if pressed_edge || released_edge =>
+            {
+                let deck = midi_deck_to_deck_id(d);
+                let idx = deck.index();
+                let btn = usize::from(matches!(target, MidiTarget::DeckNudgeUp(_)));
+                self.midi_nudge_held[idx][btn] = pressed_edge;
+                let mult = match (self.midi_nudge_held[idx][0], self.midi_nudge_held[idx][1]) {
+                    (true, false) => DECK_NUDGE_DOWN_MULTIPLIER,
+                    (false, true) => DECK_NUDGE_UP_MULTIPLIER,
+                    _ => 1.0,
+                };
+                self.audio.deck_set_nudge_multiplier(deck, mult);
+                sync_dirty = true;
+            }
+            MidiTarget::DeckHotCue { deck: d, slot } if pressed_edge && (slot as usize) < 4 => {
+                let deck = midi_deck_to_deck_id(d);
+                let slot_idx = slot as usize;
+                let snap = self.audio.deck_snapshot(deck);
+                if let Some(sound_id) = snap.sound_id
+                    && let Some(item) = self.config.sounds.iter_mut().find(|s| s.id == sound_id)
+                {
+                    if let Some(cue_secs) = item.hot_cues[slot_idx] {
+                        self.audio.deck_cancel_delay_play(deck);
+                        self.audio.deck_seek(deck, cue_secs);
+                        self.audio.deck_play(deck);
+                    } else {
+                        let clamped = if item.duration_secs > 0.0 {
+                            snap.position_secs.clamp(0.0, item.duration_secs)
+                        } else {
+                            snap.position_secs.max(0.0)
+                        };
+                        item.hot_cues[slot_idx] = Some(clamped);
+                        config_dirty = true;
+                    }
+                    sync_dirty = true;
+                }
+            }
+            MidiTarget::DeckLoopRoll { deck: d, slot }
+                if (slot as usize) < 4 && (pressed_edge || released_edge) =>
+            {
+                const ROLL_BEATS: [f32; 4] = [0.25, 0.5, 1.0, 4.0];
+                let deck = midi_deck_to_deck_id(d);
+                let idx = deck.index();
+                let slot_idx = slot as usize;
+                self.midi_roll_held[idx][slot_idx] = pressed_edge;
+                let active_beats = self.midi_roll_held[idx]
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find_map(|(i, &down)| down.then_some(ROLL_BEATS[i]));
+                self.audio.deck_set_loop_roll(deck, active_beats);
+                sync_dirty = true;
+            }
+            MidiTarget::Crossfader => {
+                let sw_norm = (self.audio.crossfader() + 1.0) * 0.5;
+                if let Some(norm) = self.midi.takeover_process(target, midi_norm, sw_norm) {
+                    let next = if (norm - 0.5).abs() <= 0.02 {
+                        0.0
+                    } else {
+                        (norm * 2.0 - 1.0).clamp(-1.0, 1.0)
+                    };
+                    self.audio.set_crossfader(next);
+                    sync_dirty = true;
+                }
+            }
+            MidiTarget::DeckVolume(d) => {
+                let deck = midi_deck_to_deck_id(d);
+                let cur = self.audio.deck_snapshot(deck).gain;
+                let span = (DECK_MAX_GAIN - DECK_MIN_GAIN).max(1e-4);
+                let sw_norm = (cur - DECK_MIN_GAIN) / span;
+                if let Some(norm) = self.midi.takeover_process(target, midi_norm, sw_norm) {
+                    let next = (DECK_MIN_GAIN + norm * span).clamp(DECK_MIN_GAIN, DECK_MAX_GAIN);
+                    self.audio.deck_set_gain(deck, next);
+                    sync_dirty = true;
+                }
+            }
+            MidiTarget::DeckPitch(d) => {
+                let deck = midi_deck_to_deck_id(d);
+                let cur = self.audio.deck_snapshot(deck).pitch;
+                let span = (MAX_PLAYBACK_SPEED - MIN_PLAYBACK_SPEED).max(1e-4);
+                let sw_norm = (cur - MIN_PLAYBACK_SPEED) / span;
+                let unity_norm = (1.0 - MIN_PLAYBACK_SPEED) / span;
+                if let Some(norm) = self.midi.takeover_process(target, midi_norm, sw_norm) {
+                    let next = if (norm - unity_norm).abs() <= 0.015 {
+                        1.0
+                    } else {
+                        (MIN_PLAYBACK_SPEED + norm * span)
+                            .clamp(MIN_PLAYBACK_SPEED, MAX_PLAYBACK_SPEED)
+                    };
+                    self.audio.deck_set_pitch(deck, next);
+                    sync_dirty = true;
+                }
+            }
+            MidiTarget::DeckEqHigh(d) | MidiTarget::DeckEqMid(d) | MidiTarget::DeckEqLow(d) => {
+                let deck = midi_deck_to_deck_id(d);
+                let snap = self.audio.deck_snapshot(deck);
+                let (band, cur) = match target {
+                    MidiTarget::DeckEqHigh(_) => (EqBand::High, snap.eq_high_db),
+                    MidiTarget::DeckEqMid(_) => (EqBand::Mid, snap.eq_mid_db),
+                    _ => (EqBand::Low, snap.eq_low_db),
+                };
+                let span = (EQ_MAX_DB - EQ_MIN_DB).max(1e-4);
+                let sw_norm = (cur - EQ_MIN_DB) / span;
+                let zero_norm = (0.0 - EQ_MIN_DB) / span;
+                if let Some(norm) = self.midi.takeover_process(target, midi_norm, sw_norm) {
+                    let next = if (norm - zero_norm).abs() <= 0.02 {
+                        0.0
+                    } else {
+                        (EQ_MIN_DB + norm * span).clamp(EQ_MIN_DB, EQ_MAX_DB)
+                    };
+                    self.audio.deck_set_eq(deck, band, next);
+                    sync_dirty = true;
+                }
+            }
+            MidiTarget::DeckFilter(d) => {
+                let deck = midi_deck_to_deck_id(d);
+                let cur = self.audio.deck_snapshot(deck).filter;
+                let sw_norm = (cur + 1.0) * 0.5;
+                if let Some(norm) = self.midi.takeover_process(target, midi_norm, sw_norm) {
+                    let next = if (norm - 0.5).abs() <= 0.025 {
+                        0.0
+                    } else {
+                        (norm * 2.0 - 1.0).clamp(-1.0, 1.0)
+                    };
+                    self.audio.deck_set_filter(deck, next);
+                    sync_dirty = true;
+                }
+            }
+            MidiTarget::MasterPitch => {
+                let cur = self.config.audio.playback_speed;
+                let span = (MAX_PLAYBACK_SPEED - MIN_PLAYBACK_SPEED).max(1e-4);
+                let sw_norm = (cur - MIN_PLAYBACK_SPEED) / span;
+                let unity_norm = (1.0 - MIN_PLAYBACK_SPEED) / span;
+                if let Some(norm) = self.midi.takeover_process(target, midi_norm, sw_norm) {
+                    let next = if (norm - unity_norm).abs() <= 0.015 {
+                        1.0
+                    } else {
+                        (MIN_PLAYBACK_SPEED + norm * span)
+                            .clamp(MIN_PLAYBACK_SPEED, MAX_PLAYBACK_SPEED)
+                    };
+                    self.set_target_pitch(next);
+                    config_dirty = true;
+                    sync_dirty = true;
+                }
+            }
+            MidiTarget::StopAll if pressed_edge => {
+                self.audio.stop();
+                sync_dirty = true;
+            }
+            MidiTarget::TriggerPad(idx) if pressed_edge => {
+                if let Some(sound_id) = self.config.sounds.get(idx).map(|s| s.id.clone()) {
+                    self.play_sound_by_id(&sound_id);
+                    self.config.selected_sound_id = Some(sound_id);
+                    sync_dirty = true;
+                }
+            }
+            _ => {}
+        }
+
+        (config_dirty, sync_dirty)
+    }
+
+    fn sync_midi_leds(&mut self) {
+        let snap_a = self.audio.deck_snapshot(DeckId::A);
+        let snap_b = self.audio.deck_snapshot(DeckId::B);
+        let synced = match (snap_a.effective_bpm, snap_b.effective_bpm) {
+            (Some(a), Some(b)) => (a - b).abs() < 0.1,
+            _ => false,
+        };
+        let hot_cues_flags = |sound_id: Option<&str>| -> [bool; 4] {
+            sound_id
+                .and_then(|id| self.config.sounds.iter().find(|s| s.id == id))
+                .map(|s| s.hot_cues.map(|c| c.is_some()))
+                .unwrap_or([false; 4])
+        };
+        let led_snap = MidiLedSnapshot {
+            deck_a: DeckLedState {
+                playing: snap_a.is_playing,
+                loop_enabled: snap_a.loop_enabled,
+                synced,
+                key_lock: snap_a.key_lock,
+                pfl: snap_a.pfl_cue,
+                echo_out: snap_a.echo_out,
+                kill_high: snap_a.kill_high,
+                kill_mid: snap_a.kill_mid,
+                kill_low: snap_a.kill_low,
+                hot_cues: hot_cues_flags(snap_a.sound_id.as_deref()),
+            },
+            deck_b: DeckLedState {
+                playing: snap_b.is_playing,
+                loop_enabled: snap_b.loop_enabled,
+                synced,
+                key_lock: snap_b.key_lock,
+                pfl: snap_b.pfl_cue,
+                echo_out: snap_b.echo_out,
+                kill_high: snap_b.kill_high,
+                kill_mid: snap_b.kill_mid,
+                kill_low: snap_b.kill_low,
+                hot_cues: hot_cues_flags(snap_b.sound_id.as_deref()),
+            },
+        };
+        self.midi.sync_leds(&self.config.midi_mappings, &led_snap);
     }
 }
 

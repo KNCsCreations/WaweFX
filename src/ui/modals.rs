@@ -12,6 +12,7 @@ use crate::config::{
     ThemePreset, rgb_to_color32, sanitize_trim_range,
 };
 use crate::hotkeys::{self, HotkeyStatus, ShortcutCapture};
+use crate::midi::MidiStatusSnapshot;
 use crate::updater::{self, CURRENT_VERSION, GITHUB_REPO_SLUG, UpdateCheckState};
 
 fn is_light_rgb(rgb: [u8; 3]) -> bool {
@@ -321,6 +322,10 @@ pub struct ModalOutcome {
     pub apply_audio_config: bool,
     pub refresh_and_apply_devices: bool,
     pub refresh_hotkey_permissions: bool,
+    pub refresh_midi_ports: bool,
+    pub reconnect_midi: bool,
+    pub toggle_midi_learn: bool,
+    pub clear_all_midi_mappings: bool,
     pub open_settings: bool,
     pub config_dirty: bool,
 }
@@ -335,6 +340,8 @@ pub fn render_modals(
     devices: &AudioDeviceList,
     status: &AudioEngineStatus,
     hotkey_status: &HotkeyStatus,
+    midi_status: &MidiStatusSnapshot,
+    midi_learn_active: bool,
     driver_setup: &DriverSetupState,
     update_state: &UpdateCheckState,
     local_ip: &str,
@@ -351,6 +358,8 @@ pub fn render_modals(
                 ctx,
                 config,
                 devices,
+                midi_status,
+                midi_learn_active,
                 driver_setup,
                 update_state,
                 &mut outcome,
@@ -1180,10 +1189,13 @@ fn global_shortcut_mut(config: &mut AppConfig, slot: GlobalHotkeySlot) -> &mut O
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_settings_modal(
     ctx: &egui::Context,
     config: &mut AppConfig,
     devices: &AudioDeviceList,
+    midi_status: &MidiStatusSnapshot,
+    midi_learn_active: bool,
     driver_setup: &DriverSetupState,
     update_state: &UpdateCheckState,
     outcome: &mut ModalOutcome,
@@ -1498,6 +1510,87 @@ fn render_settings_modal(
                     d.insert_temp(rec_slot_key, rec_slot);
                     d.insert_temp(note_key, global_note);
                 });
+
+                ui.add_space(12.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                // --- Section 2b: USB MIDI Controller & MIDI Learn ---
+                ui.heading("USB MIDI Controller");
+                ui.add_space(4.0);
+                egui::Grid::new("settings_midi_grid")
+                    .num_columns(2)
+                    .spacing([12.0, 8.0])
+                    .show(ui, |ui| {
+                        ui.label("MIDI Input Device:");
+                        let midi_label = config
+                            .midi_device
+                            .clone()
+                            .unwrap_or_else(|| "None (Disabled)".to_string());
+                        ui.horizontal(|ui| {
+                            egui::ComboBox::from_id_salt("cfg_midi_device")
+                                .width(235.0)
+                                .selected_text(&midi_label)
+                                .show_ui(ui, |ui| {
+                                    if ui
+                                        .selectable_label(config.midi_device.is_none(), "None (Disabled)")
+                                        .clicked()
+                                    {
+                                        config.midi_device = None;
+                                        outcome.reconnect_midi = true;
+                                        outcome.config_dirty = true;
+                                    }
+                                    for dev in &midi_status.available_devices {
+                                        let selected = config.midi_device.as_deref() == Some(dev.as_str());
+                                        if ui.selectable_label(selected, dev).clicked() {
+                                            config.midi_device = Some(dev.clone());
+                                            outcome.reconnect_midi = true;
+                                            outcome.config_dirty = true;
+                                        }
+                                    }
+                                });
+                            if ui.button("Refresh MIDI Ports").clicked() {
+                                outcome.refresh_midi_ports = true;
+                            }
+                        });
+                        ui.end_row();
+
+                        ui.label("Connection Status:");
+                        if let Some(ref conn_name) = midi_status.connected_device {
+                            let mode_text = if midi_status.output_connected {
+                                format!("Connected: {conn_name} (Input + LED Feedback)")
+                            } else {
+                                format!("Connected: {conn_name} (Input Only)")
+                            };
+                            ui.colored_label(Color32::from_rgb(52, 211, 153), mode_text);
+                        } else if let Some(ref err) = midi_status.last_error {
+                            ui.colored_label(Color32::from_rgb(245, 158, 11), err);
+                        } else {
+                            ui.small("Disconnected");
+                        }
+                        ui.end_row();
+                    });
+
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    let learn_btn_lbl = if midi_learn_active {
+                        "Exit MIDI Learn"
+                    } else {
+                        "Start MIDI Learn"
+                    };
+                    if ui
+                        .add(primary_accent_button(learn_btn_lbl, &config.theme))
+                        .on_hover_text("Closes Settings and highlights mappable DJ & Soundboard controls")
+                        .clicked()
+                    {
+                        outcome.toggle_midi_learn = true;
+                    }
+                    ui.label(format!("Mapped controls: {}", config.midi_mappings.len()));
+                    if !config.midi_mappings.is_empty() && ui.button("Clear All Mappings").clicked() {
+                        outcome.clear_all_midi_mappings = true;
+                    }
+                });
+                ui.small("Continuous faders use soft-takeover (pickup mode) so physical sliders never jump unexpectedly.");
 
                 ui.add_space(12.0);
                 ui.separator();

@@ -5,8 +5,9 @@ use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, Strok
 use crate::audio::AudioEngine;
 use crate::config::{
     AppConfig, AppMode, MAX_PLAYBACK_SPEED, MAX_STREAM_VOLUME, MIN_PLAYBACK_SPEED,
-    MIN_STREAM_VOLUME, rgb_to_color32,
+    MIN_STREAM_VOLUME, MidiTarget, rgb_to_color32,
 };
+use crate::ui::midi_learn::{self, MidiLearnAction, MidiLearnContext};
 use crate::updater::{self, UpdateInfo};
 
 /// Height of the top toolbar strip above the 1px divider line.
@@ -21,6 +22,8 @@ pub struct ToolbarAction {
     pub play_selected: bool,
     pub stop_playback: bool,
     pub seeked: bool,
+    pub toggle_midi_learn: bool,
+    pub midi_learn: MidiLearnAction,
     pub open_alerts: bool,
     pub open_companion: bool,
     pub open_settings: bool,
@@ -34,6 +37,7 @@ pub fn render_toolbar(
     audio: &AudioEngine,
     has_audio_warning: bool,
     update_info: Option<&UpdateInfo>,
+    midi_learn: &MidiLearnContext,
 ) -> ToolbarAction {
     let mut action = ToolbarAction::default();
     let theme = &config.theme;
@@ -144,11 +148,28 @@ pub fn render_toolbar(
     } else {
         "Stop Playback"
     };
-    if paint_circle_icon_button(ui, "tb_stop", stop_rect, icon_primary, bg_toolbar, stop_tip, |p, c, bg| {
-        p.circle_filled(c, 12.5, icon_primary);
-        let sq = Rect::from_center_size(c, Vec2::splat(9.0));
-        p.rect_filled(sq, 1.2, bg);
-    }) {
+    let stop_resp = paint_circle_icon_button_resp(
+        ui,
+        "tb_stop",
+        stop_rect,
+        icon_primary,
+        bg_toolbar,
+        stop_tip,
+        |p, c, bg| {
+            p.circle_filled(c, 12.5, icon_primary);
+            let sq = Rect::from_center_size(c, Vec2::splat(9.0));
+            p.rect_filled(sq, 1.2, bg);
+        },
+    );
+    if !midi_learn::handle_learn_response(
+        ui,
+        stop_rect,
+        &stop_resp,
+        MidiTarget::StopAll,
+        midi_learn,
+        &mut action.midi_learn,
+    ) && stop_resp.clicked()
+    {
         action.stop_playback = true;
     }
 
@@ -180,11 +201,40 @@ pub fn render_toolbar(
         action.config_dirty = true;
     }
 
+    // --- MIDI Learn Toggle Pill ---
+    let midi_pill_label = if midi_learn.armed_target.is_some() {
+        "MIDI..."
+    } else {
+        "MIDI Learn"
+    };
+    let midi_font = egui::FontId::proportional(10.5);
+    let midi_galley = ui.painter().layout_no_wrap(
+        midi_pill_label.to_string(),
+        midi_font.clone(),
+        text_color,
+    );
+    let midi_w = (midi_galley.size().x + 22.0).max(78.0);
+    let midi_rect = Rect::from_min_size(
+        Pos2::new(overlap_rect.max.x + 8.0, y0 + 11.5),
+        Vec2::new(midi_w, 22.0),
+    );
+    if paint_midi_learn_pill(
+        ui,
+        midi_rect,
+        midi_pill_label,
+        midi_font,
+        midi_learn,
+        icon_secondary,
+        text_color,
+    ) {
+        action.toggle_midi_learn = true;
+    }
+
     // --- Right Cluster Anchor ---
-    let right_base = (bar_rect.max.x - 240.0).max(overlap_rect.max.x + 16.0);
+    let right_base = (bar_rect.max.x - 240.0).max(midi_rect.max.x + 12.0);
 
     // --- Center Horizontal Timeline / Seek Bar (+ optional Update Pill Badge) ---
-    let slider_left = overlap_rect.max.x + 16.0;
+    let slider_left = midi_rect.max.x + 12.0;
     let badge_right_limit = right_base - 14.0;
     let mut slider_right = right_base - 24.0;
 
@@ -370,7 +420,7 @@ pub fn render_toolbar(
     action
 }
 
-fn paint_circle_icon_button(
+fn paint_circle_icon_button_resp(
     ui: &mut egui::Ui,
     id: &str,
     rect: Rect,
@@ -378,7 +428,7 @@ fn paint_circle_icon_button(
     cutout: Color32,
     tooltip: &str,
     draw_fn: impl FnOnce(&egui::Painter, Pos2, Color32),
-) -> bool {
+) -> egui::Response {
     let resp = ui.interact(rect, ui.id().with(id), Sense::click());
     let center = rect.center();
     let painter = ui.painter();
@@ -387,7 +437,101 @@ fn paint_circle_icon_button(
         painter.circle_filled(center, 14.5, Color32::from_black_alpha(22));
     }
     draw_fn(painter, center, cutout);
-    resp.on_hover_text(tooltip).clicked()
+    resp.on_hover_text(tooltip)
+}
+
+fn paint_circle_icon_button(
+    ui: &mut egui::Ui,
+    id: &str,
+    rect: Rect,
+    fill: Color32,
+    cutout: Color32,
+    tooltip: &str,
+    draw_fn: impl FnOnce(&egui::Painter, Pos2, Color32),
+) -> bool {
+    paint_circle_icon_button_resp(ui, id, rect, fill, cutout, tooltip, draw_fn).clicked()
+}
+
+fn paint_midi_learn_pill(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    label: &str,
+    font: egui::FontId,
+    midi_learn: &MidiLearnContext,
+    icon_secondary: Color32,
+    text_color: Color32,
+) -> bool {
+    let tip = if midi_learn.active {
+        "MIDI Learn Active — Click any control to bind, right-click to clear (click to exit)"
+    } else if midi_learn.connected {
+        "MIDI Controller Connected — Click to toggle MIDI Learn mapping mode"
+    } else {
+        "Toggle MIDI Learn mapping mode (configure USB MIDI controller in Settings)"
+    };
+    let resp = ui
+        .interact(rect, ui.id().with("tb_midi_learn"), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tip);
+
+    let painter = ui.painter();
+    let rounding = CornerRadius::same(11);
+    let amber = Color32::from_rgb(245, 158, 11);
+
+    if midi_learn.active {
+        let fill = if resp.hovered() {
+            brighten_color(amber, 16)
+        } else {
+            amber
+        };
+        let fg = Color32::from_rgb(24, 24, 27);
+        painter.rect_filled(rect, rounding, fill);
+        if resp.hovered() {
+            painter.rect_stroke(rect, rounding, Stroke::new(1.0_f32, fg), StrokeKind::Inside);
+        }
+        let dot_col = if midi_learn.connected {
+            Color32::from_rgb(16, 185, 129)
+        } else {
+            fg
+        };
+        painter.circle_filled(Pos2::new(rect.min.x + 9.0, rect.center().y), 3.0, dot_col);
+        painter.text(
+            Pos2::new(rect.center().x + 4.0, rect.center().y),
+            egui::Align2::CENTER_CENTER,
+            label,
+            font,
+            fg,
+        );
+    } else {
+        let fill = Color32::from_rgba_unmultiplied(
+            icon_secondary.r(),
+            icon_secondary.g(),
+            icon_secondary.b(),
+            if resp.hovered() { 48 } else { 26 },
+        );
+        let stroke_col = Color32::from_rgba_unmultiplied(
+            icon_secondary.r(),
+            icon_secondary.g(),
+            icon_secondary.b(),
+            if resp.hovered() { 150 } else { 105 },
+        );
+        painter.rect_filled(rect, rounding, fill);
+        painter.rect_stroke(rect, rounding, Stroke::new(1.0_f32, stroke_col), StrokeKind::Inside);
+        let dot_col = if midi_learn.connected {
+            Color32::from_rgb(52, 211, 153)
+        } else {
+            dim_color(text_color, 0.45)
+        };
+        painter.circle_filled(Pos2::new(rect.min.x + 9.0, rect.center().y), 2.8, dot_col);
+        painter.text(
+            Pos2::new(rect.center().x + 4.0, rect.center().y),
+            egui::Align2::CENTER_CENTER,
+            label,
+            font,
+            dim_color(text_color, 0.88),
+        );
+    }
+
+    resp.clicked()
 }
 
 fn paint_mode_switcher(
@@ -738,8 +882,10 @@ pub fn render_vertical_pitch_panel(
     ui: &mut egui::Ui,
     config: &mut AppConfig,
     audio: &AudioEngine,
-) -> bool {
+    midi_learn: &MidiLearnContext,
+) -> (bool, MidiLearnAction) {
     let mut changed = false;
+    let mut learn_out = MidiLearnAction::default();
     let track_color = rgb_to_color32(config.theme.gauge_and_track);
     let accent = rgb_to_color32(config.theme.accent_color);
     let text_color = rgb_to_color32(config.theme.pad_text);
@@ -768,25 +914,36 @@ pub fn render_vertical_pitch_panel(
     let min_y = slider_top + thumb_r;
     let max_y = (slider_bottom - thumb_r).max(min_y + 1.0);
 
-    if resp.double_clicked() || resp.secondary_clicked() {
-        config.audio.playback_speed = 1.0;
-        changed = true;
-    } else if (resp.dragged() || resp.clicked())
-        && let Some(pointer) = resp.interact_pointer_pos()
-    {
-        // Bottom = 0.5x (norm 0.0), Top = 2.0x (norm 1.0)
-        let t = ((max_y - pointer.y) / (max_y - min_y)).clamp(0.0, 1.0);
-        config.audio.playback_speed =
-            MIN_PLAYBACK_SPEED + t * (MAX_PLAYBACK_SPEED - MIN_PLAYBACK_SPEED);
-        changed = true;
-    }
+    let learn_handled = midi_learn::handle_learn_response(
+        ui,
+        track_rect.expand(4.0),
+        &resp,
+        MidiTarget::MasterPitch,
+        midi_learn,
+        &mut learn_out,
+    );
 
-    if resp.hovered() {
-        let scroll_y = ui.input(|i| i.raw_scroll_delta.y);
-        if scroll_y.abs() > 0.0 {
-            config.audio.playback_speed = (config.audio.playback_speed + scroll_y * 0.0015)
-                .clamp(MIN_PLAYBACK_SPEED, MAX_PLAYBACK_SPEED);
+    if !learn_handled {
+        if resp.double_clicked() || resp.secondary_clicked() {
+            config.audio.playback_speed = 1.0;
             changed = true;
+        } else if (resp.dragged() || resp.clicked())
+            && let Some(pointer) = resp.interact_pointer_pos()
+        {
+            // Bottom = 0.5x (norm 0.0), Top = 2.0x (norm 1.0)
+            let t = ((max_y - pointer.y) / (max_y - min_y)).clamp(0.0, 1.0);
+            config.audio.playback_speed =
+                MIN_PLAYBACK_SPEED + t * (MAX_PLAYBACK_SPEED - MIN_PLAYBACK_SPEED);
+            changed = true;
+        }
+
+        if resp.hovered() {
+            let scroll_y = ui.input(|i| i.raw_scroll_delta.y);
+            if scroll_y.abs() > 0.0 {
+                config.audio.playback_speed = (config.audio.playback_speed + scroll_y * 0.0015)
+                    .clamp(MIN_PLAYBACK_SPEED, MAX_PLAYBACK_SPEED);
+                changed = true;
+            }
         }
     }
 
@@ -880,7 +1037,7 @@ pub fn render_vertical_pitch_panel(
         config.audio.playback_speed
     ));
 
-    changed
+    (changed, learn_out)
 }
 
 fn paint_rotary_knob(

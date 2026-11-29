@@ -11,8 +11,12 @@ use crate::audio::{
     AudioEngine, DECK_MAX_GAIN, DECK_MIN_GAIN, DECK_NUDGE_DOWN_MULTIPLIER,
     DECK_NUDGE_UP_MULTIPLIER, DeckId, DeckSnapshot, EqBand,
 };
-use crate::config::{AppConfig, MAX_PLAYBACK_SPEED, MIN_PLAYBACK_SPEED, SoundItem, rgb_to_color32};
+use crate::config::{
+    AppConfig, MAX_PLAYBACK_SPEED, MIN_PLAYBACK_SPEED, MidiTarget, SoundItem, rgb_to_color32,
+};
+use crate::midi::deck_id_to_midi_deck;
 use crate::ui::ThumbnailLoader;
+use crate::ui::midi_learn::{self, MidiLearnAction, MidiLearnContext};
 
 /// User actions emitted by the DJ Mode workspace on a single frame.
 #[derive(Debug, Default)]
@@ -22,6 +26,7 @@ pub struct DjAction {
     pub set_deck_bpm: Option<(DeckId, f32)>,
     pub set_hot_cue: Option<(DeckId, usize, f32)>,
     pub clear_hot_cue: Option<(DeckId, usize)>,
+    pub midi_learn: MidiLearnAction,
 }
 
 const HOT_CUE_COLORS: [Color32; 4] = [
@@ -54,6 +59,7 @@ pub fn render_dj_mode(
     config: &AppConfig,
     audio: &AudioEngine,
     thumbnails: &mut ThumbnailLoader,
+    midi_learn: &MidiLearnContext,
 ) -> DjAction {
     let mut action = DjAction::default();
     let theme = &config.theme;
@@ -134,6 +140,7 @@ pub fn render_dj_mode(
         track_col,
         text_col,
         drop_hover_a,
+        midi_learn,
         &mut action,
     );
 
@@ -150,6 +157,8 @@ pub fn render_dj_mode(
         divider,
         track_col,
         text_col,
+        midi_learn,
+        &mut action,
     );
 
     render_deck_panel(
@@ -168,6 +177,7 @@ pub fn render_dj_mode(
         track_col,
         text_col,
         drop_hover_b,
+        midi_learn,
         &mut action,
     );
 
@@ -188,6 +198,7 @@ pub fn render_dj_mode(
         card_hover,
         divider,
         text_col,
+        midi_learn,
         &mut action,
     );
 
@@ -211,6 +222,7 @@ fn render_deck_panel(
     track_col: Color32,
     text_col: Color32,
     drop_hover: bool,
+    midi_learn: &MidiLearnContext,
     action: &mut DjAction,
 ) {
     let painter = ui.painter();
@@ -302,6 +314,7 @@ fn render_deck_panel(
         deck_accent,
         surface,
         text_col,
+        midi_learn,
         action,
     );
 
@@ -360,10 +373,22 @@ fn render_deck_panel(
         deck_accent,
         surface,
         text_col,
+        midi_learn,
         action,
     );
 
-    render_deck_transport(ui, deck, transport_rect, snap, audio, deck_accent, surface, text_col);
+    render_deck_transport(
+        ui,
+        deck,
+        transport_rect,
+        snap,
+        audio,
+        deck_accent,
+        surface,
+        text_col,
+        midi_learn,
+        action,
+    );
     render_vertical_pitch_strip(
         ui,
         deck,
@@ -376,6 +401,8 @@ fn render_deck_panel(
         surface,
         track_col,
         text_col,
+        midi_learn,
+        action,
     );
 }
 
@@ -390,6 +417,7 @@ fn render_deck_bpm_bar(
     deck_accent: Color32,
     surface: Color32,
     text_col: Color32,
+    midi_learn: &MidiLearnContext,
     action: &mut DjAction,
 ) {
     let loaded = snap.sound_id.is_some();
@@ -484,6 +512,7 @@ fn render_deck_bpm_bar(
                 }
             }
 
+            let m_deck = deck_id_to_midi_deck(deck);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 3.0;
                 let sync_fill = if bpm_matched {
@@ -501,9 +530,9 @@ fn render_deck_bpm_bar(
                 } else {
                     Stroke::NONE
                 };
-                if ui
+                let sync_resp = ui
                     .add_enabled(
-                        can_sync,
+                        can_sync || midi_learn.active,
                         egui::Button::new(
                             egui::RichText::new("SYNC").size(10.0).strong().color(sync_fg),
                         )
@@ -515,8 +544,16 @@ fn render_deck_bpm_bar(
                         "Match {} tempo to {} effective BPM",
                         deck.label(),
                         deck.other().label()
-                    ))
-                    .clicked()
+                    ));
+                if !midi_learn::handle_learn_response(
+                    ui,
+                    sync_resp.rect,
+                    &sync_resp,
+                    MidiTarget::DeckSync(m_deck),
+                    midi_learn,
+                    &mut action.midi_learn,
+                ) && can_sync
+                    && sync_resp.clicked()
                 {
                     audio.deck_sync_to_other(deck);
                 }
@@ -528,7 +565,7 @@ fn render_deck_bpm_bar(
                 } else {
                     dim_color(text_col, 0.85)
                 };
-                if ui
+                let kl_resp = ui
                     .add(
                         egui::Button::new(
                             egui::RichText::new(kl_label).size(9.5).strong().color(kl_fg),
@@ -536,8 +573,15 @@ fn render_deck_bpm_bar(
                         .fill(kl_fill)
                         .min_size(Vec2::new(if rect.width() < 260.0 { 24.0 } else { 58.0 }, 19.0)),
                     )
-                    .on_hover_text("Key Lock / Master Tempo (preserve musical pitch when changing speed)")
-                    .clicked()
+                    .on_hover_text("Key Lock / Master Tempo (preserve musical pitch when changing speed)");
+                if !midi_learn::handle_learn_response(
+                    ui,
+                    kl_resp.rect,
+                    &kl_resp,
+                    MidiTarget::DeckKeyLock(m_deck),
+                    midi_learn,
+                    &mut action.midi_learn,
+                ) && kl_resp.clicked()
                 {
                     audio.deck_toggle_key_lock(deck);
                 }
@@ -733,9 +777,11 @@ fn render_performance_pads(
     deck_accent: Color32,
     surface: Color32,
     text_col: Color32,
+    midi_learn: &MidiLearnContext,
     action: &mut DjAction,
 ) {
     let loaded = snap.sound_id.is_some();
+    let m_deck = deck_id_to_midi_deck(deck);
     let shift_down = ui.input(|i| i.modifiers.shift);
     let row_h = 20.0;
     let hc_row = Rect::from_min_size(rect.min, Vec2::new(rect.width(), row_h));
@@ -814,6 +860,19 @@ fn render_performance_pads(
                     ),
                 };
                 let resp = resp.on_hover_text(tip);
+                if midi_learn::handle_learn_response(
+                    ui,
+                    btn_rect,
+                    &resp,
+                    MidiTarget::DeckHotCue {
+                        deck: m_deck,
+                        slot: slot_idx as u8,
+                    },
+                    midi_learn,
+                    &mut action.midi_learn,
+                ) {
+                    continue;
+                }
                 if loaded {
                     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                     if resp.secondary_clicked() || (resp.clicked() && shift_down && cue_opt.is_some()) {
@@ -847,10 +906,10 @@ fn render_performance_pads(
                     .color(dim_color(text_col, 0.65)),
             );
             let btn_w = ((roll_row.width() - 36.0 - 12.0) / 4.0).clamp(24.0, 48.0);
-            for &(label, beats) in &LOOP_ROLL_BEATS {
+            for (slot_idx, &(label, beats)) in LOOP_ROLL_BEATS.iter().enumerate() {
                 let (btn_rect, resp) =
                     ui.allocate_exact_size(Vec2::new(btn_w, 19.0), Sense::click_and_drag());
-                let held = loaded && resp.is_pointer_button_down_on();
+                let held = !midi_learn.active && loaded && resp.is_pointer_button_down_on();
                 if held {
                     held_roll = Some(beats);
                 }
@@ -884,6 +943,19 @@ fn render_performance_pads(
                 let r = resp.on_hover_text(format!(
                     "Hold for {label}-beat Slip Loop Roll (resumes in-time on release)"
                 ));
+                if midi_learn::handle_learn_response(
+                    ui,
+                    btn_rect,
+                    &r,
+                    MidiTarget::DeckLoopRoll {
+                        deck: m_deck,
+                        slot: slot_idx as u8,
+                    },
+                    midi_learn,
+                    &mut action.midi_learn,
+                ) {
+                    continue;
+                }
                 if loaded {
                     r.on_hover_cursor(egui::CursorIcon::PointingHand);
                 }
@@ -917,8 +989,11 @@ fn render_deck_transport(
     deck_accent: Color32,
     surface: Color32,
     text_col: Color32,
+    midi_learn: &MidiLearnContext,
+    action: &mut DjAction,
 ) {
     let loaded = snap.sound_id.is_some();
+    let m_deck = deck_id_to_midi_deck(deck);
     let compact = rect.width() < 276.0;
     let countdown_rem = audio.deck_delay_countdown_secs(deck);
 
@@ -937,14 +1012,21 @@ fn render_deck_transport(
                 text_col
             };
             let play_w = if compact { 38.0 } else { 44.0 };
-            if ui
-                .add_enabled(
-                    loaded,
-                    egui::Button::new(egui::RichText::new(play_label).strong().color(play_fg))
-                        .fill(play_fill)
-                        .min_size(Vec2::new(play_w, 24.0)),
-                )
-                .clicked()
+            let play_resp = ui.add_enabled(
+                loaded || midi_learn.active,
+                egui::Button::new(egui::RichText::new(play_label).strong().color(play_fg))
+                    .fill(play_fill)
+                    .min_size(Vec2::new(play_w, 24.0)),
+            );
+            if !midi_learn::handle_learn_response(
+                ui,
+                play_resp.rect,
+                &play_resp,
+                MidiTarget::DeckPlayPause(m_deck),
+                midi_learn,
+                &mut action.midi_learn,
+            ) && loaded
+                && play_resp.clicked()
             {
                 audio.deck_cancel_delay_play(deck);
                 audio.deck_play_pause(deck);
@@ -982,9 +1064,9 @@ fn render_deck_transport(
             } else {
                 "Start a 3.0s countdown before playing this deck"
             };
-            if ui
+            let delay_resp = ui
                 .add_enabled(
-                    delay_active || (loaded && !snap.is_playing),
+                    midi_learn.active || delay_active || (loaded && !snap.is_playing),
                     egui::Button::new(
                         egui::RichText::new(delay_label)
                             .strong()
@@ -995,8 +1077,16 @@ fn render_deck_transport(
                     .stroke(delay_stroke)
                     .min_size(Vec2::new(delay_w, 24.0)),
                 )
-                .on_hover_text(delay_tip)
-                .clicked()
+                .on_hover_text(delay_tip);
+            if !midi_learn::handle_learn_response(
+                ui,
+                delay_resp.rect,
+                &delay_resp,
+                MidiTarget::DeckDelayPlay(m_deck),
+                midi_learn,
+                &mut action.midi_learn,
+            ) && (delay_active || (loaded && !snap.is_playing))
+                && delay_resp.clicked()
             {
                 audio.deck_toggle_delay_play(deck);
                 ui.ctx().request_repaint();
@@ -1014,13 +1104,21 @@ fn render_deck_transport(
                 audio.deck_stop(deck);
             }
 
-            if ui
+            let cue_resp = ui
                 .add_enabled(
-                    loaded,
+                    loaded || midi_learn.active,
                     egui::Button::new("Cue").min_size(Vec2::new(if compact { 30.0 } else { 34.0 }, 24.0)),
                 )
-                .on_hover_text("Jump immediately to stored Cue point")
-                .clicked()
+                .on_hover_text("Jump immediately to stored Cue point");
+            if !midi_learn::handle_learn_response(
+                ui,
+                cue_resp.rect,
+                &cue_resp,
+                MidiTarget::DeckCue(m_deck),
+                midi_learn,
+                &mut action.midi_learn,
+            ) && loaded
+                && cue_resp.clicked()
             {
                 audio.deck_jump_to_cue(deck);
             }
@@ -1047,15 +1145,23 @@ fn render_deck_transport(
             } else {
                 text_col
             };
-            if ui
+            let loop_resp = ui
                 .add_enabled(
-                    loaded,
+                    loaded || midi_learn.active,
                     egui::Button::new(egui::RichText::new("Loop").color(loop_fg))
                         .fill(loop_fill)
                         .min_size(Vec2::new(if compact { 34.0 } else { 38.0 }, 24.0)),
                 )
-                .on_hover_text("Loop track between trim bounds (or full track)")
-                .clicked()
+                .on_hover_text("Loop track between trim bounds (or full track)");
+            if !midi_learn::handle_learn_response(
+                ui,
+                loop_resp.rect,
+                &loop_resp,
+                MidiTarget::DeckLoop(m_deck),
+                midi_learn,
+                &mut action.midi_learn,
+            ) && loaded
+                && loop_resp.clicked()
             {
                 audio.deck_toggle_loop(deck);
             }
@@ -1076,7 +1182,10 @@ fn render_vertical_pitch_strip(
     surface: Color32,
     track_col: Color32,
     text_col: Color32,
+    midi_learn: &MidiLearnContext,
+    action: &mut DjAction,
 ) {
+    let m_deck = deck_id_to_midi_deck(deck);
     let label_rect = Rect::from_min_size(rect.min, Vec2::new(rect.width(), 13.0));
     ui.painter().text(
         label_rect.center(),
@@ -1122,6 +1231,9 @@ fn render_vertical_pitch_strip(
         surface,
         track_col,
         &tip,
+        Some(MidiTarget::DeckPitch(m_deck)),
+        midi_learn,
+        &mut action.midi_learn,
     ) {
         audio.deck_set_pitch(deck, cur_pitch);
     }
@@ -1137,6 +1249,9 @@ fn render_vertical_pitch_strip(
         surface,
         text_col,
         "Hold to temporarily bend tempo -6% (phase align)",
+        MidiTarget::DeckNudgeDown(m_deck),
+        midi_learn,
+        &mut action.midi_learn,
     );
     let nudge_plus_held = paint_momentary_nudge_button(
         ui,
@@ -1149,6 +1264,9 @@ fn render_vertical_pitch_strip(
         surface,
         text_col,
         "Hold to temporarily bend tempo +6% (phase align)",
+        MidiTarget::DeckNudgeUp(m_deck),
+        midi_learn,
+        &mut action.midi_learn,
     );
 
     let cur_local_nudge = if !loaded {
@@ -1210,8 +1328,11 @@ fn paint_momentary_nudge_button(
     surface: Color32,
     text_col: Color32,
     tooltip: &str,
+    midi_target: MidiTarget,
+    midi_learn: &MidiLearnContext,
+    learn_out: &mut MidiLearnAction,
 ) -> bool {
-    let sense = if enabled {
+    let sense = if enabled || midi_learn.active {
         Sense::click_and_drag()
     } else {
         Sense::hover()
@@ -1219,12 +1340,12 @@ fn paint_momentary_nudge_button(
     let resp = ui
         .interact(rect, ui.id().with(id_salt), sense)
         .on_hover_text(tooltip);
-    let resp = if enabled {
+    let resp = if enabled || midi_learn.active {
         resp.on_hover_cursor(egui::CursorIcon::PointingHand)
     } else {
         resp
     };
-    let held = enabled && resp.is_pointer_button_down_on();
+    let held = !midi_learn.active && enabled && resp.is_pointer_button_down_on();
     if held {
         ui.ctx().request_repaint();
     }
@@ -1251,6 +1372,9 @@ fn paint_momentary_nudge_button(
         egui::FontId::proportional(9.5),
         fg,
     );
+    if midi_learn::handle_learn_response(ui, rect, &resp, midi_target, midi_learn, learn_out) {
+        return false;
+    }
     held
 }
 
@@ -1268,6 +1392,8 @@ fn render_mixer_panel(
     divider: Color32,
     track_col: Color32,
     text_col: Color32,
+    midi_learn: &MidiLearnContext,
+    action: &mut DjAction,
 ) {
     let painter = ui.painter();
     painter.rect_filled(rect, CornerRadius::same(10), card_bg);
@@ -1318,6 +1444,8 @@ fn render_mixer_panel(
         divider,
         track_col,
         text_col,
+        midi_learn,
+        action,
     );
     render_mixer_channel_strip(
         ui,
@@ -1330,6 +1458,8 @@ fn render_mixer_panel(
         divider,
         track_col,
         text_col,
+        midi_learn,
+        action,
     );
 
     render_crossfader(
@@ -1341,6 +1471,8 @@ fn render_mixer_panel(
         surface,
         track_col,
         text_col,
+        midi_learn,
+        action,
     );
 }
 
@@ -1356,6 +1488,8 @@ fn render_mixer_channel_strip(
     divider: Color32,
     track_col: Color32,
     text_col: Color32,
+    midi_learn: &MidiLearnContext,
+    action: &mut DjAction,
 ) {
     let strip_bg = Color32::from_rgba_unmultiplied(
         surface.r(),
@@ -1383,8 +1517,29 @@ fn render_mixer_channel_strip(
         Pos2::new(pfl_rect.max.x + top_gap, y),
         Vec2::new(half_w, top_btn_h),
     );
-    paint_pfl_button(ui, deck, pfl_rect, snap.pfl_cue, audio, deck_accent, surface, text_col);
-    paint_echo_out_button(ui, deck, echo_rect, snap.echo_out, audio, surface, text_col);
+    paint_pfl_button(
+        ui,
+        deck,
+        pfl_rect,
+        snap.pfl_cue,
+        audio,
+        deck_accent,
+        surface,
+        text_col,
+        midi_learn,
+        &mut action.midi_learn,
+    );
+    paint_echo_out_button(
+        ui,
+        deck,
+        echo_rect,
+        snap.echo_out,
+        audio,
+        surface,
+        text_col,
+        midi_learn,
+        &mut action.midi_learn,
+    );
     y += top_btn_h + 5.0;
 
     // 2. 3-Band EQ (HIGH / MID / LOW) + KILL buttons + Bi-Directional Filter
@@ -1410,12 +1565,25 @@ fn render_mixer_channel_strip(
             surface,
             track_col,
             text_col,
+            midi_learn,
+            &mut action.midi_learn,
         );
         y += row_h + row_gap;
     }
 
     let flt_rect = Rect::from_min_size(Pos2::new(inner.min.x, y), Vec2::new(inner.width(), row_h));
-    render_filter_row(ui, deck, flt_rect, snap.filter, audio, surface, track_col, text_col);
+    render_filter_row(
+        ui,
+        deck,
+        flt_rect,
+        snap.filter,
+        audio,
+        surface,
+        track_col,
+        text_col,
+        midi_learn,
+        &mut action.midi_learn,
+    );
     y += row_h + 6.0;
 
     // 3. Vertical Channel Volume Fader + Live Peak Meter
@@ -1447,6 +1615,8 @@ fn render_mixer_channel_strip(
         surface,
         track_col,
         text_col,
+        midi_learn,
+        &mut action.midi_learn,
     );
     render_peak_meter(ui.painter(), meter_rect, snap.peak_level / DECK_MAX_GAIN, surface);
 }
@@ -1461,6 +1631,8 @@ fn paint_pfl_button(
     deck_accent: Color32,
     surface: Color32,
     text_col: Color32,
+    midi_learn: &MidiLearnContext,
+    learn_out: &mut MidiLearnAction,
 ) {
     let resp = ui
         .interact(rect, ui.id().with(("dj_pfl", deck.index())), Sense::click())
@@ -1516,7 +1688,15 @@ fn paint_pfl_button(
         );
     }
 
-    if resp.clicked() {
+    if !midi_learn::handle_learn_response(
+        ui,
+        rect,
+        &resp,
+        MidiTarget::DeckPfl(deck_id_to_midi_deck(deck)),
+        midi_learn,
+        learn_out,
+    ) && resp.clicked()
+    {
         audio.deck_toggle_pfl(deck);
     }
 }
@@ -1530,6 +1710,8 @@ fn paint_echo_out_button(
     audio: &AudioEngine,
     surface: Color32,
     text_col: Color32,
+    midi_learn: &MidiLearnContext,
+    learn_out: &mut MidiLearnAction,
 ) {
     let echo_col = Color32::from_rgb(168, 85, 247);
     let resp = ui
@@ -1555,7 +1737,15 @@ fn paint_echo_out_button(
         egui::FontId::proportional(8.8),
         fg,
     );
-    if resp.clicked() {
+    if !midi_learn::handle_learn_response(
+        ui,
+        rect,
+        &resp,
+        MidiTarget::DeckEchoOut(deck_id_to_midi_deck(deck)),
+        midi_learn,
+        learn_out,
+    ) && resp.clicked()
+    {
         audio.deck_toggle_echo_out(deck);
     }
 }
@@ -1574,7 +1764,16 @@ fn render_eq_row(
     surface: Color32,
     track_col: Color32,
     text_col: Color32,
+    midi_learn: &MidiLearnContext,
+    learn_out: &mut MidiLearnAction,
 ) {
+    let m_deck = deck_id_to_midi_deck(deck);
+    let (eq_target, kill_target) = match band {
+        EqBand::High => (MidiTarget::DeckEqHigh(m_deck), MidiTarget::DeckKillHigh(m_deck)),
+        EqBand::Mid => (MidiTarget::DeckEqMid(m_deck), MidiTarget::DeckKillMid(m_deck)),
+        EqBand::Low => (MidiTarget::DeckEqLow(m_deck), MidiTarget::DeckKillLow(m_deck)),
+    };
+
     let lbl_w = 22.0;
     let kill_w = 18.0;
     let slider_rect = Rect::from_min_max(
@@ -1618,6 +1817,9 @@ fn render_eq_row(
         surface,
         track_col,
         &tip,
+        eq_target,
+        midi_learn,
+        learn_out,
     ) {
         audio.deck_set_eq(deck, band, cur_db);
     }
@@ -1647,7 +1849,15 @@ fn render_eq_row(
         egui::FontId::proportional(9.0),
         k_fg,
     );
-    if kill_resp.clicked() {
+    if !midi_learn::handle_learn_response(
+        ui,
+        kill_rect,
+        &kill_resp,
+        kill_target,
+        midi_learn,
+        learn_out,
+    ) && kill_resp.clicked()
+    {
         audio.deck_toggle_eq_kill(deck, band);
     }
 }
@@ -1662,6 +1872,8 @@ fn render_filter_row(
     surface: Color32,
     track_col: Color32,
     text_col: Color32,
+    midi_learn: &MidiLearnContext,
+    learn_out: &mut MidiLearnAction,
 ) {
     let lbl_w = 22.0;
     let slider_rect = Rect::from_min_max(
@@ -1712,6 +1924,9 @@ fn render_filter_row(
         surface,
         track_col,
         &tip,
+        MidiTarget::DeckFilter(deck_id_to_midi_deck(deck)),
+        midi_learn,
+        learn_out,
     ) {
         audio.deck_set_filter(deck, cur_flt);
     }
@@ -1731,6 +1946,9 @@ fn paint_bipolar_horizontal_slider(
     surface: Color32,
     track_col: Color32,
     tooltip: &str,
+    midi_target: MidiTarget,
+    midi_learn: &MidiLearnContext,
+    learn_out: &mut MidiLearnAction,
 ) -> bool {
     let mut changed = false;
     let resp = ui.interact(rect.expand(2.0), ui.id().with(id_salt), Sense::click_and_drag());
@@ -1740,19 +1958,22 @@ fn paint_bipolar_horizontal_slider(
     let cy = rect.center().y;
     let span = (max - min).max(1e-4);
 
-    if resp.double_clicked() {
-        *value = center_val;
-        changed = true;
-    } else if (resp.clicked() || resp.dragged())
-        && let Some(pos) = resp.interact_pointer_pos()
-    {
-        let frac = ((pos.x - x0) / (x1 - x0)).clamp(0.0, 1.0);
-        let mut next = (min + frac * span).clamp(min, max);
-        if (next - center_val).abs() < span * 0.025 {
-            next = center_val;
+    let learn_active = midi_learn.active;
+    if !learn_active {
+        if resp.double_clicked() {
+            *value = center_val;
+            changed = true;
+        } else if (resp.clicked() || resp.dragged())
+            && let Some(pos) = resp.interact_pointer_pos()
+        {
+            let frac = ((pos.x - x0) / (x1 - x0)).clamp(0.0, 1.0);
+            let mut next = (min + frac * span).clamp(min, max);
+            if (next - center_val).abs() < span * 0.025 {
+                next = center_val;
+            }
+            *value = next;
+            changed = true;
         }
-        *value = next;
-        changed = true;
     }
 
     let frac = ((*value - min) / span).clamp(0.0, 1.0);
@@ -1778,8 +1999,12 @@ fn paint_bipolar_horizontal_slider(
     p.circle_filled(Pos2::new(kx, cy), 4.5, Color32::WHITE);
     p.circle_stroke(Pos2::new(kx, cy), 4.5, Stroke::new(1.2_f32, active_col));
 
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    let resp = resp
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(tooltip);
+    if midi_learn::handle_learn_response(ui, rect, &resp, midi_target, midi_learn, learn_out) {
+        return false;
+    }
     changed
 }
 
@@ -1795,6 +2020,8 @@ fn render_channel_fader_col(
     surface: Color32,
     track_col: Color32,
     text_col: Color32,
+    midi_learn: &MidiLearnContext,
+    learn_out: &mut MidiLearnAction,
 ) {
     let top_rect = Rect::from_min_size(rect.min, Vec2::new(rect.width(), 14.0));
     let bot_rect = Rect::from_min_max(
@@ -1828,6 +2055,9 @@ fn render_channel_fader_col(
         surface,
         track_col,
         &tip,
+        Some(MidiTarget::DeckVolume(deck_id_to_midi_deck(deck))),
+        midi_learn,
+        learn_out,
     ) {
         audio.deck_set_gain(deck, cur_gain);
     }
@@ -1888,6 +2118,8 @@ fn render_crossfader(
     surface: Color32,
     track_col: Color32,
     text_col: Color32,
+    midi_learn: &MidiLearnContext,
+    action: &mut DjAction,
 ) {
     let label_rect = Rect::from_min_size(rect.min, Vec2::new(rect.width(), 16.0));
     let xfade = audio.crossfader();
@@ -1970,13 +2202,22 @@ fn render_crossfader(
         Stroke::new(2.0_f32, cap_accent),
     );
 
-    if resp.double_clicked() {
-        audio.set_crossfader(0.0);
-    } else if (resp.clicked() || resp.dragged())
-        && let Some(pos) = resp.interact_pointer_pos()
-    {
-        let next = (((pos.x - usable_min) / (usable_max - usable_min)) * 2.0 - 1.0).clamp(-1.0, 1.0);
-        audio.set_crossfader(next);
+    if !midi_learn::handle_learn_response(
+        ui,
+        slider_rect,
+        &resp,
+        MidiTarget::Crossfader,
+        midi_learn,
+        &mut action.midi_learn,
+    ) {
+        if resp.double_clicked() {
+            audio.set_crossfader(0.0);
+        } else if (resp.clicked() || resp.dragged())
+            && let Some(pos) = resp.interact_pointer_pos()
+        {
+            let next = (((pos.x - usable_min) / (usable_max - usable_min)) * 2.0 - 1.0).clamp(-1.0, 1.0);
+            audio.set_crossfader(next);
+        }
     }
 
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -1996,6 +2237,9 @@ fn paint_vertical_fader(
     surface: Color32,
     track_col: Color32,
     tooltip: &str,
+    midi_target: Option<MidiTarget>,
+    midi_learn: &MidiLearnContext,
+    learn_out: &mut MidiLearnAction,
 ) -> bool {
     let mut changed = false;
     let resp = ui.interact(rect.expand(4.0), ui.id().with(id_salt), Sense::click_and_drag());
@@ -2006,15 +2250,17 @@ fn paint_vertical_fader(
     let cx = rect.center().x;
     let span = (max - min).max(1e-4);
 
-    if resp.double_clicked() {
-        *value = default_val;
-        changed = true;
-    } else if (resp.clicked() || resp.dragged())
-        && let Some(pos) = resp.interact_pointer_pos()
-    {
-        let frac = 1.0 - ((pos.y - track_top) / (track_bot - track_top)).clamp(0.0, 1.0);
-        *value = (min + frac * span).clamp(min, max);
-        changed = true;
+    if !midi_learn.active {
+        if resp.double_clicked() {
+            *value = default_val;
+            changed = true;
+        } else if (resp.clicked() || resp.dragged())
+            && let Some(pos) = resp.interact_pointer_pos()
+        {
+            let frac = 1.0 - ((pos.y - track_top) / (track_bot - track_top)).clamp(0.0, 1.0);
+            *value = (min + frac * span).clamp(min, max);
+            changed = true;
+        }
     }
 
     let frac = ((*value - min) / span).clamp(0.0, 1.0);
@@ -2049,8 +2295,14 @@ fn paint_vertical_fader(
         Stroke::new(1.5_f32, accent),
     );
 
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    let resp = resp
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(tooltip);
+    if let Some(target) = midi_target
+        && midi_learn::handle_learn_response(ui, rect, &resp, target, midi_learn, learn_out)
+    {
+        return false;
+    }
     changed
 }
 
@@ -2072,6 +2324,7 @@ fn render_library_dock(
     card_hover: Color32,
     divider: Color32,
     text_col: Color32,
+    midi_learn: &MidiLearnContext,
     action: &mut DjAction,
 ) {
     let painter = ui.painter();
@@ -2131,9 +2384,10 @@ fn render_library_dock(
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    for sound in &config.sounds {
+                    for (pad_idx, sound) in config.sounds.iter().enumerate() {
                         render_dock_tile(
                             ui,
+                            pad_idx,
                             sound,
                             tile_w,
                             tile_h,
@@ -2148,6 +2402,7 @@ fn render_library_dock(
                             divider,
                             text_col,
                             drag_key,
+                            midi_learn,
                             action,
                         );
                     }
@@ -2223,6 +2478,7 @@ fn render_library_dock(
 #[allow(clippy::too_many_arguments)]
 fn render_dock_tile(
     ui: &mut egui::Ui,
+    pad_idx: usize,
     sound: &SoundItem,
     tile_w: f32,
     tile_h: f32,
@@ -2237,6 +2493,7 @@ fn render_dock_tile(
     divider: Color32,
     text_col: Color32,
     drag_key: Id,
+    midi_learn: &MidiLearnContext,
     action: &mut DjAction,
 ) {
     let (rect, tile_resp) = ui.allocate_exact_size(Vec2::new(tile_w, tile_h), Sense::click_and_drag());
@@ -2327,6 +2584,17 @@ fn render_dock_tile(
             );
         });
     });
+
+    if midi_learn::handle_learn_response(
+        ui,
+        rect,
+        &tile_resp,
+        MidiTarget::TriggerPad(pad_idx),
+        midi_learn,
+        &mut action.midi_learn,
+    ) {
+        return;
+    }
 
     if a_resp.clicked() {
         action.load_deck = Some((DeckId::A, sound.id.clone()));

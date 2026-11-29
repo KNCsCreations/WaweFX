@@ -6,9 +6,10 @@ use eframe::egui::{
 };
 
 use crate::audio::AudioEngine;
-use crate::config::{AppConfig, SoundItem, rgb_to_color32};
+use crate::config::{AppConfig, MidiTarget, SoundItem, rgb_to_color32};
 use crate::hotkeys;
 use crate::ui::ThumbnailLoader;
+use crate::ui::midi_learn::{self, MidiLearnAction, MidiLearnContext};
 
 /// User actions emitted by the soundboard pad grid.
 #[derive(Debug, Default)]
@@ -23,6 +24,7 @@ pub struct GridAction {
     pub pad_rects: Vec<(String, Rect)>,
     pub hovered_image_pad_id: Option<String>,
     pub config_dirty: bool,
+    pub midi_learn: MidiLearnAction,
 }
 
 /// Renders the responsive soundboard pad grid inside the main canvas area.
@@ -33,6 +35,7 @@ pub fn render_sound_grid(
     thumbnails: &mut ThumbnailLoader,
     hovered_image_drop: bool,
     drop_pointer_pos: Option<Pos2>,
+    midi_learn: &MidiLearnContext,
 ) -> GridAction {
     let mut action = GridAction::default();
 
@@ -135,6 +138,7 @@ pub fn render_sound_grid(
                             && visible_rect.is_positive()
                             && pointer_pos.is_some_and(|p| visible_rect.contains(p));
                         if grid_enabled
+                            && !midi_learn.active
                             && drag_state.active_id.is_none()
                             && ((primary_pressed && pointer_over_card)
                                 || resp.drag_started_by(egui::PointerButton::Primary))
@@ -385,52 +389,63 @@ pub fn render_sound_grid(
                         );
 
                         if grid_enabled {
-                            // Left-click (without drag): select AND play immediately
-                            if resp.clicked() {
-                                config.selected_sound_id = Some(sound.id.clone());
-                                action.play_sound_id = Some(sound.id.clone());
-                                action.config_dirty = true;
-                            }
-
-                            // Right-click: select and open context menu
-                            if resp.secondary_clicked() {
-                                config.selected_sound_id = Some(sound.id.clone());
-                                action.config_dirty = true;
-                            }
-
-                            resp.context_menu(|ui| {
-                                if ui.button("Play").clicked() {
+                            if midi_learn::handle_learn_response(
+                                ui,
+                                rect,
+                                &resp,
+                                MidiTarget::TriggerPad(flat_idx),
+                                midi_learn,
+                                &mut action.midi_learn,
+                            ) {
+                                // Skip normal pad playback/context menu while MIDI Learn is active.
+                            } else {
+                                // Left-click (without drag): select AND play immediately
+                                if resp.clicked() {
+                                    config.selected_sound_id = Some(sound.id.clone());
                                     action.play_sound_id = Some(sound.id.clone());
-                                    ui.close_menu();
+                                    action.config_dirty = true;
                                 }
-                                if is_playing_this && ui.button("Stop").clicked() {
-                                    action.stop_playback = true;
-                                    ui.close_menu();
+
+                                // Right-click: select and open context menu
+                                if resp.secondary_clicked() {
+                                    config.selected_sound_id = Some(sound.id.clone());
+                                    action.config_dirty = true;
                                 }
-                                if ui.button("Edit Sound (...)").clicked() {
-                                    action.edit_sound_id = Some(sound.id.clone());
-                                    ui.close_menu();
-                                }
-                                if ui.button("Duplicate").clicked() {
-                                    action.duplicate_sound_id = Some(sound.id.clone());
-                                    ui.close_menu();
-                                }
-                                if ui.button("Record Shortcut...").clicked() {
-                                    action.assign_shortcut_id = Some(sound.id.clone());
-                                    ui.close_menu();
-                                }
-                                if sound.shortcut.is_some()
-                                    && ui.button("Clear Shortcut").clicked()
-                                {
-                                    action.clear_shortcut_id = Some(sound.id.clone());
-                                    ui.close_menu();
-                                }
-                                ui.separator();
-                                if ui.button("Remove Sound (-)").clicked() {
-                                    action.remove_sound_id = Some(sound.id.clone());
-                                    ui.close_menu();
-                                }
-                            });
+
+                                resp.context_menu(|ui| {
+                                    if ui.button("Play").clicked() {
+                                        action.play_sound_id = Some(sound.id.clone());
+                                        ui.close_menu();
+                                    }
+                                    if is_playing_this && ui.button("Stop").clicked() {
+                                        action.stop_playback = true;
+                                        ui.close_menu();
+                                    }
+                                    if ui.button("Edit Sound (...)").clicked() {
+                                        action.edit_sound_id = Some(sound.id.clone());
+                                        ui.close_menu();
+                                    }
+                                    if ui.button("Duplicate").clicked() {
+                                        action.duplicate_sound_id = Some(sound.id.clone());
+                                        ui.close_menu();
+                                    }
+                                    if ui.button("Record Shortcut...").clicked() {
+                                        action.assign_shortcut_id = Some(sound.id.clone());
+                                        ui.close_menu();
+                                    }
+                                    if sound.shortcut.is_some()
+                                        && ui.button("Clear Shortcut").clicked()
+                                    {
+                                        action.clear_shortcut_id = Some(sound.id.clone());
+                                        ui.close_menu();
+                                    }
+                                    ui.separator();
+                                    if ui.button("Remove Sound (-)").clicked() {
+                                        action.remove_sound_id = Some(sound.id.clone());
+                                        ui.close_menu();
+                                    }
+                                });
+                            }
                         }
                     }
                 });

@@ -1,9 +1,12 @@
+use std::collections::HashMap;
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 
 use anyhow::Context;
 use eframe::egui::Color32;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use uuid::Uuid;
 
 /// Persistent JSON configuration file name stored in the platform config directory.
@@ -455,6 +458,225 @@ pub enum AppMode {
     DjMode,
 }
 
+/// MIDI channel voice message category supported for controller mapping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum MidiMessageKind {
+    Note,
+    Cc,
+}
+
+/// Unique key identifying a physical MIDI control (`ch{0..15}:{note|cc}:{0..127}`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct MidiBindingKey {
+    pub channel: u8,
+    pub kind: MidiMessageKind,
+    pub number: u8,
+}
+
+impl MidiBindingKey {
+    pub fn short_label(&self) -> String {
+        let prefix = match self.kind {
+            MidiMessageKind::Note => "N",
+            MidiMessageKind::Cc => "CC",
+        };
+        if self.channel == 0 {
+            format!("{prefix}{}", self.number)
+        } else {
+            format!("{}:{prefix}{}", self.channel + 1, self.number)
+        }
+    }
+
+    pub fn full_label(&self) -> String {
+        let kind_name = match self.kind {
+            MidiMessageKind::Note => "Note",
+            MidiMessageKind::Cc => "CC",
+        };
+        format!("Ch {} {} {}", self.channel + 1, kind_name, self.number)
+    }
+}
+
+impl fmt::Display for MidiBindingKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let kind_str = match self.kind {
+            MidiMessageKind::Note => "note",
+            MidiMessageKind::Cc => "cc",
+        };
+        write!(f, "ch{}:{kind_str}:{}", self.channel, self.number)
+    }
+}
+
+impl FromStr for MidiBindingKey {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let mut parts = s.trim().split(':');
+        let ch_part = parts
+            .next()
+            .ok_or_else(|| format!("missing MIDI channel in '{s}'"))?;
+        let kind_part = parts
+            .next()
+            .ok_or_else(|| format!("missing MIDI kind in '{s}'"))?;
+        let num_part = parts
+            .next()
+            .ok_or_else(|| format!("missing MIDI number in '{s}'"))?;
+        if parts.next().is_some() {
+            return Err(format!("unexpected trailing segments in '{s}'"));
+        }
+
+        let channel_str = ch_part
+            .strip_prefix("ch")
+            .ok_or_else(|| format!("expected 'ch<N>' prefix in '{s}'"))?;
+        let channel: u8 = channel_str
+            .parse()
+            .map_err(|_| format!("invalid MIDI channel '{ch_part}'"))?;
+        if channel >= 16 {
+            return Err(format!("MIDI channel out of range: {channel}"));
+        }
+
+        let kind = match kind_part.to_ascii_lowercase().as_str() {
+            "note" => MidiMessageKind::Note,
+            "cc" => MidiMessageKind::Cc,
+            _ => return Err(format!("unknown MIDI kind '{kind_part}'")),
+        };
+
+        let number: u8 = num_part
+            .parse()
+            .map_err(|_| format!("invalid MIDI number '{num_part}'"))?;
+        if number >= 128 {
+            return Err(format!("MIDI number out of range: {number}"));
+        }
+
+        Ok(Self {
+            channel,
+            kind,
+            number,
+        })
+    }
+}
+
+impl Serialize for MidiBindingKey {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for MidiBindingKey {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        raw.parse().map_err(serde::de::Error::custom)
+    }
+}
+
+/// Deck identifier used by serializable MIDI target mappings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MidiDeck {
+    A,
+    B,
+}
+
+impl MidiDeck {
+    pub fn label(self) -> &'static str {
+        match self {
+            MidiDeck::A => "Deck A",
+            MidiDeck::B => "Deck B",
+        }
+    }
+}
+
+/// Logical WaweFX parameter or button controlled by an incoming MIDI message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MidiTarget {
+    DeckPlayPause(MidiDeck),
+    DeckDelayPlay(MidiDeck),
+    DeckCue(MidiDeck),
+    DeckLoop(MidiDeck),
+    DeckSync(MidiDeck),
+    DeckKeyLock(MidiDeck),
+    DeckPfl(MidiDeck),
+    DeckEchoOut(MidiDeck),
+    DeckPitch(MidiDeck),
+    DeckNudgeDown(MidiDeck),
+    DeckNudgeUp(MidiDeck),
+    DeckEqHigh(MidiDeck),
+    DeckEqMid(MidiDeck),
+    DeckEqLow(MidiDeck),
+    DeckKillHigh(MidiDeck),
+    DeckKillMid(MidiDeck),
+    DeckKillLow(MidiDeck),
+    DeckFilter(MidiDeck),
+    DeckVolume(MidiDeck),
+    DeckHotCue { deck: MidiDeck, slot: u8 },
+    DeckLoopRoll { deck: MidiDeck, slot: u8 },
+    Crossfader,
+    MasterPitch,
+    StopAll,
+    TriggerPad(usize),
+}
+
+impl MidiTarget {
+    /// Returns `true` for continuous faders/knobs that use soft-takeover pickup mode.
+    pub fn is_continuous(self) -> bool {
+        matches!(
+            self,
+            Self::DeckPitch(_)
+                | Self::DeckEqHigh(_)
+                | Self::DeckEqMid(_)
+                | Self::DeckEqLow(_)
+                | Self::DeckFilter(_)
+                | Self::DeckVolume(_)
+                | Self::Crossfader
+                | Self::MasterPitch
+        )
+    }
+
+    /// Returns `true` for hold-to-activate momentary controls.
+    pub fn is_momentary(self) -> bool {
+        matches!(
+            self,
+            Self::DeckNudgeDown(_) | Self::DeckNudgeUp(_) | Self::DeckLoopRoll { .. }
+        )
+    }
+
+    /// Human-readable target label shown during MIDI Learn & status toasts.
+    pub fn display_name(self) -> String {
+        match self {
+            Self::DeckPlayPause(d) => format!("{} Play/Pause", d.label()),
+            Self::DeckDelayPlay(d) => format!("{} Delay 3s", d.label()),
+            Self::DeckCue(d) => format!("{} Cue", d.label()),
+            Self::DeckLoop(d) => format!("{} Loop", d.label()),
+            Self::DeckSync(d) => format!("{} Sync", d.label()),
+            Self::DeckKeyLock(d) => format!("{} Key Lock", d.label()),
+            Self::DeckPfl(d) => format!("{} PFL", d.label()),
+            Self::DeckEchoOut(d) => format!("{} Echo Out", d.label()),
+            Self::DeckPitch(d) => format!("{} Pitch", d.label()),
+            Self::DeckNudgeDown(d) => format!("{} Nudge -", d.label()),
+            Self::DeckNudgeUp(d) => format!("{} Nudge +", d.label()),
+            Self::DeckEqHigh(d) => format!("{} EQ High", d.label()),
+            Self::DeckEqMid(d) => format!("{} EQ Mid", d.label()),
+            Self::DeckEqLow(d) => format!("{} EQ Low", d.label()),
+            Self::DeckKillHigh(d) => format!("{} Kill High", d.label()),
+            Self::DeckKillMid(d) => format!("{} Kill Mid", d.label()),
+            Self::DeckKillLow(d) => format!("{} Kill Low", d.label()),
+            Self::DeckFilter(d) => format!("{} Filter", d.label()),
+            Self::DeckVolume(d) => format!("{} Volume", d.label()),
+            Self::DeckHotCue { deck, slot } => format!("{} Hot Cue {}", deck.label(), slot + 1),
+            Self::DeckLoopRoll { deck, slot } => {
+                let beats = match slot {
+                    0 => "1/4",
+                    1 => "1/2",
+                    2 => "1",
+                    _ => "4",
+                };
+                format!("{} Roll {beats}", deck.label())
+            }
+            Self::Crossfader => "Crossfader".to_string(),
+            Self::MasterPitch => "Soundboard Pitch".to_string(),
+            Self::StopAll => "Stop Soundboard".to_string(),
+            Self::TriggerPad(idx) => format!("Pad #{}", idx + 1),
+        }
+    }
+}
+
 /// Root persistent application configuration serialized to `wawefx_config.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -472,6 +694,10 @@ pub struct AppConfig {
     pub audio: AudioRoutingConfig,
     pub theme: ThemeConfig,
     pub user_presets: Vec<NamedTheme>,
+    #[serde(default)]
+    pub midi_device: Option<String>,
+    #[serde(default)]
+    pub midi_mappings: HashMap<MidiBindingKey, MidiTarget>,
     #[serde(default)]
     pub window_width: Option<f32>,
     #[serde(default)]
@@ -496,6 +722,8 @@ impl Default for AppConfig {
             audio: AudioRoutingConfig::default(),
             theme: ThemeConfig::default(),
             user_presets: Vec::new(),
+            midi_device: None,
+            midi_mappings: HashMap::new(),
             window_width: None,
             window_height: None,
             window_x: None,
@@ -924,8 +1152,38 @@ impl AppConfig {
         true
     }
 
+    /// Returns the first MIDI binding mapped to `target`, if any.
+    pub fn midi_binding_for_target(&self, target: MidiTarget) -> Option<MidiBindingKey> {
+        self.midi_mappings
+            .iter()
+            .filter_map(|(k, v)| (*v == target).then_some(*k))
+            .min()
+    }
+
+    /// Maps `key` to `target` cleanly (removing any previous binding pointing to `target`).
+    pub fn bind_midi(&mut self, key: MidiBindingKey, target: MidiTarget) {
+        self.midi_mappings.retain(|_, v| *v != target);
+        self.midi_mappings.insert(key, target);
+    }
+
+    /// Removes any MIDI bindings targeting `target`, returning `true` if any existed.
+    pub fn clear_midi_bindings_for_target(&mut self, target: MidiTarget) -> bool {
+        let before = self.midi_mappings.len();
+        self.midi_mappings.retain(|_, v| *v != target);
+        self.midi_mappings.len() != before
+    }
+
     /// Clamps numeric fields to safe runtime bounds and normalizes selection.
     pub fn sanitize(&mut self) {
+        self.midi_mappings
+            .retain(|k, _| k.channel < 16 && k.number < 128);
+        if self
+            .midi_device
+            .as_deref()
+            .is_some_and(|s| s.trim().is_empty())
+        {
+            self.midi_device = None;
+        }
         self.audio.mic_volume = self.audio.mic_volume.clamp(MIN_STREAM_VOLUME, MAX_STREAM_VOLUME);
         self.audio.headphones_volume = self
             .audio
@@ -1582,6 +1840,70 @@ mod tests {
         assert_eq!(
             loaded.sounds[0].hot_cues,
             [Some(4.5), None, Some(60.0), None]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn midi_binding_key_display_and_parse_roundtrip() {
+        let cc_key = MidiBindingKey {
+            channel: 2,
+            kind: MidiMessageKind::Cc,
+            number: 7,
+        };
+        let note_key = MidiBindingKey {
+            channel: 0,
+            kind: MidiMessageKind::Note,
+            number: 60,
+        };
+        assert_eq!(cc_key.to_string(), "ch2:cc:7");
+        assert_eq!(note_key.to_string(), "ch0:note:60");
+        assert_eq!("ch2:cc:7".parse::<MidiBindingKey>(), Ok(cc_key));
+        assert_eq!("ch0:note:60".parse::<MidiBindingKey>(), Ok(note_key));
+        assert!("ch16:cc:1".parse::<MidiBindingKey>().is_err());
+        assert!("ch0:cc:128".parse::<MidiBindingKey>().is_err());
+        assert!("bad".parse::<MidiBindingKey>().is_err());
+    }
+
+    #[test]
+    fn midi_config_and_mappings_roundtrip_in_json() {
+        let mut cfg = AppConfig::default();
+        cfg.midi_device = Some("Pioneer DDJ-FLX4".to_string());
+        let key_xfade = MidiBindingKey {
+            channel: 6,
+            kind: MidiMessageKind::Cc,
+            number: 31,
+        };
+        let key_play = MidiBindingKey {
+            channel: 0,
+            kind: MidiMessageKind::Note,
+            number: 11,
+        };
+        cfg.bind_midi(key_xfade, MidiTarget::Crossfader);
+        cfg.bind_midi(key_play, MidiTarget::DeckPlayPause(MidiDeck::A));
+
+        // Rebinding Play/Pause to a new key replaces the old key cleanly.
+        let key_play_new = MidiBindingKey {
+            channel: 0,
+            kind: MidiMessageKind::Note,
+            number: 12,
+        };
+        cfg.bind_midi(key_play_new, MidiTarget::DeckPlayPause(MidiDeck::A));
+        assert_eq!(cfg.midi_mappings.get(&key_play), None);
+
+        let dir = std::env::temp_dir().join(format!("wawefx_midi_cfg_{}", Uuid::new_v4()));
+        let path = dir.join("config.json");
+        cfg.save_to_path(&path).expect("save midi config");
+
+        let loaded = AppConfig::load_from_path(&path).expect("load midi config");
+        assert_eq!(loaded.midi_device.as_deref(), Some("Pioneer DDJ-FLX4"));
+        assert_eq!(
+            loaded.midi_mappings.get(&key_xfade),
+            Some(&MidiTarget::Crossfader)
+        );
+        assert_eq!(
+            loaded.midi_mappings.get(&key_play_new),
+            Some(&MidiTarget::DeckPlayPause(MidiDeck::A))
         );
         let _ = fs::remove_dir_all(&dir);
     }
