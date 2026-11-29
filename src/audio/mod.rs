@@ -19,8 +19,11 @@ pub const PREVIEW_SOUND_ID: &str = "__wawefx_trim_preview__";
 /// Allowed per-deck gain range (`0.0` muted to `1.5` boost) in DJ Mode.
 pub const DECK_MIN_GAIN: f32 = 0.0;
 pub const DECK_MAX_GAIN: f32 = 1.5;
-/// Momentary ±3% pitch-bend offset applied while holding DJ `Nudge -` / `Nudge +`.
-pub const DECK_NUDGE_OFFSET: f32 = 0.03;
+/// Momentary -6% / +6% pitch-bend multipliers applied while holding DJ `Nudge -` / `Nudge +`.
+pub const DECK_NUDGE_DOWN_MULTIPLIER: f32 = 0.94;
+pub const DECK_NUDGE_UP_MULTIPLIER: f32 = 1.06;
+pub const DECK_NUDGE_MIN_MULTIPLIER: f32 = 0.85;
+pub const DECK_NUDGE_MAX_MULTIPLIER: f32 = 1.15;
 
 /// Selects one of the 3 DJ channel EQ bands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,7 +89,7 @@ pub struct DeckSnapshot {
     pub base_bpm: Option<f32>,
     pub effective_bpm: Option<f32>,
     pub bpm_analyzing: bool,
-    pub nudge: f32,
+    pub nudge_multiplier: f32,
     pub eq_high_db: f32,
     pub eq_mid_db: f32,
     pub eq_low_db: f32,
@@ -118,7 +121,7 @@ impl Default for DeckSnapshot {
             base_bpm: None,
             effective_bpm: None,
             bpm_analyzing: false,
-            nudge: 0.0,
+            nudge_multiplier: 1.0,
             eq_high_db: 0.0,
             eq_mid_db: 0.0,
             eq_low_db: 0.0,
@@ -265,7 +268,7 @@ pub trait AudioBackend: Send + Sync {
     fn deck_set_gain(&self, _deck: DeckId, _gain: f32) {}
     fn deck_set_base_bpm(&self, _deck: DeckId, _bpm: Option<f32>) {}
     fn deck_set_bpm_analyzing(&self, _deck: DeckId, _analyzing: bool) {}
-    fn deck_set_nudge(&self, _deck: DeckId, _nudge_dir: f32) {}
+    fn deck_set_nudge_multiplier(&self, _deck: DeckId, _multiplier: f32) {}
     fn deck_sync_to_other(&self, _deck: DeckId) -> bool {
         false
     }
@@ -657,8 +660,8 @@ impl AudioEngine {
         self.backend.deck_set_bpm_analyzing(deck, analyzing);
     }
 
-    pub fn deck_set_nudge(&self, deck: DeckId, nudge_dir: f32) {
-        self.backend.deck_set_nudge(deck, nudge_dir);
+    pub fn deck_set_nudge_multiplier(&self, deck: DeckId, multiplier: f32) {
+        self.backend.deck_set_nudge_multiplier(deck, multiplier);
     }
 
     pub fn deck_sync_to_other(&self, deck: DeckId) -> bool {

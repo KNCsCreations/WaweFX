@@ -16,7 +16,8 @@ use crate::audio::dsp::{DeckDspChain, DeckDspParams, ECHO_DEFAULT_SECS, ECHO_MAX
 use crate::audio::timestretch::SolaTimeStretcher;
 use crate::audio::{
     ActiveSound, AudioBackend, AudioDeviceList, AudioEngineStatus, DECK_MAX_GAIN, DECK_MIN_GAIN,
-    DECK_NUDGE_OFFSET, DeckId, DeckSnapshot, DecodedSoundBuffer, EqBand, crossfader_gains,
+    DECK_NUDGE_MAX_MULTIPLIER, DECK_NUDGE_MIN_MULTIPLIER, DeckId, DeckSnapshot, DecodedSoundBuffer,
+    EqBand, crossfader_gains,
 };
 use crate::config::{
     AudioRoutingConfig, MAX_BPM_VALUE, MAX_PLAYBACK_SPEED, MAX_STREAM_VOLUME, MIN_BPM_VALUE,
@@ -464,6 +465,88 @@ fn soft_clip(x: f32) -> f32 {
 
 /// Duration (milliseconds) over which active audio playback pitch glides smoothly to a new target.
 pub const PITCH_RAMP_MS: f64 = 50.0;
+/// Duration (milliseconds) of the overlap crossfade on playback position jumps (~384 frames at 48 kHz).
+pub const JUMP_XFADE_MS: f64 = 8.0;
+/// Duration (milliseconds) of the linear gain ramp on Play / Pause / Stop (~240 frames at 48 kHz).
+pub const TRANSPORT_RAMP_MS: f64 = 5.0;
+
+#[derive(Debug, Clone, Copy)]
+struct JumpCrossfade {
+    active: bool,
+    pos: usize,
+    len: usize,
+    old_cursor: f64,
+    old_last_sample: (f32, f32),
+    old_was_sola: bool,
+}
+
+impl JumpCrossfade {
+    fn new(out_rate: f64) -> Self {
+        let len = ((out_rate.max(1.0) * JUMP_XFADE_MS) / 1000.0)
+            .round()
+            .max(1.0) as usize;
+        Self {
+            active: false,
+            pos: 0,
+            len,
+            old_cursor: 0.0,
+            old_last_sample: (0.0, 0.0),
+            old_was_sola: false,
+        }
+    }
+
+    #[inline]
+    fn reset(&mut self) {
+        self.active = false;
+        self.pos = 0;
+        self.old_cursor = 0.0;
+        self.old_last_sample = (0.0, 0.0);
+        self.old_was_sola = false;
+    }
+
+    #[inline]
+    fn arm(&mut self, from_cursor: f64, last_sample: (f32, f32), was_sola: bool) {
+        self.active = true;
+        self.pos = 0;
+        self.old_cursor = from_cursor.max(0.0);
+        self.old_last_sample = last_sample;
+        self.old_was_sola = was_sola;
+    }
+
+    #[inline]
+    fn blend(
+        &mut self,
+        samples: &[f32],
+        total_frames: usize,
+        old_step: f64,
+        new_sample: (f32, f32),
+    ) -> (f32, f32) {
+        if !self.active {
+            return new_sample;
+        }
+        let old_sample =
+            if let Some(s) = sample_stereo_linear_bounded(samples, self.old_cursor, total_frames) {
+                self.old_last_sample = s;
+                s
+            } else {
+                self.old_last_sample
+            };
+        self.old_cursor += old_step;
+
+        let alpha = (self.pos as f32 / self.len.max(1) as f32).clamp(0.0, 1.0);
+        let inv = 1.0 - alpha;
+        let out = (
+            old_sample.0 * inv + new_sample.0 * alpha,
+            old_sample.1 * inv + new_sample.1 * alpha,
+        );
+
+        self.pos += 1;
+        if self.pos >= self.len {
+            self.active = false;
+        }
+        out
+    }
+}
 
 /// Per-frame linear pitch/speed smoother to avoid instantaneous clicks or zipper noise
 /// when playback speed changes rapidly via sliders or global pitch hotkeys.
@@ -584,7 +667,7 @@ struct SharedDeckState {
     peak_level_bits: AtomicU32,
     base_bpm_bits: AtomicU32,
     bpm_analyzing: AtomicBool,
-    nudge_bits: AtomicU32,
+    nudge_multiplier_bits: AtomicU32,
     eq_high_bits: AtomicU32,
     eq_mid_bits: AtomicU32,
     eq_low_bits: AtomicU32,
@@ -619,7 +702,7 @@ impl SharedDeckState {
             peak_level_bits: AtomicU32::new(0.0f32.to_bits()),
             base_bpm_bits: AtomicU32::new(0.0f32.to_bits()),
             bpm_analyzing: AtomicBool::new(false),
-            nudge_bits: AtomicU32::new(0.0f32.to_bits()),
+            nudge_multiplier_bits: AtomicU32::new(1.0f32.to_bits()),
             eq_high_bits: AtomicU32::new(0.0f32.to_bits()),
             eq_mid_bits: AtomicU32::new(0.0f32.to_bits()),
             eq_low_bits: AtomicU32::new(0.0f32.to_bits()),
@@ -655,15 +738,18 @@ impl SharedDeckState {
     }
 
     #[inline]
-    fn nudge(&self) -> f32 {
-        let n = f32::from_bits(self.nudge_bits.load(Ordering::Relaxed));
-        if n.is_finite() { n.clamp(-1.0, 1.0) } else { 0.0 }
+    fn nudge_multiplier(&self) -> f32 {
+        let m = f32::from_bits(self.nudge_multiplier_bits.load(Ordering::Relaxed));
+        if m.is_finite() && m > 0.0 {
+            m.clamp(DECK_NUDGE_MIN_MULTIPLIER, DECK_NUDGE_MAX_MULTIPLIER)
+        } else {
+            1.0
+        }
     }
 
     #[inline]
     fn effective_pitch(&self) -> f32 {
-        (self.pitch() * (1.0 + self.nudge() * DECK_NUDGE_OFFSET))
-            .clamp(MIN_PLAYBACK_SPEED, MAX_PLAYBACK_SPEED)
+        self.pitch() * self.nudge_multiplier()
     }
 
     #[inline]
@@ -710,14 +796,27 @@ struct StreamDeckState {
     loop_start_frame: usize,
     loop_end_frame: usize,
     pitch_smoother: PitchSmoother,
+    nudge_mult_current: f64,
+    nudge_mult_target: f64,
+    nudge_ramp_step: f64,
     dsp: DeckDspChain,
     sola: SolaTimeStretcher,
     was_sola: bool,
     reached_end: bool,
+    xfade: JumpCrossfade,
+    transport_gain: f32,
+    transport_ramp_step: f32,
+    was_playing: bool,
+    fade_out_cursor: f64,
+    fade_out_was_sola: bool,
+    last_raw_sample: (f32, f32),
 }
 
 impl StreamDeckState {
     fn new(out_rate: f64) -> Self {
+        let rate = out_rate.max(1.0);
+        let nudge_frames = ((rate * JUMP_XFADE_MS) / 1000.0).round().max(1.0);
+        let transport_frames = ((rate * TRANSPORT_RAMP_MS) / 1000.0).round().max(1.0);
         Self {
             local_load_epoch: 0,
             local_seek_epoch: 0,
@@ -733,10 +832,62 @@ impl StreamDeckState {
             loop_start_frame: 0,
             loop_end_frame: 0,
             pitch_smoother: PitchSmoother::new(1.0, out_rate),
+            nudge_mult_current: 1.0,
+            nudge_mult_target: 1.0,
+            nudge_ramp_step: 1.0 / nudge_frames,
             dsp: DeckDspChain::new(out_rate),
             sola: SolaTimeStretcher::new(),
             was_sola: false,
             reached_end: false,
+            xfade: JumpCrossfade::new(out_rate),
+            transport_gain: 0.0,
+            transport_ramp_step: (1.0 / transport_frames) as f32,
+            was_playing: false,
+            fade_out_cursor: 0.0,
+            fade_out_was_sola: false,
+            last_raw_sample: (0.0, 0.0),
+        }
+    }
+
+    #[inline]
+    fn set_nudge_multiplier_target(&mut self, next: f64) {
+        self.nudge_mult_target =
+            next.clamp(DECK_NUDGE_MIN_MULTIPLIER as f64, DECK_NUDGE_MAX_MULTIPLIER as f64);
+    }
+
+    #[inline]
+    fn snap_nudge_multiplier(&mut self, mult: f64) {
+        let clamped =
+            mult.clamp(DECK_NUDGE_MIN_MULTIPLIER as f64, DECK_NUDGE_MAX_MULTIPLIER as f64);
+        self.nudge_mult_current = clamped;
+        self.nudge_mult_target = clamped;
+    }
+
+    #[inline]
+    fn next_nudge_multiplier(&mut self) -> f64 {
+        let diff = self.nudge_mult_target - self.nudge_mult_current;
+        if diff.abs() <= self.nudge_ramp_step {
+            self.nudge_mult_current = self.nudge_mult_target;
+        } else {
+            self.nudge_mult_current += diff.signum() * self.nudge_ramp_step;
+        }
+        self.nudge_mult_current
+    }
+
+    #[inline]
+    fn active_audible_cursor(&self) -> f64 {
+        if self.roll_active {
+            self.roll_play_pos
+        } else {
+            self.pos_frames
+        }
+    }
+
+    #[inline]
+    fn trigger_jump_xfade(&mut self, from_cursor: f64) {
+        if self.sound.is_some() && self.transport_gain > 1e-5 {
+            self.xfade
+                .arm(from_cursor, self.last_raw_sample, self.was_sola);
         }
     }
 
@@ -767,6 +918,12 @@ impl StreamDeckState {
             self.dsp.reset();
             self.sola.reset();
             self.was_sola = false;
+            self.xfade.reset();
+            self.transport_gain = 0.0;
+            self.was_playing = false;
+            self.fade_out_cursor = 0.0;
+            self.fade_out_was_sola = false;
+            self.last_raw_sample = (0.0, 0.0);
             self.local_load_epoch = le;
             self.local_seek_epoch = shared_deck.seek_epoch.load(Ordering::Acquire);
             self.local_roll_epoch = shared_deck.roll_epoch.load(Ordering::Acquire);
@@ -775,8 +932,21 @@ impl StreamDeckState {
         let se = shared_deck.seek_epoch.load(Ordering::Acquire);
         if se != self.local_seek_epoch {
             let max_frame = self.total_frames.saturating_sub(1) as f64;
-            let target = f64::from_bits(shared_deck.seek_target_frame_bits.load(Ordering::Acquire));
-            self.pos_frames = target.clamp(0.0, max_frame);
+            let raw_target =
+                f64::from_bits(shared_deck.seek_target_frame_bits.load(Ordering::Acquire));
+            let target = raw_target.clamp(0.0, max_frame);
+            let old_cursor = self.active_audible_cursor();
+            let is_playing_now = shared_deck.is_playing.load(Ordering::Acquire);
+
+            if is_playing_now && self.transport_gain > 1e-5 && (target - old_cursor).abs() > 1.0 {
+                self.trigger_jump_xfade(old_cursor);
+            } else if !is_playing_now && self.transport_gain > 1e-5 && self.was_playing {
+                self.fade_out_cursor = old_cursor;
+                self.fade_out_was_sola = self.was_sola;
+                self.was_playing = false;
+            }
+
+            self.pos_frames = target;
             self.slip_pos_frames = self.pos_frames;
             if self.roll_active && self.roll_end_frame > self.roll_start_frame {
                 self.roll_start_frame =
@@ -791,6 +961,7 @@ impl StreamDeckState {
         let re = shared_deck.roll_epoch.load(Ordering::Acquire);
         if re != self.local_roll_epoch {
             let beats = f32::from_bits(shared_deck.roll_beats_bits.load(Ordering::Acquire));
+            let old_cursor = self.active_audible_cursor();
             if beats > 0.0 && self.total_frames > 0 {
                 let bpm = shared_deck.base_bpm().unwrap_or(120.0);
                 let slice_frames = ((beats as f64 * (60.0 / bpm as f64)) * TARGET_SAMPLE_RATE as f64)
@@ -812,10 +983,17 @@ impl StreamDeckState {
                 let span = (self.roll_end_frame - self.roll_start_frame) as f64;
                 let s = self.roll_start_frame as f64;
                 self.roll_play_pos = s + (self.roll_play_pos - s).rem_euclid(span);
+                if (self.roll_play_pos - old_cursor).abs() > 1.0 {
+                    self.trigger_jump_xfade(old_cursor);
+                }
                 self.sola.reset();
             } else if self.roll_active {
-                self.pos_frames = self.slip_pos_frames.clamp(0.0, self.total_frames as f64);
+                let target = self.slip_pos_frames.clamp(0.0, self.total_frames as f64);
+                self.pos_frames = target;
                 self.roll_active = false;
+                if (target - old_cursor).abs() > 1.0 {
+                    self.trigger_jump_xfade(old_cursor);
+                }
                 self.sola.reset();
             }
             self.local_roll_epoch = re;
@@ -833,7 +1011,7 @@ impl StreamDeckState {
         sola: &mut SolaTimeStretcher,
         speed: f64,
         base_rate_step: f64,
-    ) -> Option<(f32, f32)> {
+    ) -> Option<((f32, f32), Option<f64>)> {
         if range_end <= range_start {
             return None;
         }
@@ -855,18 +1033,21 @@ impl StreamDeckState {
                 speed,
                 base_rate_step,
             )
+            .map(|s| (s, None))
         } else {
             let out = sample_stereo_linear_bounded(samples, *cursor, range_end)?;
             *cursor += speed * base_rate_step;
+            let mut wrapped_from = None;
             if wrap_loop {
                 let start = range_start as f64;
                 let end = range_end as f64;
                 if *cursor >= end {
+                    wrapped_from = Some(*cursor);
                     let span = (end - start).max(1.0);
                     *cursor = start + (*cursor - start).rem_euclid(span);
                 }
             }
-            Some(out)
+            Some((out, wrapped_from))
         }
     }
 
@@ -884,21 +1065,10 @@ impl StreamDeckState {
         dsp_params: &DeckDspParams,
     ) -> ((f32, f32), (f32, f32), f32) {
         let echo_active = dsp_params.echo_out || self.dsp.has_audible_echo_tail();
-        let Some(ref sound) = self.sound else {
-            if echo_active {
-                let master = self.dsp.process_post_fader(
-                    0.0,
-                    0.0,
-                    dsp_params.echo_out,
-                    dsp_params.echo_delay_secs,
-                );
-                return ((0.0, 0.0), master, 0.0);
-            }
-            return ((0.0, 0.0), (0.0, 0.0), 0.0);
-        };
-
-        if !is_playing || self.reached_end || self.total_frames == 0 {
-            self.was_sola = false;
+        if self.sound.is_none() {
+            self.transport_gain = 0.0;
+            self.was_playing = false;
+            self.xfade.reset();
             if echo_active {
                 let master = self.dsp.process_post_fader(
                     0.0,
@@ -911,17 +1081,90 @@ impl StreamDeckState {
             return ((0.0, 0.0), (0.0, 0.0), 0.0);
         }
 
-        let speed = self.pitch_smoother.next_speed();
-        let use_sola = key_lock && (speed - 1.0).abs() > 0.002;
+        if !is_playing || self.reached_end || self.total_frames == 0 {
+            if self.was_playing {
+                self.fade_out_cursor = self.active_audible_cursor();
+                self.fade_out_was_sola = self.was_sola;
+                self.was_playing = false;
+            }
+            self.was_sola = false;
+            self.xfade.reset();
+
+            if self.transport_gain > 0.0 && self.total_frames > 0 {
+                let effective_rate = (self.pitch_smoother.current() * self.nudge_mult_current).max(0.1);
+                let fade_step = if self.fade_out_was_sola {
+                    base_rate_step
+                } else {
+                    effective_rate * base_rate_step
+                };
+                let (fade_sample, vol_trim) = {
+                    let sound = self.sound.as_ref().expect("checked loaded sound");
+                    let s = sample_stereo_linear_bounded(
+                        &sound.samples,
+                        self.fade_out_cursor,
+                        self.total_frames,
+                    );
+                    (s, sound.volume_trim)
+                };
+                let fade_sample = match fade_sample {
+                    Some(s) => {
+                        self.last_raw_sample = s;
+                        s
+                    }
+                    None => self.last_raw_sample,
+                };
+                self.fade_out_cursor += fade_step;
+                self.transport_gain = (self.transport_gain - self.transport_ramp_step).max(0.0);
+                let g = vol_trim * self.transport_gain;
+                let (pre_l, pre_r) =
+                    self.dsp
+                        .process_pre_fader(fade_sample.0 * g, fade_sample.1 * g);
+                let master = self.dsp.process_post_fader(
+                    pre_l * master_gain,
+                    pre_r * master_gain,
+                    dsp_params.echo_out,
+                    dsp_params.echo_delay_secs,
+                );
+                let meter = pre_l.abs().max(pre_r.abs()) * deck_gain;
+                return ((pre_l, pre_r), master, meter);
+            }
+
+            if echo_active {
+                let master = self.dsp.process_post_fader(
+                    0.0,
+                    0.0,
+                    dsp_params.echo_out,
+                    dsp_params.echo_delay_secs,
+                );
+                return ((0.0, 0.0), master, 0.0);
+            }
+            return ((0.0, 0.0), (0.0, 0.0), 0.0);
+        }
+
+        if !self.was_playing {
+            if self.transport_gain > 1e-5 {
+                self.trigger_jump_xfade(self.fade_out_cursor);
+            }
+            self.was_playing = true;
+        }
+
+        let base_pitch = self.pitch_smoother.next_speed();
+        let nudge_mult = self.next_nudge_multiplier();
+        let effective_rate = (base_pitch * nudge_mult).max(0.1);
+
+        let use_sola = key_lock && (effective_rate - 1.0).abs() > 0.002;
         if use_sola != self.was_sola {
+            if self.transport_gain > 1e-5 {
+                self.trigger_jump_xfade(self.active_audible_cursor());
+            }
             self.sola.reset();
             self.was_sola = use_sola;
         }
 
+        let slip_step = effective_rate * base_rate_step;
         let sampled = if self.roll_active && self.roll_end_frame > self.roll_start_frame {
             // Advance background slip playhead in sync with normal track/loop timeline.
-            let step = speed * base_rate_step;
-            self.slip_pos_frames += step;
+            self.slip_pos_frames += slip_step;
             if loop_enabled && self.loop_end_frame > self.loop_start_frame {
                 let start = self.loop_start_frame as f64;
                 let end = self.loop_end_frame as f64;
@@ -935,43 +1178,50 @@ impl StreamDeckState {
                     .clamp(0.0, self.total_frames.saturating_sub(1) as f64);
             }
 
+            let samples = &self.sound.as_ref().expect("checked loaded sound").samples;
             Self::sample_raw_range(
-                &sound.samples,
+                samples,
                 &mut self.roll_play_pos,
                 self.roll_start_frame,
                 self.roll_end_frame,
                 true,
                 use_sola,
                 &mut self.sola,
-                speed,
+                effective_rate,
                 base_rate_step,
             )
         } else if loop_enabled && self.loop_end_frame > self.loop_start_frame {
-            let out = Self::sample_raw_range(
-                &sound.samples,
-                &mut self.pos_frames,
-                self.loop_start_frame,
-                self.loop_end_frame,
-                true,
-                use_sola,
-                &mut self.sola,
-                speed,
-                base_rate_step,
-            );
+            let out = {
+                let samples = &self.sound.as_ref().expect("checked loaded sound").samples;
+                Self::sample_raw_range(
+                    samples,
+                    &mut self.pos_frames,
+                    self.loop_start_frame,
+                    self.loop_end_frame,
+                    true,
+                    use_sola,
+                    &mut self.sola,
+                    effective_rate,
+                    base_rate_step,
+                )
+            };
             self.slip_pos_frames = self.pos_frames;
             out
         } else {
-            let out = Self::sample_raw_range(
-                &sound.samples,
-                &mut self.pos_frames,
-                0,
-                self.total_frames,
-                false,
-                use_sola,
-                &mut self.sola,
-                speed,
-                base_rate_step,
-            );
+            let out = {
+                let samples = &self.sound.as_ref().expect("checked loaded sound").samples;
+                Self::sample_raw_range(
+                    samples,
+                    &mut self.pos_frames,
+                    0,
+                    self.total_frames,
+                    false,
+                    use_sola,
+                    &mut self.sola,
+                    effective_rate,
+                    base_rate_step,
+                )
+            };
             if out.is_none() || self.pos_frames >= self.total_frames as f64 {
                 self.reached_end = true;
             }
@@ -980,11 +1230,32 @@ impl StreamDeckState {
         };
 
         let (raw_l, raw_r) = match sampled {
-            Some((l, r)) => (l * sound.volume_trim, r * sound.volume_trim),
+            Some(((l, r), wrapped_from)) => {
+                let old_step = if self.xfade.old_was_sola {
+                    base_rate_step
+                } else {
+                    effective_rate * base_rate_step
+                };
+                let (blended, vol_trim) = {
+                    let sound = self.sound.as_ref().expect("checked loaded sound");
+                    let b = self
+                        .xfade
+                        .blend(&sound.samples, self.total_frames, old_step, (l, r));
+                    (b, sound.volume_trim)
+                };
+                self.last_raw_sample = blended;
+                if let Some(old_cont) = wrapped_from {
+                    self.trigger_jump_xfade(old_cont);
+                }
+                self.transport_gain = (self.transport_gain + self.transport_ramp_step).min(1.0);
+                let g = vol_trim * self.transport_gain;
+                (blended.0 * g, blended.1 * g)
+            }
             None => {
                 if !self.roll_active {
                     self.reached_end = true;
                 }
+                self.transport_gain = 0.0;
                 (0.0, 0.0)
             }
         };
@@ -1058,24 +1329,66 @@ struct LocalMixerTrack {
     end_frame: usize,
     pos_frames: f64,
     finished: bool,
+    env_gain: f32,
+    last_sample: (f32, f32),
+    xfade: JumpCrossfade,
 }
 
-#[derive(Default)]
 struct StreamTrackState {
     local_stop_epoch: u64,
     local_play_epoch: u64,
     local_seek_epoch: u64,
     local_last_instance_id: u64,
+    xfade_len: usize,
+    ramp_step: f32,
+    scrub_gate_gain: f32,
     local_tracks: Vec<LocalMixerTrack>,
+    fading_out_tracks: Vec<LocalMixerTrack>,
+}
+
+impl Default for StreamTrackState {
+    fn default() -> Self {
+        Self::new(TARGET_SAMPLE_RATE as f64)
+    }
 }
 
 impl StreamTrackState {
     const MAX_ACTIVE_TRACKS: usize = 16;
 
+    fn new(out_rate: f64) -> Self {
+        let rate = out_rate.max(1.0);
+        let xfade_len = ((rate * JUMP_XFADE_MS) / 1000.0).round().max(1.0) as usize;
+        let ramp_frames = ((rate * TRANSPORT_RAMP_MS) / 1000.0).round().max(1.0) as f32;
+        Self {
+            local_stop_epoch: 0,
+            local_play_epoch: 0,
+            local_seek_epoch: 0,
+            local_last_instance_id: 0,
+            xfade_len,
+            ramp_step: 1.0 / ramp_frames,
+            scrub_gate_gain: 1.0,
+            local_tracks: Vec::with_capacity(Self::MAX_ACTIVE_TRACKS),
+            fading_out_tracks: Vec::with_capacity(Self::MAX_ACTIVE_TRACKS),
+        }
+    }
+
+    fn push_fade_out(&mut self, mut track: LocalMixerTrack) {
+        if track.finished || track.env_gain <= 1e-5 {
+            return;
+        }
+        track.xfade.reset();
+        if self.fading_out_tracks.len() >= Self::MAX_ACTIVE_TRACKS {
+            self.fading_out_tracks.remove(0);
+        }
+        self.fading_out_tracks.push(track);
+    }
+
     fn sync_from_shared(&mut self, shared: &SharedMixerState) {
         let se_stop = shared.stop_epoch.load(Ordering::Acquire);
         if se_stop != self.local_stop_epoch {
-            self.local_tracks.clear();
+            while let Some(track) = self.local_tracks.pop() {
+                self.push_fade_out(track);
+            }
             self.local_stop_epoch = se_stop;
         }
 
@@ -1086,7 +1399,21 @@ impl StreamTrackState {
             for entry in guard.iter() {
                 if entry.instance_id > self.local_last_instance_id {
                     let (start_frame, end_frame) = entry.sound.effective_frame_bounds();
-                    self.local_tracks.retain(|t| t.sound.id != entry.sound.id);
+                    let mut i = 0;
+                    while i < self.local_tracks.len() {
+                        if self.local_tracks[i].sound.id == entry.sound.id {
+                            let displaced = self.local_tracks.remove(i);
+                            self.push_fade_out(displaced);
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    if self.local_tracks.len() >= Self::MAX_ACTIVE_TRACKS {
+                        let evicted = self.local_tracks.remove(0);
+                        self.push_fade_out(evicted);
+                    }
+                    let mut xfade = JumpCrossfade::new(TARGET_SAMPLE_RATE as f64);
+                    xfade.len = self.xfade_len;
                     self.local_tracks.push(LocalMixerTrack {
                         instance_id: entry.instance_id,
                         sound: Arc::clone(&entry.sound),
@@ -1094,13 +1421,12 @@ impl StreamTrackState {
                         end_frame,
                         pos_frames: start_frame as f64,
                         finished: start_frame >= end_frame,
+                        env_gain: 0.0,
+                        last_sample: (0.0, 0.0),
+                        xfade,
                     });
                     self.local_last_instance_id = entry.instance_id;
                 }
-            }
-            if self.local_tracks.len() > Self::MAX_ACTIVE_TRACKS {
-                let excess = self.local_tracks.len() - Self::MAX_ACTIVE_TRACKS;
-                self.local_tracks.drain(..excess);
             }
             self.local_play_epoch = pe;
             self.local_seek_epoch = shared.seek_epoch.load(Ordering::Acquire);
@@ -1111,30 +1437,86 @@ impl StreamTrackState {
             let rel_target = f64::from_bits(shared.seek_target_frames_bits.load(Ordering::Acquire));
             if let Some(primary) = self.local_tracks.last_mut() {
                 let max_pos = primary.end_frame.saturating_sub(1).max(primary.start_frame) as f64;
-                primary.pos_frames =
+                let new_pos =
                     (primary.start_frame as f64 + rel_target).clamp(primary.start_frame as f64, max_pos);
+                let old_pos = primary.pos_frames;
+                if primary.env_gain > 1e-5 && (new_pos - old_pos).abs() > 1.0 {
+                    primary.xfade.arm(old_pos, primary.last_sample, false);
+                }
+                primary.pos_frames = new_pos;
             }
             self.local_seek_epoch = se;
         }
     }
 
-    fn mix_next_frame(&mut self, frame_step: f64, gain_scale: f32) -> (f32, f32) {
+    fn mix_next_frame(
+        &mut self,
+        frame_step: f64,
+        gain_scale: f32,
+        playing_active: bool,
+    ) -> (f32, f32) {
+        if playing_active {
+            self.scrub_gate_gain = (self.scrub_gate_gain + self.ramp_step).min(1.0);
+        } else {
+            self.scrub_gate_gain = (self.scrub_gate_gain - self.ramp_step).max(0.0);
+        }
+
         let mut mix_l = 0.0f32;
         let mut mix_r = 0.0f32;
+
         for track in &mut self.local_tracks {
-            if let Some((l, r)) = sample_stereo_linear_bounded(
+            let raw = sample_stereo_linear_bounded(
                 &track.sound.samples,
                 track.pos_frames,
                 track.end_frame,
-            ) {
-                let gain = gain_scale * track.sound.volume_trim;
-                mix_l += l * gain;
-                mix_r += r * gain;
-                track.pos_frames += frame_step;
+            );
+            if let Some((l, r)) = raw {
+                if playing_active {
+                    track.env_gain = (track.env_gain + self.ramp_step).min(1.0);
+                    let blended = track.xfade.blend(
+                        &track.sound.samples,
+                        track.end_frame,
+                        frame_step,
+                        (l, r),
+                    );
+                    track.last_sample = blended;
+                    track.pos_frames += frame_step;
+                    let gain =
+                        gain_scale * track.sound.volume_trim * track.env_gain * self.scrub_gate_gain;
+                    mix_l += blended.0 * gain;
+                    mix_r += blended.1 * gain;
+                } else if self.scrub_gate_gain > 1e-5 {
+                    let gain =
+                        gain_scale * track.sound.volume_trim * track.env_gain * self.scrub_gate_gain;
+                    mix_l += l * gain;
+                    mix_r += r * gain;
+                }
             } else {
                 track.finished = true;
             }
         }
+
+        for track in &mut self.fading_out_tracks {
+            track.env_gain = (track.env_gain - self.ramp_step).max(0.0);
+            if track.env_gain <= 1e-5 {
+                continue;
+            }
+            let sample = if let Some(s) = sample_stereo_linear_bounded(
+                &track.sound.samples,
+                track.pos_frames,
+                track.end_frame,
+            ) {
+                track.last_sample = s;
+                s
+            } else {
+                track.last_sample
+            };
+            track.pos_frames += frame_step;
+            let gain = gain_scale * track.sound.volume_trim * track.env_gain;
+            mix_l += sample.0 * gain;
+            mix_r += sample.1 * gain;
+        }
+
         (mix_l, mix_r)
     }
 
@@ -1146,6 +1528,7 @@ impl StreamTrackState {
         before_primary_id: Option<u64>,
     ) {
         self.local_tracks.retain(|t| !t.finished);
+        self.fading_out_tracks.retain(|t| t.env_gain > 1e-5);
         if !is_leader || !shared.is_playing.load(Ordering::Acquire) {
             return;
         }
@@ -1589,8 +1972,8 @@ impl AudioBackend for SoftwareMixerBackend {
             .store(0.0f32.to_bits(), Ordering::Release);
         state.bpm_analyzing.store(false, Ordering::Release);
         state
-            .nudge_bits
-            .store(0.0f32.to_bits(), Ordering::Release);
+            .nudge_multiplier_bits
+            .store(1.0f32.to_bits(), Ordering::Release);
         state.echo_out.store(false, Ordering::Release);
         state
             .roll_beats_bits
@@ -1626,8 +2009,8 @@ impl AudioBackend for SoftwareMixerBackend {
             .store(0.0f32.to_bits(), Ordering::Release);
         state.bpm_analyzing.store(false, Ordering::Release);
         state
-            .nudge_bits
-            .store(0.0f32.to_bits(), Ordering::Release);
+            .nudge_multiplier_bits
+            .store(1.0f32.to_bits(), Ordering::Release);
         state.echo_out.store(false, Ordering::Release);
         state
             .roll_beats_bits
@@ -1809,14 +2192,14 @@ impl AudioBackend for SoftwareMixerBackend {
             .store(analyzing, Ordering::Release);
     }
 
-    fn deck_set_nudge(&self, deck: DeckId, nudge_dir: f32) {
-        let clamped = if nudge_dir.is_finite() {
-            nudge_dir.clamp(-1.0, 1.0)
+    fn deck_set_nudge_multiplier(&self, deck: DeckId, multiplier: f32) {
+        let clamped = if multiplier.is_finite() && multiplier > 0.0 {
+            multiplier.clamp(DECK_NUDGE_MIN_MULTIPLIER, DECK_NUDGE_MAX_MULTIPLIER)
         } else {
-            0.0
+            1.0
         };
         self.shared.decks[deck.index()]
-            .nudge_bits
+            .nudge_multiplier_bits
             .store(clamped.to_bits(), Ordering::Relaxed);
     }
 
@@ -1916,6 +2299,8 @@ impl AudioBackend for SoftwareMixerBackend {
         let pos_frames = f64::from_bits(state.pos_frames_bits.load(Ordering::Acquire));
         let cue_frames = f64::from_bits(state.cue_frame_bits.load(Ordering::Acquire));
         let pitch = state.pitch();
+        let nudge_multiplier = state.nudge_multiplier();
+        let effective_pitch = state.effective_pitch();
         let base_bpm = state.base_bpm();
         let dsp = state.dsp_params();
 
@@ -1933,9 +2318,9 @@ impl AudioBackend for SoftwareMixerBackend {
             gain: state.gain(),
             peak_level: f32::from_bits(state.peak_level_bits.load(Ordering::Relaxed)),
             base_bpm,
-            effective_bpm: base_bpm.map(|b| b * pitch),
+            effective_bpm: base_bpm.map(|b| b * effective_pitch),
             bpm_analyzing: state.bpm_analyzing.load(Ordering::Acquire),
-            nudge: state.nudge(),
+            nudge_multiplier,
             eq_high_db: dsp.eq_high_db,
             eq_mid_db: dsp.eq_mid_db,
             eq_low_db: dsp.eq_low_db,
@@ -2508,7 +2893,7 @@ where
     let base_rate_step = TARGET_SAMPLE_RATE as f64 / out_rate;
     let role_leader_id = role.leader_id();
 
-    let mut track_state = StreamTrackState::default();
+    let mut track_state = StreamTrackState::new(out_rate);
     let mut deck_states = [
         StreamDeckState::new(out_rate),
         StreamDeckState::new(out_rate),
@@ -2541,11 +2926,16 @@ where
                     deck_gain[i] = shared.decks[i].gain();
                     deck_dsp_params[i] = shared.decks[i].dsp_params();
                     deck_states[i].dsp.update_targets(&deck_dsp_params[i]);
-                    let target_pitch = shared.decks[i].effective_pitch() as f64;
-                    if !deck_playing[i] || deck_states[i].sound.is_none() {
-                        deck_states[i].pitch_smoother.snap_to(target_pitch);
+                    let target_base_pitch = shared.decks[i].pitch() as f64;
+                    let target_nudge = shared.decks[i].nudge_multiplier() as f64;
+                    let is_silent = (!deck_playing[i] && deck_states[i].transport_gain == 0.0)
+                        || deck_states[i].sound.is_none();
+                    if is_silent {
+                        deck_states[i].pitch_smoother.snap_to(target_base_pitch);
+                        deck_states[i].snap_nudge_multiplier(target_nudge);
                     } else {
-                        deck_states[i].pitch_smoother.set_target(target_pitch);
+                        deck_states[i].pitch_smoother.set_target(target_base_pitch);
+                        deck_states[i].set_nudge_multiplier_target(target_nudge);
                     }
                 }
                 let (xfade_a, xfade_b) = crossfader_gains(shared.crossfader());
@@ -2594,13 +2984,15 @@ where
                 let mut deck_buf_peaks = [0.0f32; 2];
 
                 for out_frame in output.chunks_exact_mut(out_channels) {
-                    let (sound_l, sound_r) =
-                        if playing_flag && !track_state.local_tracks.is_empty() {
-                            let frame_step = pitch_smoother.next_speed() * base_rate_step;
-                            track_state.mix_next_frame(frame_step, gain_scale)
-                        } else {
-                            (0.0, 0.0)
-                        };
+                    let (sound_l, sound_r) = if !track_state.local_tracks.is_empty()
+                        || !track_state.fading_out_tracks.is_empty()
+                    {
+                        let frame_step = pitch_smoother.next_speed() * base_rate_step;
+                        track_state.mix_next_frame(frame_step, gain_scale, playing_flag)
+                    } else {
+                        track_state.scrub_gate_gain = if playing_flag { 1.0 } else { 0.0 };
+                        (0.0, 0.0)
+                    };
 
                     let (pre_a, master_a, peak_a) = deck_states[0].process_frame(
                         base_rate_step,
@@ -2698,7 +3090,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audio::ActiveSoundData;
+    use crate::audio::{ActiveSoundData, DECK_NUDGE_DOWN_MULTIPLIER, DECK_NUDGE_UP_MULTIPLIER};
 
     #[test]
     fn lock_free_ring_buffer_wraps_and_preserves_order() {
@@ -2985,45 +3377,51 @@ mod tests {
         let sound_a = Arc::new(ActiveSoundData {
             id: "a".to_string(),
             title: "Sound A".to_string(),
-            samples: Arc::new(vec![0.2f32; 20]),
-            frame_count: 10,
+            samples: Arc::new(vec![0.2f32; 1_600]),
+            frame_count: 800,
             trim_start_frame: 0,
-            trim_end_frame: 10,
+            trim_end_frame: 800,
             volume_trim: 1.0,
         });
         let sound_b = Arc::new(ActiveSoundData {
             id: "b".to_string(),
             title: "Sound B".to_string(),
-            samples: Arc::new(vec![0.3f32; 20]),
-            frame_count: 10,
+            samples: Arc::new(vec![0.3f32; 1_600]),
+            frame_count: 800,
             trim_start_frame: 0,
-            trim_end_frame: 10,
+            trim_end_frame: 800,
             volume_trim: 1.0,
         });
 
         let mut stream_state = StreamTrackState::default();
 
-        // Overlap ON: playing A then B layers both simultaneously.
+        // Overlap ON: playing A then B layers both simultaneously after the 5 ms ramp.
         backend.set_allow_overlap(true);
         backend.play_sound(Arc::clone(&sound_a));
         backend.play_sound(Arc::clone(&sound_b));
         stream_state.sync_from_shared(shared);
         assert_eq!(stream_state.local_tracks.len(), 2);
 
-        let (mix_l, mix_r) = stream_state.mix_next_frame(1.0, 1.0);
-        assert!((mix_l - 0.5).abs() < 1e-5, "expected 0.2 + 0.3 = 0.5, got {mix_l}");
-        assert!((mix_r - 0.5).abs() < 1e-5, "expected 0.2 + 0.3 = 0.5, got {mix_r}");
+        let mut mix_l = 0.0f32;
+        let mut mix_r = 0.0f32;
+        for _ in 0..300 {
+            let (l, r) = stream_state.mix_next_frame(1.0, 1.0, true);
+            mix_l = l;
+            mix_r = r;
+        }
+        assert!((mix_l - 0.5).abs() < 1e-4, "expected 0.2 + 0.3 = 0.5, got {mix_l}");
+        assert!((mix_r - 0.5).abs() < 1e-4, "expected 0.2 + 0.3 = 0.5, got {mix_r}");
         assert_eq!(shared.mic_ring.len_frames(), 32);
 
         // Re-triggering the same sound (with trim_start_frame = 2) in Overlap ON restarts it
-        // cleanly without self-overlapping, while keeping other active sounds playing.
+        // cleanly (cross-fading displaced voice out) while keeping other active sounds playing.
         let sound_a_trimmed = Arc::new(ActiveSoundData {
             id: "a".to_string(),
             title: "Sound A".to_string(),
-            samples: Arc::new(vec![0.2f32; 20]),
-            frame_count: 10,
+            samples: Arc::new(vec![0.2f32; 1_600]),
+            frame_count: 800,
             trim_start_frame: 2,
-            trim_end_frame: 10,
+            trim_end_frame: 800,
             volume_trim: 1.0,
         });
         backend.play_sound(sound_a_trimmed);
@@ -3034,20 +3432,26 @@ mod tests {
             "re-triggering Sound A should replace its active voice rather than stacking"
         );
         assert_eq!(stream_state.local_tracks[0].sound.id, "b");
-        assert!((stream_state.local_tracks[0].pos_frames - 1.0).abs() < 1e-5);
+        assert!((stream_state.local_tracks[0].pos_frames - 300.0).abs() < 1e-5);
         assert_eq!(stream_state.local_tracks[1].sound.id, "a");
         assert!((stream_state.local_tracks[1].pos_frames - 2.0).abs() < 1e-5);
 
-        // Overlap OFF: playing A again clears previously active tracks so only A plays.
+        // Overlap OFF: playing A again fades previously active tracks out so only A plays.
         backend.set_allow_overlap(false);
         backend.play_sound(Arc::clone(&sound_a));
         stream_state.sync_from_shared(shared);
         assert_eq!(stream_state.local_tracks.len(), 1);
         assert_eq!(stream_state.local_tracks[0].sound.id, "a");
 
-        let (single_l, single_r) = stream_state.mix_next_frame(1.0, 1.0);
-        assert!((single_l - 0.2).abs() < 1e-5);
-        assert!((single_r - 0.2).abs() < 1e-5);
+        let mut single_l = 0.0f32;
+        let mut single_r = 0.0f32;
+        for _ in 0..300 {
+            let (l, r) = stream_state.mix_next_frame(1.0, 1.0, true);
+            single_l = l;
+            single_r = r;
+        }
+        assert!((single_l - 0.2).abs() < 1e-4, "expected 0.2 after fade-out, got {single_l}");
+        assert!((single_r - 0.2).abs() < 1e-4, "expected 0.2 after fade-out, got {single_r}");
         assert_eq!(shared.mic_ring.len_frames(), 32);
         assert!(shared.mic_passthrough_enabled.load(Ordering::Acquire));
     }
@@ -3077,22 +3481,22 @@ mod tests {
         let backend = SoftwareMixerBackend::new_headless(&cfg);
         let shared = backend.shared_state();
 
-        // 10 stereo frames with unique left-channel index values 0.0..0.9
-        let mut samples = Vec::with_capacity(20);
-        for i in 0..10 {
-            let v = i as f32 * 0.1;
+        // 2,000 stereo frames with unique left-channel index values 0.0..0.8
+        let mut samples = Vec::with_capacity(4_000);
+        for i in 0..2_000 {
+            let v = i as f32 * 0.0004;
             samples.push(v);
             samples.push(v);
         }
 
-        // Trim slice: frames [2, 6) => length 4 frames (values 0.2, 0.3, 0.4, 0.5)
+        // Trim slice: frames [400, 1400) => length 1,000 frames
         let sound = Arc::new(ActiveSoundData {
             id: "trim-test".to_string(),
             title: "Trimmed".to_string(),
             samples: Arc::new(samples),
-            frame_count: 10,
-            trim_start_frame: 2,
-            trim_end_frame: 6,
+            frame_count: 2_000,
+            trim_start_frame: 400,
+            trim_end_frame: 1_400,
             volume_trim: 1.0,
         });
 
@@ -3101,12 +3505,12 @@ mod tests {
         stream_state.sync_from_shared(shared);
         assert_eq!(stream_state.local_tracks.len(), 1);
 
-        // Plays frames 2, 3, 4, 5 and finishes before frame 6.
+        // Plays frames 400..1400 and finishes cleanly at trim_end_frame.
         let mut played = Vec::new();
-        for _ in 0..5 {
+        for _ in 0..1_010 {
             let had_tracks = !stream_state.local_tracks.is_empty();
             let before_primary = stream_state.local_tracks.last().map(|t| t.instance_id);
-            let (l, _) = stream_state.mix_next_frame(1.0, 1.0);
+            let (l, _) = stream_state.mix_next_frame(1.0, 1.0, true);
             if !stream_state.local_tracks[0].finished {
                 played.push(l);
             }
@@ -3115,30 +3519,40 @@ mod tests {
                 break;
             }
         }
-        assert_eq!(played.len(), 4);
-        assert!((played[0] - 0.2).abs() < 1e-5);
-        assert!((played[3] - 0.5).abs() < 1e-5);
+        assert_eq!(played.len(), 1_000);
+        // Frame 0 fades in smoothly from near 0, frame 500 matches index 900 * 0.0004 = 0.36.
+        assert!(played[0] < 0.01);
+        assert!((played[500] - 0.36).abs() < 1e-4);
+        assert!((played[999] - 1_399.0 * 0.0004).abs() < 1e-4);
         assert!(!backend.is_playing(), "track should stop upon reaching trim_end_frame");
 
-        // Verify seek within trimmed slice moves relative to trim_start_frame.
+        // Verify seek within trimmed slice moves relative to trim_start_frame and crossfades cleanly.
         let sound2 = Arc::new(ActiveSoundData {
             id: "trim-test-2".to_string(),
             title: "Trimmed 2".to_string(),
-            samples: Arc::new((0..20).map(|i| (i / 2) as f32 * 0.1).collect()),
-            frame_count: 10,
-            trim_start_frame: 2,
-            trim_end_frame: 6,
+            samples: Arc::new((0..4_000).map(|i| (i / 2) as f32 * 0.0004).collect()),
+            frame_count: 2_000,
+            trim_start_frame: 400,
+            trim_end_frame: 1_400,
             volume_trim: 1.0,
         });
         backend.play_sound(sound2);
         stream_state.sync_from_shared(shared);
+        for _ in 0..300 {
+            let _ = stream_state.mix_next_frame(1.0, 1.0, true);
+        }
         backend.seek_to_progress(0.5);
         stream_state.sync_from_shared(shared);
-        let (seeked_l, _) = stream_state.mix_next_frame(1.0, 1.0);
-        // Trimmed range [2, 6) has max_frame = 3 -> 0.5 * 3 = 1.5 -> frame 2 + 1.5 = 3.5 -> value 0.35
+        // Trimmed range [400, 1400) has max_frame = 999 -> seek jumps to 400 + 499.5 = 899.5.
+        let mut seeked_l = 0.0f32;
+        for _ in 0..420 {
+            let (l, _) = stream_state.mix_next_frame(1.0, 1.0, true);
+            seeked_l = l;
+        }
+        // After 420 frames (past 384-frame xfade): frame is 899.5 + 419 = 1318.5 -> value ~0.5274.
         assert!(
-            (seeked_l - 0.35).abs() < 0.02,
-            "expected seek inside [2,6) around 0.35, got {seeked_l}"
+            (seeked_l - 1318.5 * 0.0004).abs() < 0.005,
+            "expected post-xfade seek playback inside [400,1400), got {seeked_l}"
         );
     }
 
@@ -3178,9 +3592,9 @@ mod tests {
             })
         };
 
-        // Deck A has 8 frames at 0.4, loop bounds [2, 5). Deck B has 8 frames at 0.2.
+        // Deck A loops [2, 5) at 0.4; Deck B has 600 frames at 0.2.
         backend.deck_load(DeckId::A, make_const_sound("a", 0.4, 8, 2, 5));
-        backend.deck_load(DeckId::B, make_const_sound("b", 0.2, 8, 0, 8));
+        backend.deck_load(DeckId::B, make_const_sound("b", 0.2, 600, 0, 600));
 
         backend.deck_set_gain(DeckId::A, 1.0);
         backend.deck_set_gain(DeckId::B, 0.5);
@@ -3197,21 +3611,26 @@ mod tests {
         deck_a.pitch_smoother.snap_to(1.0);
         deck_b.pitch_smoother.snap_to(1.5);
 
-        // Full left crossfader: only Deck A sounds in master.
+        // Full left crossfader: only Deck A sounds in master after 5 ms fade-in ramp.
         backend.set_crossfader(-1.0);
         let (xa, xb) = crossfader_gains(backend.crossfader());
         let dsp_flat = DeckDspParams::default();
-        let (_, (la, _), peak_a) =
-            deck_a.process_frame(1.0, true, true, false, 1.0 * xa, 1.0, &dsp_flat);
-        let (_, (lb, _), _) =
-            deck_b.process_frame(1.0, true, false, false, 0.5 * xb, 0.5, &dsp_flat);
-        assert!((la + lb - 0.4).abs() < 1e-5);
-        assert!((peak_a - 0.4).abs() < 1e-5);
-
-        // Advance Deck A past loop_end_frame=5 to verify wrap into [2, 5).
-        for _ in 0..6 {
-            let _ = deck_a.process_frame(1.0, true, true, false, 1.0, 1.0, &dsp_flat);
+        let mut la = 0.0f32;
+        let mut lb = 0.0f32;
+        let mut peak_a = 0.0f32;
+        for _ in 0..250 {
+            let (_, (a_l, _), pa) =
+                deck_a.process_frame(1.0, true, true, false, 1.0 * xa, 1.0, &dsp_flat);
+            let (_, (b_l, _), _) =
+                deck_b.process_frame(1.0, true, false, false, 0.5 * xb, 0.5, &dsp_flat);
+            la = a_l;
+            lb = b_l;
+            peak_a = pa;
         }
+        assert!((la + lb - 0.4).abs() < 1e-4);
+        assert!((peak_a - 0.4).abs() < 1e-4);
+
+        // Verify Deck A stays inside loop [2, 5).
         assert!(!deck_a.reached_end);
         assert!(deck_a.pos_frames >= 2.0 && deck_a.pos_frames < 5.0);
 
@@ -3258,13 +3677,273 @@ mod tests {
             (snap_a.effective_bpm.unwrap() - snap_b.effective_bpm.unwrap()).abs() < 0.05
         );
 
-        // Nudge bends effective resampling pitch by +/-3% without overwriting stored slider pitch.
-        backend.deck_set_nudge(DeckId::A, 1.0);
-        assert!((shared.decks[DeckId::A.index()].effective_pitch() - 1.12 * 1.03).abs() < 1e-4);
-        backend.deck_set_nudge(DeckId::A, -1.0);
-        assert!((shared.decks[DeckId::A.index()].effective_pitch() - 1.12 * 0.97).abs() < 1e-4);
-        backend.deck_set_nudge(DeckId::A, 0.0);
+        // Nudge bends effective resampling pitch by -6% / +6% without overwriting stored slider pitch.
+        backend.deck_set_nudge_multiplier(DeckId::A, DECK_NUDGE_UP_MULTIPLIER);
+        assert!((shared.decks[DeckId::A.index()].effective_pitch() - 1.12 * 1.06).abs() < 1e-4);
+        assert!((backend.deck_snapshot(DeckId::A).pitch - 1.12).abs() < 1e-4);
+
+        backend.deck_set_nudge_multiplier(DeckId::A, DECK_NUDGE_DOWN_MULTIPLIER);
+        assert!((shared.decks[DeckId::A.index()].effective_pitch() - 1.12 * 0.94).abs() < 1e-4);
+        assert!((backend.deck_snapshot(DeckId::A).pitch - 1.12).abs() < 1e-4);
+
+        backend.deck_set_nudge_multiplier(DeckId::A, 1.0);
         assert!((shared.decks[DeckId::A.index()].effective_pitch() - 1.12).abs() < 1e-4);
+    }
+
+    #[test]
+    fn deck_jump_crossfade_eliminates_discontinuity_on_seek_loop_and_roll() {
+        let backend = SoftwareMixerBackend::new_headless(&AudioRoutingConfig::default());
+        let shared = backend.shared_state();
+        let frames = 96_000usize;
+        // First half = +0.8 DC, second half = -0.8 DC: any un-crossfaded jump creates a 1.6 step!
+        let mut samples = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let v = if i < frames / 2 { 0.8 } else { -0.8 };
+            samples.push(v);
+            samples.push(v);
+        }
+        let sound = Arc::new(ActiveSoundData {
+            id: "step-track".to_string(),
+            title: "Step Track".to_string(),
+            samples: Arc::new(samples),
+            frame_count: frames,
+            trim_start_frame: 0,
+            trim_end_frame: frames,
+            volume_trim: 1.0,
+        });
+        backend.deck_load(DeckId::A, sound);
+        backend.deck_set_base_bpm(DeckId::A, Some(120.0));
+        backend.deck_play(DeckId::A);
+
+        let mut deck_a = StreamDeckState::new(TARGET_SAMPLE_RATE as f64);
+        deck_a.sync_from_shared(&shared.decks[DeckId::A.index()]);
+        let dsp_flat = DeckDspParams::default();
+
+        // Warm up past 5 ms ramp inside +0.8 region.
+        let mut prev = 0.0f32;
+        for _ in 0..400 {
+            let ((l, _), _, _) = deck_a.process_frame(1.0, true, false, false, 1.0, 1.0, &dsp_flat);
+            prev = l;
+        }
+        assert!((prev - 0.8).abs() < 1e-4);
+
+        // Seek across the +0.8 -> -0.8 boundary: max sample step must stay smooth (< 0.05).
+        backend.deck_seek(DeckId::A, 1.5);
+        deck_a.sync_from_shared(&shared.decks[DeckId::A.index()]);
+        let mut max_step = 0.0f32;
+        for _ in 0..500 {
+            let ((l, _), _, _) = deck_a.process_frame(1.0, true, false, false, 1.0, 1.0, &dsp_flat);
+            max_step = max_step.max((l - prev).abs());
+            prev = l;
+        }
+        assert!(max_step < 0.05, "seek produced audible pop step={max_step}");
+        assert!((prev - (-0.8)).abs() < 1e-3);
+
+        // Loop wrap across the +0.8 / -0.8 discontinuity: jump near end (95_990) and wrap into 0.
+        backend.deck_toggle_loop(DeckId::A);
+        backend.deck_seek(DeckId::A, 95_990.0 / TARGET_SAMPLE_RATE as f32);
+        deck_a.sync_from_shared(&shared.decks[DeckId::A.index()]);
+        for _ in 0..450 {
+            let ((l, _), _, _) = deck_a.process_frame(1.0, true, true, false, 1.0, 1.0, &dsp_flat);
+            prev = l;
+        }
+        max_step = 0.0;
+        for _ in 0..500 {
+            let ((l, _), _, _) = deck_a.process_frame(1.0, true, true, false, 1.0, 1.0, &dsp_flat);
+            max_step = max_step.max((l - prev).abs());
+            prev = l;
+        }
+        assert!(max_step < 0.05, "loop wrap produced audible pop step={max_step}");
+
+        // Loop Roll press + release while crossing the discontinuity.
+        deck_a.publish_leader_state(&shared.decks[DeckId::A.index()], 0.0, true);
+        backend.deck_set_loop_roll(DeckId::A, Some(0.25));
+        deck_a.sync_from_shared(&shared.decks[DeckId::A.index()]);
+        max_step = 0.0;
+        for _ in 0..500 {
+            let ((l, _), _, _) = deck_a.process_frame(1.0, true, true, false, 1.0, 1.0, &dsp_flat);
+            max_step = max_step.max((l - prev).abs());
+            prev = l;
+        }
+        backend.deck_set_loop_roll(DeckId::A, None);
+        deck_a.sync_from_shared(&shared.decks[DeckId::A.index()]);
+        for _ in 0..500 {
+            let ((l, _), _, _) = deck_a.process_frame(1.0, true, true, false, 1.0, 1.0, &dsp_flat);
+            max_step = max_step.max((l - prev).abs());
+            prev = l;
+        }
+        assert!(max_step < 0.05, "loop roll press/release produced pop step={max_step}");
+    }
+
+    #[test]
+    fn deck_transport_play_pause_stop_ramps_smoothly_without_clicks() {
+        let backend = SoftwareMixerBackend::new_headless(&AudioRoutingConfig::default());
+        let shared = backend.shared_state();
+        let frames = 48_000usize;
+        let sound = Arc::new(ActiveSoundData {
+            id: "dc-track".to_string(),
+            title: "DC Track".to_string(),
+            samples: Arc::new(vec![0.8f32; frames * 2]),
+            frame_count: frames,
+            trim_start_frame: 0,
+            trim_end_frame: frames,
+            volume_trim: 1.0,
+        });
+        backend.deck_load(DeckId::A, sound);
+        backend.deck_play(DeckId::A);
+
+        let mut deck_a = StreamDeckState::new(TARGET_SAMPLE_RATE as f64);
+        deck_a.sync_from_shared(&shared.decks[DeckId::A.index()]);
+        let dsp_flat = DeckDspParams::default();
+
+        // Play fade-in: starts near 0 and reaches 0.8 over ~240 frames without large steps.
+        let mut prev = 0.0f32;
+        let mut max_step = 0.0f32;
+        for _ in 0..300 {
+            let ((l, _), _, _) = deck_a.process_frame(1.0, true, false, false, 1.0, 1.0, &dsp_flat);
+            max_step = max_step.max((l - prev).abs());
+            prev = l;
+        }
+        assert!(max_step < 0.02, "play fade-in step too large: {max_step}");
+        assert!((prev - 0.8).abs() < 1e-4);
+
+        // Pause fade-out: ramps smoothly down to 0 while holding paused pos_frames constant.
+        let paused_at = deck_a.pos_frames;
+        backend.deck_play_pause(DeckId::A);
+        max_step = 0.0;
+        for _ in 0..300 {
+            let ((l, _), _, _) =
+                deck_a.process_frame(1.0, false, false, false, 1.0, 1.0, &dsp_flat);
+            max_step = max_step.max((l - prev).abs());
+            prev = l;
+        }
+        assert!(max_step < 0.02, "pause fade-out step too large: {max_step}");
+        assert!(prev.abs() < 1e-5);
+        assert!((deck_a.pos_frames - paused_at).abs() < 1e-6);
+
+        // Resume + Stop (which seeks back to cue=0 while fading out cleanly).
+        backend.deck_play(DeckId::A);
+        for _ in 0..300 {
+            let ((l, _), _, _) = deck_a.process_frame(1.0, true, false, false, 1.0, 1.0, &dsp_flat);
+            prev = l;
+        }
+        backend.deck_stop(DeckId::A);
+        deck_a.sync_from_shared(&shared.decks[DeckId::A.index()]);
+        max_step = 0.0;
+        for _ in 0..300 {
+            let ((l, _), _, _) =
+                deck_a.process_frame(1.0, false, false, false, 1.0, 1.0, &dsp_flat);
+            max_step = max_step.max((l - prev).abs());
+            prev = l;
+        }
+        assert!(max_step < 0.02, "stop fade-out step too large: {max_step}");
+        assert!(prev.abs() < 1e-5);
+        assert!(deck_a.pos_frames.abs() < 1e-6);
+    }
+
+    #[test]
+    fn deck_nudge_multiplier_bends_rate_in_normal_and_key_lock_modes() {
+        let backend = SoftwareMixerBackend::new_headless(&AudioRoutingConfig::default());
+        let shared = backend.shared_state();
+        let sr = TARGET_SAMPLE_RATE as usize;
+        let frames = sr * 4;
+        let samples: Vec<f32> = (0..frames)
+            .flat_map(|i| {
+                let s = (2.0 * std::f32::consts::PI * 220.0 * (i as f32 / sr as f32)).sin() * 0.5;
+                [s, s]
+            })
+            .collect();
+        let sound = Arc::new(ActiveSoundData {
+            id: "nudge-test".to_string(),
+            title: "Nudge".to_string(),
+            samples: Arc::new(samples),
+            frame_count: frames,
+            trim_start_frame: 0,
+            trim_end_frame: frames,
+            volume_trim: 1.0,
+        });
+        backend.deck_load(DeckId::A, sound);
+        backend.deck_play(DeckId::A);
+
+        let mut deck_a = StreamDeckState::new(sr as f64);
+        deck_a.sync_from_shared(&shared.decks[DeckId::A.index()]);
+        let dsp_flat = DeckDspParams::default();
+
+        for &key_lock in &[false, true] {
+            backend.deck_set_pitch(DeckId::A, 1.0);
+            backend.deck_set_nudge_multiplier(DeckId::A, DECK_NUDGE_UP_MULTIPLIER);
+            deck_a.pitch_smoother.snap_to(1.0);
+            deck_a.snap_nudge_multiplier(DECK_NUDGE_UP_MULTIPLIER as f64);
+
+            let start_pos = deck_a.pos_frames;
+            for _ in 0..12_000 {
+                let _ = deck_a.process_frame(1.0, true, false, key_lock, 1.0, 1.0, &dsp_flat);
+            }
+            let advanced = deck_a.pos_frames - start_pos;
+            // At +6% nudge, 12,000 output frames advance ~12,720 source frames (SOLA grain step variance <= 1_500).
+            assert!(
+                (advanced - 12_000.0 * 1.06).abs() < 1_500.0,
+                "key_lock={key_lock}: expected ~12720 frames advanced, got {advanced}"
+            );
+            assert!((backend.deck_snapshot(DeckId::A).pitch - 1.0).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn soundboard_seek_crossfade_and_stop_ramp_are_click_free() {
+        let backend = SoftwareMixerBackend::new_headless(&AudioRoutingConfig::default());
+        let shared = backend.shared_state();
+        let frames = 48_000usize;
+        let mut samples = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let v = if i < frames / 2 { 0.8 } else { -0.8 };
+            samples.push(v);
+            samples.push(v);
+        }
+        let sound = Arc::new(ActiveSoundData {
+            id: "sb-xfade".to_string(),
+            title: "SB".to_string(),
+            samples: Arc::new(samples),
+            frame_count: frames,
+            trim_start_frame: 0,
+            trim_end_frame: frames,
+            volume_trim: 1.0,
+        });
+
+        let mut stream_state = StreamTrackState::default();
+        backend.play_sound(sound);
+        stream_state.sync_from_shared(shared);
+
+        let mut prev = 0.0f32;
+        for _ in 0..300 {
+            let (l, _) = stream_state.mix_next_frame(1.0, 1.0, true);
+            prev = l;
+        }
+        assert!((prev - 0.8).abs() < 1e-4);
+
+        // Seek into -0.8 half: 8 ms crossfade eliminates 1.6 DC jump.
+        backend.seek_to_progress(0.75);
+        stream_state.sync_from_shared(shared);
+        let mut max_step = 0.0f32;
+        for _ in 0..450 {
+            let (l, _) = stream_state.mix_next_frame(1.0, 1.0, true);
+            max_step = max_step.max((l - prev).abs());
+            prev = l;
+        }
+        assert!(max_step < 0.05, "soundboard seek popped: {max_step}");
+        assert!((prev - (-0.8)).abs() < 1e-4);
+
+        // Stop fades out cleanly over ~5 ms.
+        backend.stop();
+        stream_state.sync_from_shared(shared);
+        max_step = 0.0;
+        for _ in 0..300 {
+            let (l, _) = stream_state.mix_next_frame(1.0, 1.0, false);
+            max_step = max_step.max((l - prev).abs());
+            prev = l;
+        }
+        assert!(max_step < 0.02, "soundboard stop popped: {max_step}");
+        assert!(prev.abs() < 1e-5);
     }
 
     #[test]

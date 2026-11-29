@@ -916,6 +916,7 @@ impl eframe::App for WaweFxApp {
         }
 
         let status = self.audio.status_snapshot();
+        dj::tick_delay_play_timers(ctx, &self.audio);
         let show_alert_badge = status.has_warning
             || !modals::has_virtual_audio_device(&self.cached_devices)
             || !self.hotkeys.status().warnings.is_empty();
