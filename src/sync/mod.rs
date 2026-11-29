@@ -20,8 +20,15 @@ use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
 
-use crate::audio::AudioEngine;
-use crate::config::{AppConfig, MAX_PLAYBACK_SPEED, MIN_PLAYBACK_SPEED, SoundItem, ThemeConfig};
+use crate::audio::bpm::{self, TapTempo};
+use crate::audio::dsp::{EQ_MAX_DB, EQ_MIN_DB};
+use crate::audio::{
+    AudioEngine, DECK_MAX_GAIN, DECK_MIN_GAIN, DECK_NUDGE_DOWN_MULTIPLIER,
+    DECK_NUDGE_UP_MULTIPLIER, DJ_REMOTE_WAVEFORM_BARS, DeckId, EqBand,
+};
+use crate::config::{
+    AppConfig, AppMode, MAX_PLAYBACK_SPEED, MIN_PLAYBACK_SPEED, SoundItem, ThemeConfig,
+};
 
 /// Hex-encoded UI theme colors synchronized live from desktop Settings to mobile web clients.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -70,6 +77,48 @@ pub struct SyncSoundDto {
     pub thumbnail_url: Option<String>,
 }
 
+fn default_active_mode() -> String {
+    "soundboard".to_string()
+}
+
+fn mode_to_str(mode: AppMode) -> &'static str {
+    match mode {
+        AppMode::Soundboard => "soundboard",
+        AppMode::DjMode => "dj",
+    }
+}
+
+fn parse_deck(deck: &str) -> Option<DeckId> {
+    if deck.eq_ignore_ascii_case("a") {
+        Some(DeckId::A)
+    } else if deck.eq_ignore_ascii_case("b") {
+        Some(DeckId::B)
+    } else {
+        None
+    }
+}
+
+fn parse_eq_band(band: &str) -> Option<EqBand> {
+    if band.eq_ignore_ascii_case("high") || band.eq_ignore_ascii_case("hi") {
+        Some(EqBand::High)
+    } else if band.eq_ignore_ascii_case("mid") {
+        Some(EqBand::Mid)
+    } else if band.eq_ignore_ascii_case("low") {
+        Some(EqBand::Low)
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn round3(v: f32) -> f32 {
+    if v.is_finite() {
+        (v * 1000.0).round() / 1000.0
+    } else {
+        0.0
+    }
+}
+
 /// Complete initial snapshot sent upon WebSocket connection or `/api/state`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SyncStatePayload {
@@ -87,6 +136,8 @@ pub struct SyncStatePayload {
     pub headphones_volume: f32,
     pub theme: SyncThemeDto,
     pub revision: u64,
+    #[serde(default = "default_active_mode")]
+    pub active_mode: String,
 }
 
 /// Structural update broadcast ONLY when sounds (add/edit/delete/reorder) or theme colors change.
@@ -111,6 +162,53 @@ pub struct PlaybackTickPayload {
     pub headphones_enabled: bool,
 }
 
+/// Per-deck DJ telemetry snapshot pushed at 20 Hz while DJ Mode is active.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DjDeckStateDto {
+    pub track_id: Option<String>,
+    pub title: Option<String>,
+    pub duration_sec: f32,
+    pub position_sec: f32,
+    pub is_playing: bool,
+    pub delay_countdown_sec: Option<f32>,
+    pub cue_point_sec: f32,
+    pub loop_enabled: bool,
+    pub hot_cues: [Option<f32>; 4],
+    pub base_bpm: Option<f32>,
+    pub effective_bpm: Option<f32>,
+    pub pitch: f32,
+    pub key_lock: bool,
+    pub pfl_cue: bool,
+    pub echo_out: bool,
+    pub eq_high: f32,
+    pub eq_mid: f32,
+    pub eq_low: f32,
+    pub kill_high: bool,
+    pub kill_mid: bool,
+    pub kill_low: bool,
+    pub filter: f32,
+    pub volume: f32,
+    pub peak_level: f32,
+    pub loop_roll_beats: Option<f32>,
+}
+
+/// Dual-deck DJ telemetry snapshot pushed over WebSocket to connected tablet/phone remotes.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DjStatePayload {
+    pub active_mode: String,
+    pub deck_a: DjDeckStateDto,
+    pub deck_b: DjDeckStateDto,
+    pub crossfader: f32,
+}
+
+/// Downsampled waveform peak envelope pushed once when a track loads into Deck A or B.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DjWaveformPayload {
+    pub deck: String,
+    pub track_id: String,
+    pub peaks: Vec<f32>,
+}
+
 /// WebSocket event envelope pushed from PC -> Mobile companion.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", content = "payload")]
@@ -118,6 +216,8 @@ pub enum SyncEvent {
     StateUpdated(SyncStatePayload),
     SoundsListUpdated(SoundsListPayload),
     PlaybackTick(PlaybackTickPayload),
+    DjState(DjStatePayload),
+    DjWaveform(DjWaveformPayload),
 }
 
 /// WebSocket commands accepted from Mobile companion -> PC.
@@ -144,6 +244,116 @@ pub enum RemoteCommand {
         from: usize,
         to: usize,
     },
+    #[serde(rename = "dj_load_track")]
+    DjLoadTrack {
+        deck: String,
+        sound_id: String,
+    },
+    #[serde(rename = "dj_play_pause")]
+    DjPlayPause {
+        deck: String,
+    },
+    #[serde(rename = "dj_stop")]
+    DjStop {
+        deck: String,
+    },
+    #[serde(rename = "dj_delay_play")]
+    DjDelayPlay {
+        deck: String,
+    },
+    #[serde(rename = "dj_cue")]
+    DjCue {
+        deck: String,
+        #[serde(default)]
+        set: bool,
+    },
+    #[serde(rename = "dj_loop_toggle")]
+    DjLoopToggle {
+        deck: String,
+    },
+    #[serde(rename = "dj_seek")]
+    DjSeek {
+        deck: String,
+        position_sec: f32,
+    },
+    #[serde(rename = "dj_set_pitch")]
+    DjSetPitch {
+        deck: String,
+        pitch: f32,
+    },
+    #[serde(rename = "dj_nudge")]
+    DjNudge {
+        deck: String,
+        dir: i8,
+    },
+    #[serde(rename = "dj_sync")]
+    DjSync {
+        deck: String,
+    },
+    #[serde(rename = "dj_bpm_half")]
+    DjBpmHalf {
+        deck: String,
+    },
+    #[serde(rename = "dj_bpm_double")]
+    DjBpmDouble {
+        deck: String,
+    },
+    #[serde(rename = "dj_bpm_tap")]
+    DjBpmTap {
+        deck: String,
+    },
+    #[serde(rename = "dj_key_lock")]
+    DjKeyLock {
+        deck: String,
+    },
+    #[serde(rename = "dj_pfl_cue")]
+    DjPflCue {
+        deck: String,
+    },
+    #[serde(rename = "dj_echo_out")]
+    DjEchoOut {
+        deck: String,
+    },
+    #[serde(rename = "dj_hot_cue")]
+    DjHotCue {
+        deck: String,
+        slot: usize,
+        action: String,
+    },
+    #[serde(rename = "dj_loop_roll")]
+    DjLoopRoll {
+        deck: String,
+        beats: Option<f32>,
+    },
+    #[serde(rename = "dj_set_eq")]
+    DjSetEq {
+        deck: String,
+        band: String,
+        db: f32,
+    },
+    #[serde(rename = "dj_toggle_kill")]
+    DjToggleKill {
+        deck: String,
+        band: String,
+    },
+    #[serde(rename = "dj_set_filter")]
+    DjSetFilter {
+        deck: String,
+        value: f32,
+    },
+    #[serde(rename = "dj_set_volume")]
+    DjSetVolume {
+        deck: String,
+        volume: f32,
+    },
+    #[serde(rename = "dj_set_crossfader")]
+    DjSetCrossfader {
+        value: f32,
+    },
+    #[serde(rename = "dj_set_mode")]
+    DjSetMode {
+        mode: String,
+    },
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -169,6 +379,9 @@ pub enum DesktopSyncNotice {
     SetHeadphonesEnabled(bool),
     SetAllowOverlap(bool),
     ReorderSounds { from: usize, to: usize },
+    SetSoundBpm { sound_id: String, bpm: f32 },
+    SetHotCue { sound_id: String, slot: usize, secs: f32 },
+    ClearHotCue { sound_id: String, slot: usize },
 }
 
 struct CachedThumbBytes {
@@ -182,8 +395,14 @@ struct SyncShared {
     sounds: RwLock<Vec<SoundItem>>,
     selected_sound_id: RwLock<Option<String>>,
     theme: RwLock<ThemeConfig>,
+    active_mode: RwLock<AppMode>,
+    remote_dj_active: AtomicBool,
     allow_overlap: AtomicBool,
     thumb_cache: RwLock<HashMap<String, CachedThumbBytes>>,
+    dj_waveform_cache: RwLock<HashMap<String, Vec<f32>>>,
+    last_sent_deck_tracks: Mutex<[Option<String>; 2]>,
+    last_dj_state: Mutex<Option<DjStatePayload>>,
+    tap_tempos: Mutex<[TapTempo; 2]>,
     latest_state: RwLock<SyncStatePayload>,
     struct_revision: AtomicU64,
     bound_port: AtomicU16,
@@ -196,12 +415,13 @@ struct SyncShared {
 impl SyncShared {
     fn new(initial_config: &AppConfig, audio: AudioEngine) -> Self {
         audio.set_allow_overlap(initial_config.allow_overlap);
-        let (broadcast_tx, _) = broadcast::channel::<String>(64);
+        let (broadcast_tx, _) = broadcast::channel::<String>(128);
         let initial_payload = build_state_payload(
             &initial_config.sounds,
             initial_config.selected_sound_id.clone(),
             &initial_config.theme,
             initial_config.allow_overlap,
+            initial_config.active_mode,
             &audio,
             1,
         );
@@ -211,8 +431,14 @@ impl SyncShared {
             sounds: RwLock::new(initial_config.sounds.clone()),
             selected_sound_id: RwLock::new(initial_config.selected_sound_id.clone()),
             theme: RwLock::new(initial_config.theme.clone()),
+            active_mode: RwLock::new(initial_config.active_mode),
+            remote_dj_active: AtomicBool::new(initial_config.active_mode == AppMode::DjMode),
             allow_overlap: AtomicBool::new(initial_config.allow_overlap),
             thumb_cache: RwLock::new(HashMap::new()),
+            dj_waveform_cache: RwLock::new(HashMap::new()),
+            last_sent_deck_tracks: Mutex::new([None, None]),
+            last_dj_state: Mutex::new(None),
+            tap_tempos: Mutex::new([TapTempo::default(), TapTempo::default()]),
             latest_state: RwLock::new(initial_payload),
             struct_revision: AtomicU64::new(1),
             bound_port: AtomicU16::new(initial_config.audio.sync_port),
@@ -255,8 +481,20 @@ impl SyncShared {
             .unwrap_or_default();
         let allow_overlap = self.allow_overlap.load(Ordering::Acquire);
 
-        let full_payload =
-            build_state_payload(&sounds, selected, &theme, allow_overlap, &self.audio, rev);
+        let active_mode = self
+            .active_mode
+            .read()
+            .map(|g| *g)
+            .unwrap_or(AppMode::Soundboard);
+        let full_payload = build_state_payload(
+            &sounds,
+            selected,
+            &theme,
+            allow_overlap,
+            active_mode,
+            &self.audio,
+            rev,
+        );
         let list_payload = SoundsListPayload {
             sounds: full_payload.sounds.clone(),
             theme: full_payload.theme.clone(),
@@ -307,7 +545,130 @@ impl SyncShared {
         }
     }
 
+    fn build_deck_dto(&self, deck: DeckId, sounds: &[SoundItem]) -> DjDeckStateDto {
+        let snap = self.audio.deck_snapshot(deck);
+        let delay_countdown_sec = self.audio.deck_delay_countdown_secs(deck).map(round3);
+        let hot_cues = snap
+            .sound_id
+            .as_deref()
+            .and_then(|id| sounds.iter().find(|s| s.id == id))
+            .map(|s| s.hot_cues.map(|c| c.map(round3)))
+            .unwrap_or([None; 4]);
+
+        DjDeckStateDto {
+            track_id: snap.sound_id,
+            title: snap.title,
+            duration_sec: round3(snap.duration_secs),
+            position_sec: round3(snap.position_secs),
+            is_playing: snap.is_playing,
+            delay_countdown_sec,
+            cue_point_sec: round3(snap.cue_secs),
+            loop_enabled: snap.loop_enabled,
+            hot_cues,
+            base_bpm: snap.base_bpm,
+            effective_bpm: snap.effective_bpm.map(|b| (b * 10.0).round() / 10.0),
+            pitch: round3(snap.pitch),
+            key_lock: snap.key_lock,
+            pfl_cue: snap.pfl_cue,
+            echo_out: snap.echo_out,
+            eq_high: round3(snap.eq_high_db),
+            eq_mid: round3(snap.eq_mid_db),
+            eq_low: round3(snap.eq_low_db),
+            kill_high: snap.kill_high,
+            kill_mid: snap.kill_mid,
+            kill_low: snap.kill_low,
+            filter: round3(snap.filter),
+            volume: round3(snap.gain),
+            peak_level: round3(snap.peak_level),
+            loop_roll_beats: snap.loop_roll_beats,
+        }
+    }
+
+    fn build_dj_state(&self) -> DjStatePayload {
+        let sounds = self.sounds.read().map(|g| g.clone()).unwrap_or_default();
+        let active_mode = self
+            .active_mode
+            .read()
+            .map(|g| *g)
+            .unwrap_or(AppMode::Soundboard);
+        DjStatePayload {
+            active_mode: mode_to_str(active_mode).to_string(),
+            deck_a: self.build_deck_dto(DeckId::A, &sounds),
+            deck_b: self.build_deck_dto(DeckId::B, &sounds),
+            crossfader: round3(self.audio.crossfader()),
+        }
+    }
+
+    fn broadcast_dj_state(&self) {
+        let state = self.build_dj_state();
+        if let Ok(mut last) = self.last_dj_state.lock() {
+            *last = Some(state.clone());
+        }
+        if let Ok(json) = serde_json::to_string(&SyncEvent::DjState(state)) {
+            let _ = self.broadcast_tx.send(json);
+        }
+    }
+
+    fn waveform_for_track(&self, sound_id: &str) -> Option<Vec<f32>> {
+        if let Ok(cache) = self.dj_waveform_cache.read()
+            && let Some(peaks) = cache.get(sound_id)
+        {
+            return Some(peaks.clone());
+        }
+        let audio_path = self
+            .sounds
+            .read()
+            .ok()
+            .and_then(|list| list.iter().find(|s| s.id == sound_id).map(|s| s.audio_path.clone()));
+        let peaks = self.audio.dj_waveform_peaks(
+            sound_id,
+            audio_path.as_deref(),
+            DJ_REMOTE_WAVEFORM_BARS,
+        )?;
+        if let Ok(mut cache) = self.dj_waveform_cache.write() {
+            cache.insert(sound_id.to_string(), peaks.clone());
+        }
+        Some(peaks)
+    }
+
+    fn sync_and_broadcast_deck_waveform(&self, deck: DeckId, force: bool) -> Option<String> {
+        let track_id = self.audio.deck_snapshot(deck).sound_id;
+        let changed = if let Ok(mut guard) = self.last_sent_deck_tracks.lock() {
+            if force || guard[deck.index()] != track_id {
+                guard[deck.index()] = track_id.clone();
+                true
+            } else {
+                false
+            }
+        } else {
+            force
+        };
+        if changed
+            && let Some(ref tid) = track_id
+            && let Some(peaks) = self.waveform_for_track(tid)
+        {
+            let payload = DjWaveformPayload {
+                deck: if deck == DeckId::A { "A" } else { "B" }.to_string(),
+                track_id: tid.clone(),
+                peaks,
+            };
+            if let Ok(json) = serde_json::to_string(&SyncEvent::DjWaveform(payload)) {
+                let _ = self.broadcast_tx.send(json);
+            }
+        }
+        track_id
+    }
+
+    fn latest_dj_event_json(&self) -> Option<String> {
+        serde_json::to_string(&SyncEvent::DjState(self.build_dj_state())).ok()
+    }
+
     fn latest_event_json(&self) -> anyhow::Result<String> {
+        let mode = self
+            .active_mode
+            .read()
+            .map(|g| *g)
+            .unwrap_or(AppMode::Soundboard);
         let payload = self
             .latest_state
             .read()
@@ -318,6 +679,7 @@ impl SyncShared {
                     None,
                     &ThemeConfig::default(),
                     self.allow_overlap.load(Ordering::Acquire),
+                    mode,
                     &self.audio,
                     0,
                 )
@@ -382,6 +744,7 @@ fn build_state_payload(
     selected_sound_id: Option<String>,
     theme: &ThemeConfig,
     allow_overlap: bool,
+    active_mode: AppMode,
     audio: &AudioEngine,
     revision: u64,
 ) -> SyncStatePayload {
@@ -417,6 +780,7 @@ fn build_state_payload(
         headphones_volume: audio.headphones_volume(),
         theme: SyncThemeDto::from_theme(theme),
         revision,
+        active_mode: mode_to_str(active_mode).to_string(),
     }
 }
 
@@ -464,19 +828,56 @@ impl SyncServerHandle {
                     server_shared.bound_port.store(actual_port, Ordering::Release);
                     let _ = port_tx.send(actual_port);
 
-                    // Background progress broadcaster (~8 Hz only while playing & clients connected).
+                    // Background 20 Hz (50 ms) telemetry & delay-play ticker.
                     let ticker_shared = Arc::clone(&server_shared);
                     tokio::spawn(async move {
-                        let mut interval = tokio::time::interval(Duration::from_millis(125));
-                        let mut was_playing = false;
+                        let mut interval = tokio::time::interval(Duration::from_millis(50));
+                        let mut was_sb_playing = false;
+                        let mut tick_count: u64 = 0;
                         loop {
                             interval.tick().await;
+                            tick_count = tick_count.wrapping_add(1);
+                            let delay_active = ticker_shared.audio.tick_deck_delay_play();
+
                             let clients = ticker_shared.connected_clients.load(Ordering::Acquire);
-                            let playing = ticker_shared.audio.is_playing();
-                            if clients > 0 && (playing || was_playing) {
-                                ticker_shared.broadcast_playback_tick();
+                            if clients == 0 {
+                                was_sb_playing = ticker_shared.audio.is_playing();
+                                continue;
                             }
-                            was_playing = playing;
+
+                            ticker_shared.sync_and_broadcast_deck_waveform(DeckId::A, false);
+                            ticker_shared.sync_and_broadcast_deck_waveform(DeckId::B, false);
+
+                            let dj_state = ticker_shared.build_dj_state();
+                            let dj_active = delay_active
+                                || dj_state.deck_a.is_playing
+                                || dj_state.deck_b.is_playing
+                                || dj_state.deck_a.delay_countdown_sec.is_some()
+                                || dj_state.deck_b.delay_countdown_sec.is_some()
+                                || dj_state.deck_a.peak_level > 0.002
+                                || dj_state.deck_b.peak_level > 0.002;
+                            let changed = ticker_shared
+                                .last_dj_state
+                                .lock()
+                                .ok()
+                                .is_none_or(|g| g.as_ref() != Some(&dj_state));
+                            if dj_active || changed {
+                                if let Ok(mut g) = ticker_shared.last_dj_state.lock() {
+                                    *g = Some(dj_state.clone());
+                                }
+                                if let Ok(json) = serde_json::to_string(&SyncEvent::DjState(dj_state))
+                                {
+                                    let _ = ticker_shared.broadcast_tx.send(json);
+                                }
+                            }
+
+                            if tick_count % 3 == 0 {
+                                let sb_playing = ticker_shared.audio.is_playing();
+                                if sb_playing || was_sb_playing {
+                                    ticker_shared.broadcast_playback_tick();
+                                }
+                                was_sb_playing = sb_playing;
+                            }
                         }
                     });
 
@@ -530,18 +931,33 @@ impl SyncServerHandle {
         self.shared
             .allow_overlap
             .store(config.allow_overlap, Ordering::Release);
+        if let Ok(mut mode_guard) = self.shared.active_mode.write()
+            && *mode_guard != config.active_mode
+        {
+            *mode_guard = config.active_mode;
+            if config.active_mode == AppMode::DjMode {
+                self.shared.remote_dj_active.store(true, Ordering::Release);
+            }
+            structural_changed = true;
+        }
 
         if structural_changed {
             self.shared.broadcast_structural_update();
         } else {
             self.shared.broadcast_playback_tick();
         }
+        self.shared.sync_and_broadcast_deck_waveform(DeckId::A, false);
+        self.shared.sync_and_broadcast_deck_waveform(DeckId::B, false);
+        self.shared.broadcast_dj_state();
     }
 
-    /// Invalidates cached HTTP thumbnail bytes when a sound's image changes or is removed.
+    /// Invalidates cached HTTP thumbnail and waveform bytes when a sound changes or is removed.
     pub fn invalidate_thumbnail(&self, sound_id: &str) {
         if let Ok(mut guard) = self.shared.thumb_cache.write() {
             guard.remove(sound_id);
+        }
+        if let Ok(mut wf) = self.shared.dj_waveform_cache.write() {
+            wf.remove(sound_id);
         }
     }
 
@@ -597,10 +1013,38 @@ fn build_router(shared: Arc<SyncShared>) -> Router {
     Router::new()
         .route("/", get(serve_mobile_index))
         .route("/api/state", get(serve_api_state))
+        .route("/api/dj/waveform/{id}", get(serve_dj_waveform))
         .route("/api/reorder", post(handle_api_reorder))
         .route("/api/thumbnails/{id}", get(serve_thumbnail))
         .route("/ws", get(ws_handler))
         .with_state(shared)
+}
+
+#[derive(Serialize)]
+struct DjWaveformResponse {
+    track_id: String,
+    peaks: Vec<f32>,
+}
+
+async fn serve_dj_waveform(
+    AxumPath(id): AxumPath<String>,
+    State(shared): State<Arc<SyncShared>>,
+) -> Response {
+    let shared_for_task = Arc::clone(&shared);
+    let id_for_task = id.clone();
+    let res = tokio::task::spawn_blocking(move || shared_for_task.waveform_for_track(&id_for_task)).await;
+    match res {
+        Ok(Some(peaks)) => match serde_json::to_string(&DjWaveformResponse { track_id: id, peaks }) {
+            Ok(json) => (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "application/json")],
+                json,
+            )
+                .into_response(),
+            Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        },
+        _ => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 async fn handle_api_reorder(
@@ -619,6 +1063,11 @@ async fn serve_mobile_index() -> Html<&'static str> {
 }
 
 async fn serve_api_state(State(shared): State<Arc<SyncShared>>) -> Response {
+    let mode = shared
+        .active_mode
+        .read()
+        .map(|g| *g)
+        .unwrap_or(AppMode::Soundboard);
     let payload = shared
         .latest_state
         .read()
@@ -629,6 +1078,7 @@ async fn serve_api_state(State(shared): State<Arc<SyncShared>>) -> Response {
                 None,
                 &ThemeConfig::default(),
                 shared.allow_overlap.load(Ordering::Acquire),
+                mode,
                 &shared.audio,
                 0,
             )
@@ -783,6 +1233,35 @@ async fn handle_ws_client(mut socket: WebSocket, shared: Arc<SyncShared>) {
         return;
     }
 
+    if let Some(dj_json) = shared.latest_dj_event_json()
+        && socket
+            .send(Message::Text(Utf8Bytes::from(dj_json)))
+            .await
+            .is_err()
+    {
+        return;
+    }
+
+    for deck in [DeckId::A, DeckId::B] {
+        if let Some(track_id) = shared.audio.deck_snapshot(deck).sound_id
+            && let Some(peaks) = shared.waveform_for_track(&track_id)
+        {
+            let wf_ev = SyncEvent::DjWaveform(DjWaveformPayload {
+                deck: if deck == DeckId::A { "A" } else { "B" }.to_string(),
+                track_id,
+                peaks,
+            });
+            if let Ok(wf_json) = serde_json::to_string(&wf_ev)
+                && socket
+                    .send(Message::Text(Utf8Bytes::from(wf_json)))
+                    .await
+                    .is_err()
+            {
+                return;
+            }
+        }
+    }
+
     loop {
         tokio::select! {
             incoming = socket.recv() => {
@@ -851,7 +1330,31 @@ fn apply_remote_reorder(shared: &SyncShared, from: usize, to: usize) -> bool {
     reordered
 }
 
-fn handle_ws_command(shared: &SyncShared, raw_json: &str) {
+fn apply_remote_deck_bpm(shared: &SyncShared, deck: DeckId, bpm_val: f32) {
+    let Some(clamped) = bpm::clamp_and_round_bpm(bpm_val) else {
+        return;
+    };
+    shared.audio.deck_set_base_bpm(deck, Some(clamped));
+    shared.audio.deck_set_bpm_analyzing(deck, false);
+    if let Some(sound_id) = shared.audio.deck_snapshot(deck).sound_id {
+        if let Ok(mut list) = shared.sounds.write()
+            && let Some(item) = list.iter_mut().find(|s| s.id == sound_id)
+        {
+            item.bpm = Some(clamped);
+        }
+        let other = deck.other();
+        if shared.audio.deck_snapshot(other).sound_id.as_deref() == Some(sound_id.as_str()) {
+            shared.audio.deck_set_base_bpm(other, Some(clamped));
+            shared.audio.deck_set_bpm_analyzing(other, false);
+        }
+        shared.push_desktop_notice(DesktopSyncNotice::SetSoundBpm {
+            sound_id,
+            bpm: clamped,
+        });
+    }
+}
+
+fn handle_ws_command(shared: &Arc<SyncShared>, raw_json: &str) {
     let cmd: RemoteCommand = match parse_ws_command(raw_json) {
         Ok(c) => c,
         Err(err) => {
@@ -927,1054 +1430,284 @@ fn handle_ws_command(shared: &SyncShared, raw_json: &str) {
         RemoteCommand::Reorder { from, to } => {
             apply_remote_reorder(shared, from, to);
         }
+        RemoteCommand::DjLoadTrack { deck, sound_id } => {
+            let Some(deck_id) = parse_deck(&deck) else {
+                return;
+            };
+            let item = shared
+                .sounds
+                .read()
+                .ok()
+                .and_then(|list| list.iter().find(|s| s.id == sound_id).cloned());
+            if let Some(sound) = item {
+                if let Err(err) = shared.audio.load_deck_track(deck_id, &sound) {
+                    tracing::warn!("Remote dj_load_track({}) failed: {err}", sound.title);
+                    return;
+                }
+                shared.audio.deck_set_base_bpm(deck_id, sound.bpm);
+                shared.audio.deck_set_bpm_analyzing(deck_id, sound.bpm.is_none());
+                if sound.bpm.is_none()
+                    && let Some(samples) = shared.audio.cached_decoded_samples(&sound.id)
+                {
+                    let bg_shared = Arc::clone(shared);
+                    let sid = sound.id.clone();
+                    let _ = thread::Builder::new()
+                        .name("wawefx-remote-bpm".to_string())
+                        .spawn(move || {
+                            let detected =
+                                bpm::estimate_bpm(&samples, crate::config::TARGET_SAMPLE_RATE);
+                            if bg_shared.audio.deck_snapshot(deck_id).sound_id.as_deref()
+                                == Some(sid.as_str())
+                            {
+                                bg_shared.audio.deck_set_bpm_analyzing(deck_id, false);
+                                if let Some(b) = detected {
+                                    apply_remote_deck_bpm(&bg_shared, deck_id, b);
+                                }
+                            }
+                            bg_shared.broadcast_dj_state();
+                            bg_shared.request_desktop_repaint();
+                        });
+                }
+                shared.sync_and_broadcast_deck_waveform(deck_id, true);
+                shared.broadcast_dj_state();
+                shared.request_desktop_repaint();
+            }
+        }
+        RemoteCommand::DjPlayPause { deck } => {
+            if let Some(deck_id) = parse_deck(&deck) {
+                shared.audio.deck_play_pause(deck_id);
+                shared.broadcast_dj_state();
+                shared.request_desktop_repaint();
+            }
+        }
+        RemoteCommand::DjStop { deck } => {
+            if let Some(deck_id) = parse_deck(&deck) {
+                shared.audio.deck_stop(deck_id);
+                shared.broadcast_dj_state();
+                shared.request_desktop_repaint();
+            }
+        }
+        RemoteCommand::DjDelayPlay { deck } => {
+            if let Some(deck_id) = parse_deck(&deck) {
+                shared.audio.deck_toggle_delay_play(deck_id);
+                shared.broadcast_dj_state();
+                shared.request_desktop_repaint();
+            }
+        }
+        RemoteCommand::DjCue { deck, set } => {
+            if let Some(deck_id) = parse_deck(&deck) {
+                if set {
+                    shared.audio.deck_set_cue_point(deck_id);
+                } else {
+                    shared.audio.deck_jump_to_cue(deck_id);
+                }
+                shared.broadcast_dj_state();
+                shared.request_desktop_repaint();
+            }
+        }
+        RemoteCommand::DjLoopToggle { deck } => {
+            if let Some(deck_id) = parse_deck(&deck) {
+                shared.audio.deck_toggle_loop(deck_id);
+                shared.broadcast_dj_state();
+                shared.request_desktop_repaint();
+            }
+        }
+        RemoteCommand::DjSeek { deck, position_sec } => {
+            if let Some(deck_id) = parse_deck(&deck) {
+                shared.audio.deck_seek(deck_id, position_sec);
+                shared.broadcast_dj_state();
+                shared.request_desktop_repaint();
+            }
+        }
+        RemoteCommand::DjSetPitch { deck, pitch } => {
+            if let Some(deck_id) = parse_deck(&deck) {
+                shared.audio.deck_set_pitch(deck_id, pitch);
+                shared.broadcast_dj_state();
+                shared.request_desktop_repaint();
+            }
+        }
+        RemoteCommand::DjNudge { deck, dir } => {
+            if let Some(deck_id) = parse_deck(&deck) {
+                let mult = if dir < 0 {
+                    DECK_NUDGE_DOWN_MULTIPLIER
+                } else if dir > 0 {
+                    DECK_NUDGE_UP_MULTIPLIER
+                } else {
+                    1.0
+                };
+                shared.audio.deck_set_nudge_multiplier(deck_id, mult);
+                shared.broadcast_dj_state();
+                shared.request_desktop_repaint();
+            }
+        }
+        RemoteCommand::DjSync { deck } => {
+            if let Some(deck_id) = parse_deck(&deck) {
+                shared.audio.deck_sync_to_other(deck_id);
+                shared.broadcast_dj_state();
+                shared.request_desktop_repaint();
+            }
+        }
+        RemoteCommand::DjBpmHalf { deck } => {
+            if let Some(deck_id) = parse_deck(&deck)
+                && let Some(base) = shared.audio.deck_snapshot(deck_id).base_bpm
+            {
+                apply_remote_deck_bpm(shared, deck_id, base * 0.5);
+                shared.broadcast_dj_state();
+                shared.request_desktop_repaint();
+            }
+        }
+        RemoteCommand::DjBpmDouble { deck } => {
+            if let Some(deck_id) = parse_deck(&deck)
+                && let Some(base) = shared.audio.deck_snapshot(deck_id).base_bpm
+            {
+                apply_remote_deck_bpm(shared, deck_id, base * 2.0);
+                shared.broadcast_dj_state();
+                shared.request_desktop_repaint();
+            }
+        }
+        RemoteCommand::DjBpmTap { deck } => {
+            if let Some(deck_id) = parse_deck(&deck) {
+                let tapped = shared
+                    .tap_tempos
+                    .lock()
+                    .ok()
+                    .and_then(|mut arr| arr[deck_id.index()].tap());
+                if let Some(eff_bpm) = tapped {
+                    let pitch = shared.audio.deck_snapshot(deck_id).pitch.max(0.1);
+                    apply_remote_deck_bpm(shared, deck_id, eff_bpm / pitch);
+                    shared.broadcast_dj_state();
+                    shared.request_desktop_repaint();
+                }
+            }
+        }
+        RemoteCommand::DjKeyLock { deck } => {
+            if let Some(deck_id) = parse_deck(&deck) {
+                shared.audio.deck_toggle_key_lock(deck_id);
+                shared.broadcast_dj_state();
+                shared.request_desktop_repaint();
+            }
+        }
+        RemoteCommand::DjPflCue { deck } => {
+            if let Some(deck_id) = parse_deck(&deck) {
+                shared.audio.deck_toggle_pfl(deck_id);
+                shared.broadcast_dj_state();
+                shared.request_desktop_repaint();
+            }
+        }
+        RemoteCommand::DjEchoOut { deck } => {
+            if let Some(deck_id) = parse_deck(&deck) {
+                shared.audio.deck_toggle_echo_out(deck_id);
+                shared.broadcast_dj_state();
+                shared.request_desktop_repaint();
+            }
+        }
+        RemoteCommand::DjHotCue { deck, slot, action } => {
+            if let Some(deck_id) = parse_deck(&deck)
+                && slot < 4
+            {
+                let snap = shared.audio.deck_snapshot(deck_id);
+                if let Some(track_id) = snap.sound_id {
+                    if action.eq_ignore_ascii_case("clear") {
+                        if let Ok(mut list) = shared.sounds.write()
+                            && let Some(item) = list.iter_mut().find(|s| s.id == track_id)
+                        {
+                            item.hot_cues[slot] = None;
+                        }
+                        shared.push_desktop_notice(DesktopSyncNotice::ClearHotCue {
+                            sound_id: track_id,
+                            slot,
+                        });
+                    } else {
+                        let existing = shared.sounds.read().ok().and_then(|list| {
+                            list.iter()
+                                .find(|s| s.id == track_id)
+                                .and_then(|item| item.hot_cues[slot])
+                        });
+                        if let Some(target_secs) = existing {
+                            shared.audio.deck_seek(deck_id, target_secs);
+                            shared.audio.deck_play(deck_id);
+                        } else {
+                            let clamped = if snap.duration_secs > 0.0 {
+                                snap.position_secs.clamp(0.0, snap.duration_secs)
+                            } else {
+                                snap.position_secs.max(0.0)
+                            };
+                            if let Ok(mut list) = shared.sounds.write()
+                                && let Some(item) = list.iter_mut().find(|s| s.id == track_id)
+                            {
+                                item.hot_cues[slot] = Some(clamped);
+                            }
+                            shared.push_desktop_notice(DesktopSyncNotice::SetHotCue {
+                                sound_id: track_id,
+                                slot,
+                                secs: clamped,
+                            });
+                        }
+                    }
+                    shared.broadcast_dj_state();
+                    shared.request_desktop_repaint();
+                }
+            }
+        }
+        RemoteCommand::DjLoopRoll { deck, beats } => {
+            if let Some(deck_id) = parse_deck(&deck) {
+                shared.audio.deck_set_loop_roll(deck_id, beats);
+                shared.broadcast_dj_state();
+                shared.request_desktop_repaint();
+            }
+        }
+        RemoteCommand::DjSetEq { deck, band, db } => {
+            if let (Some(deck_id), Some(eq_band)) = (parse_deck(&deck), parse_eq_band(&band)) {
+                shared
+                    .audio
+                    .deck_set_eq(deck_id, eq_band, db.clamp(EQ_MIN_DB, EQ_MAX_DB));
+                shared.broadcast_dj_state();
+                shared.request_desktop_repaint();
+            }
+        }
+        RemoteCommand::DjToggleKill { deck, band } => {
+            if let (Some(deck_id), Some(eq_band)) = (parse_deck(&deck), parse_eq_band(&band)) {
+                shared.audio.deck_toggle_eq_kill(deck_id, eq_band);
+                shared.broadcast_dj_state();
+                shared.request_desktop_repaint();
+            }
+        }
+        RemoteCommand::DjSetFilter { deck, value } => {
+            if let Some(deck_id) = parse_deck(&deck) {
+                shared
+                    .audio
+                    .deck_set_filter(deck_id, value.clamp(-1.0, 1.0));
+                shared.broadcast_dj_state();
+                shared.request_desktop_repaint();
+            }
+        }
+        RemoteCommand::DjSetVolume { deck, volume } => {
+            if let Some(deck_id) = parse_deck(&deck) {
+                shared
+                    .audio
+                    .deck_set_gain(deck_id, volume.clamp(DECK_MIN_GAIN, DECK_MAX_GAIN));
+                shared.broadcast_dj_state();
+                shared.request_desktop_repaint();
+            }
+        }
+        RemoteCommand::DjSetCrossfader { value } => {
+            shared.audio.set_crossfader(value.clamp(-1.0, 1.0));
+            shared.broadcast_dj_state();
+            shared.request_desktop_repaint();
+        }
+        RemoteCommand::DjSetMode { mode } => {
+            let is_dj = mode.eq_ignore_ascii_case("dj") || mode.eq_ignore_ascii_case("djmode");
+            shared.remote_dj_active.store(is_dj, Ordering::Release);
+            if is_dj {
+                shared.sync_and_broadcast_deck_waveform(DeckId::A, true);
+                shared.sync_and_broadcast_deck_waveform(DeckId::B, true);
+                shared.broadcast_dj_state();
+            }
+        }
     }
 }
 
-const MOBILE_WEB_HTML: &str = r##"<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-<meta name="apple-mobile-web-app-capable" content="yes" />
-<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-<title>WaweFX Remote</title>
-<style>
-  :root {
-    --bg-main: #181B22;
-    --bg-toolbar: #20242E;
-    --toolbar-divider: #0F1117;
-    --icon-primary: #CBD5E1;
-    --icon-secondary: #94A3B8;
-    --gauge-track: #64748B;
-    --accent: #38BDF8;
-    --pad-bg: #242936;
-    --pad-hover: #2E3445;
-    --pad-text: #F1F5F9;
-  }
-  * {
-    box-sizing: border-box;
-    -webkit-tap-highlight-color: transparent;
-    touch-action: manipulation;
-  }
-  html, body {
-    margin: 0;
-    padding: 0;
-    height: 100%;
-    font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-    background: var(--bg-main);
-    color: var(--pad-text);
-    overflow: hidden;
-    touch-action: manipulation;
-    -webkit-user-select: none;
-    user-select: none;
-  }
-  button, .pad, .pad-card, .circle-btn, .icon-btn, .pitch-readout {
-    touch-action: manipulation;
-    -webkit-touch-callout: none;
-    -webkit-user-select: none;
-    user-select: none;
-  }
-  .app-shell {
-    display: flex;
-    flex-direction: column;
-    height: 100dvh;
-    width: 100%;
-  }
-  .toolbar {
-    background: var(--bg-toolbar);
-    border-bottom: 2px solid var(--toolbar-divider);
-    padding: max(8px, env(safe-area-inset-top)) 10px 8px;
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    flex-shrink: 0;
-  }
-  .toolbar-top {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    flex-wrap: wrap;
-  }
-  .btn-group {
-    display: flex;
-    align-items: center;
-    gap: 7px;
-  }
-  .circle-btn {
-    width: 34px;
-    height: 34px;
-    border-radius: 50%;
-    border: none;
-    background: var(--icon-primary);
-    color: var(--bg-toolbar);
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    cursor: pointer;
-    transition: transform 0.08s ease, opacity 0.15s ease;
-  }
-  .circle-btn:active, .icon-btn:active { transform: scale(0.92); }
-  .circle-btn.playing { background: var(--accent); }
-  .icon-btn {
-    height: 34px;
-    min-width: 34px;
-    padding: 0 7px;
-    border-radius: 10px;
-    border: none;
-    background: transparent;
-    color: var(--icon-secondary);
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    position: relative;
-    cursor: pointer;
-  }
-  .icon-btn.toggle-on {
-    background: color-mix(in srgb, var(--accent) 22%, transparent);
-    color: var(--icon-primary);
-  }
-  .icon-btn.toggle-muted {
-    opacity: 0.45;
-  }
-  .icon-btn.toggle-muted::after {
-    content: "";
-    position: absolute;
-    width: 24px;
-    height: 2.4px;
-    background: var(--accent);
-    transform: rotate(-40deg);
-    border-radius: 2px;
-  }
-  .pill-toggle {
-    height: 28px;
-    padding: 0 10px;
-    border-radius: 999px;
-    border: 1px solid rgba(148, 163, 184, 0.35);
-    background: rgba(148, 163, 184, 0.14);
-    color: var(--pad-text);
-    font-size: 0.72rem;
-    font-weight: 700;
-    letter-spacing: 0.01em;
-    white-space: nowrap;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    cursor: pointer;
-    transition: transform 0.08s ease, background 0.15s ease, border-color 0.15s ease;
-  }
-  .pill-toggle:active { transform: scale(0.94); }
-  .pill-toggle.active {
-    background: var(--accent);
-    border-color: var(--accent);
-    color: #ffffff;
-  }
-  .conn-dot {
-    width: 9px;
-    height: 9px;
-    border-radius: 50%;
-    background: #9ca3af;
-    display: inline-block;
-    margin-left: 2px;
-  }
-  .conn-dot.online { background: #10b981; box-shadow: 0 0 0 3px rgba(16,185,129,0.22); }
-  .seek-row {
-    display: flex;
-    align-items: center;
-    gap: 9px;
-  }
-  .seek-wrap {
-    flex: 1;
-    display: flex;
-    align-items: center;
-  }
-  .seek-slider {
-    -webkit-appearance: none;
-    appearance: none;
-    width: 100%;
-    height: 5px;
-    border-radius: 999px;
-    background: var(--gauge-track);
-    outline: none;
-    touch-action: none;
-  }
-  .seek-slider::-webkit-slider-thumb {
-    -webkit-appearance: none;
-    appearance: none;
-    width: 18px;
-    height: 18px;
-    border-radius: 50%;
-    background: var(--accent);
-    border: none;
-    cursor: pointer;
-    box-shadow: 0 1px 4px rgba(0,0,0,0.3);
-  }
-  .seek-slider::-moz-range-thumb {
-    width: 18px;
-    height: 18px;
-    border-radius: 50%;
-    background: var(--accent);
-    border: none;
-    cursor: pointer;
-  }
-  .time-label {
-    font-size: 0.72rem;
-    font-weight: 700;
-    font-variant-numeric: tabular-nums;
-    color: var(--pad-text);
-    white-space: nowrap;
-  }
-  .workspace {
-    flex: 1;
-    min-height: 0;
-    display: flex;
-    flex-direction: row;
-  }
-  .grid-pane {
-    flex: 1;
-    min-width: 0;
-    overflow-y: auto;
-    -webkit-overflow-scrolling: touch;
-    padding: 12px;
-    touch-action: pan-y;
-  }
-  .grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(118px, 1fr));
-    gap: 10px;
-  }
-  .pad-card {
-    background: var(--pad-bg);
-    border: 2px solid rgba(0,0,0,0.12);
-    border-radius: 11px;
-    overflow: hidden;
-    padding: 0;
-    display: flex;
-    flex-direction: column;
-    color: var(--pad-text);
-    text-align: left;
-    cursor: pointer;
-    position: relative;
-    transition: transform 0.08s ease, background 0.15s ease, border-color 0.15s ease;
-  }
-  .pad-card:active { transform: scale(0.96); background: var(--pad-hover); }
-  .pad-card.playing {
-    border-color: var(--accent);
-    box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 34%, transparent);
-  }
-  .pad-card.dragging {
-    opacity: 0.42;
-    transform: scale(0.95);
-  }
-  .pad-card.drop-target {
-    border-color: var(--accent);
-    background: var(--pad-hover);
-    box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 45%, transparent);
-    transform: scale(1.03);
-  }
-  .drag-ghost {
-    position: fixed;
-    z-index: 9999;
-    pointer-events: none;
-    padding: 7px 12px;
-    border-radius: 8px;
-    background: var(--pad-hover);
-    color: var(--pad-text);
-    border: 2px solid var(--accent);
-    font-size: 0.82rem;
-    font-weight: 700;
-    box-shadow: 0 8px 20px rgba(0, 0, 0, 0.24);
-    transform: translate(-50%, -125%);
-    white-space: nowrap;
-    max-width: 180px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  .pad-media {
-    width: 100%;
-    aspect-ratio: 1 / 1;
-    background: rgba(0,0,0,0.12);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    position: relative;
-    overflow: hidden;
-  }
-  .pad-media img {
-    width: 100%;
-    height: 100%;
-    object-fit: cover;
-    display: block;
-    pointer-events: none;
-  }
-  .badge {
-    position: absolute;
-    top: 6px;
-    right: 6px;
-    background: var(--accent);
-    color: #fff;
-    font-size: 0.62rem;
-    font-weight: 800;
-    padding: 2px 6px;
-    border-radius: 4px;
-  }
-  .pad-meta {
-    padding: 7px 8px 8px;
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-  }
-  .pad-title {
-    font-size: 0.82rem;
-    font-weight: 700;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  .pad-dur {
-    font-size: 0.68rem;
-    opacity: 0.78;
-  }
-  .pad-prog {
-    height: 3px;
-    background: rgba(0,0,0,0.2);
-    width: 100%;
-  }
-  .pad-prog-fill {
-    height: 100%;
-    background: var(--accent);
-    width: 0%;
-  }
-  .pitch-rail {
-    width: 52px;
-    flex-shrink: 0;
-    border-left: 1px solid rgba(0,0,0,0.12);
-    padding: 12px 4px max(12px, env(safe-area-inset-bottom));
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-  }
-  .pitch-caption {
-    font-size: 0.65rem;
-    font-weight: 800;
-    letter-spacing: 0.5px;
-    opacity: 0.78;
-  }
-  .pitch-track-area {
-    flex: 1;
-    width: 38px;
-    min-height: 120px;
-    position: relative;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    touch-action: none;
-    cursor: pointer;
-  }
-  .pitch-track {
-    width: 4px;
-    height: 100%;
-    border-radius: 999px;
-    background: var(--gauge-track);
-    position: relative;
-  }
-  .pitch-tick {
-    position: absolute;
-    left: 50%;
-    width: 16px;
-    height: 2px;
-    background: var(--gauge-track);
-    opacity: 0.7;
-    transform: translate(-50%, 50%);
-    bottom: 33.333%;
-  }
-  .pitch-thumb {
-    position: absolute;
-    left: 50%;
-    width: 18px;
-    height: 18px;
-    border-radius: 50%;
-    background: var(--accent);
-    transform: translate(-50%, 50%);
-    box-shadow: 0 1px 4px rgba(0,0,0,0.3);
-    pointer-events: none;
-  }
-  .pitch-readout {
-    border: none;
-    background: rgba(0,0,0,0.08);
-    color: var(--pad-text);
-    border-radius: 6px;
-    padding: 4px 5px;
-    font-size: 0.7rem;
-    font-weight: 800;
-    font-variant-numeric: tabular-nums;
-    cursor: pointer;
-  }
-  .empty {
-    text-align: center;
-    padding: 42px 14px;
-    font-size: 0.9rem;
-    opacity: 0.8;
-  }
-</style>
-</head>
-<body>
-  <div class="app-shell">
-    <header class="toolbar">
-      <div class="toolbar-top">
-        <div class="btn-group">
-          <button id="playBtn" class="circle-btn" type="button" aria-label="Play Selected">
-            <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor"><polygon points="4,2 14,8 4,14"/></svg>
-          </button>
-          <button id="stopBtn" class="circle-btn" type="button" aria-label="Stop Playback">
-            <svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor"><rect x="3" y="3" width="10" height="10" rx="1.5"/></svg>
-          </button>
-          <button id="overlapBtn" class="pill-toggle active" type="button" aria-label="Toggle Sound Overlap" title="Multiple sounds can play at the same time">Overlap: ON</button>
-        </div>
-        <div class="btn-group">
-          <button id="micBtn" class="icon-btn" type="button" aria-label="Toggle Mic">
-            <svg width="18" height="22" viewBox="0 0 20 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
-              <rect x="6.5" y="2" width="7" height="12" rx="3.5" fill="currentColor" stroke="none"/>
-              <path d="M3.5 11.5a6.5 6.5 0 0 0 13 0"/>
-              <line x1="10" y1="18" x2="10" y2="22"/>
-              <line x1="5" y1="22" x2="15" y2="22"/>
-            </svg>
-          </button>
-          <button id="hpBtn" class="icon-btn" type="button" aria-label="Toggle Headphones">
-            <svg width="22" height="20" viewBox="0 0 24 22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
-              <polygon points="2,8 6,8 12,3 12,19 6,14 2,14" fill="currentColor" stroke="none"/>
-              <path d="M15.5 7.5a5 5 0 0 1 0 7"/>
-              <path d="M18.5 4.8a8.5 8.5 0 0 1 0 12.4"/>
-            </svg>
-          </button>
-          <span id="connDot" class="conn-dot" title="Disconnected"></span>
-        </div>
-      </div>
-
-      <div class="seek-row">
-        <div class="seek-wrap">
-          <input id="seekSlider" class="seek-slider" type="range" min="0" max="1000" value="0" aria-label="Playback Timeline" />
-        </div>
-        <span id="timeLabel" class="time-label">00:00 / 00:00</span>
-      </div>
-    </header>
-
-    <div class="workspace">
-      <main class="grid-pane">
-        <div id="soundGrid" class="grid"></div>
-        <div id="emptyState" class="empty" hidden>No sounds added on PC yet. Click + in WaweFX desktop to add sounds.</div>
-      </main>
-
-      <aside class="pitch-rail" aria-label="Pitch Control">
-        <span class="pitch-caption">PITCH</span>
-        <div id="pitchTrackArea" class="pitch-track-area">
-          <div class="pitch-track">
-            <div class="pitch-tick"></div>
-            <div id="pitchThumb" class="pitch-thumb" style="bottom: 33.333%;"></div>
-          </div>
-        </div>
-        <button id="pitchReadout" class="pitch-readout" type="button" title="Tap to reset 1.00x">1.00x</button>
-      </aside>
-    </div>
-  </div>
-<script>
-(() => {
-  const playBtn = document.getElementById('playBtn');
-  const stopBtn = document.getElementById('stopBtn');
-  const overlapBtn = document.getElementById('overlapBtn');
-  const micBtn = document.getElementById('micBtn');
-  const hpBtn = document.getElementById('hpBtn');
-  const connDot = document.getElementById('connDot');
-  const seekSlider = document.getElementById('seekSlider');
-  const timeLabel = document.getElementById('timeLabel');
-  const grid = document.getElementById('soundGrid');
-  const emptyState = document.getElementById('emptyState');
-  const pitchTrackArea = document.getElementById('pitchTrackArea');
-  const pitchThumb = document.getElementById('pitchThumb');
-  const pitchReadout = document.getElementById('pitchReadout');
-
-  let ws = null;
-  let reconnectTimer = null;
-  let isSeeking = false;
-  let isDraggingPitch = false;
-  let pitchTimer = null;
-  let currentSounds = [];
-  let selectedSoundId = null;
-  let lastGridSignature = '';
-  const padMap = new Map();
-
-  // iOS Safari double-tap zoom guard
-  let lastGlobalTouchEnd = 0;
-  document.addEventListener('gesturestart', (e) => e.preventDefault(), { passive: false });
-  document.addEventListener('touchend', (e) => {
-    const now = Date.now();
-    if (now - lastGlobalTouchEnd <= 320) {
-      const tag = (e.target && e.target.tagName) ? e.target.tagName.toUpperCase() : '';
-      if (tag !== 'INPUT') {
-        e.preventDefault();
-      }
-    }
-    lastGlobalTouchEnd = now;
-  }, { passive: false });
-
-  function bindFastTap(el, handler) {
-    let startX = 0;
-    let startY = 0;
-    let moved = false;
-    let lastTouchTs = 0;
-
-    el.addEventListener('touchstart', (ev) => {
-      if (ev.touches.length !== 1) return;
-      startX = ev.touches[0].clientX;
-      startY = ev.touches[0].clientY;
-      moved = false;
-    }, { passive: true });
-
-    el.addEventListener('touchmove', (ev) => {
-      if (ev.touches.length !== 1) return;
-      const dx = ev.touches[0].clientX - startX;
-      const dy = ev.touches[0].clientY - startY;
-      if (dx * dx + dy * dy > 100) {
-        moved = true;
-      }
-    }, { passive: true });
-
-    el.addEventListener('touchend', (ev) => {
-      if (moved) return;
-      ev.preventDefault();
-      lastTouchTs = Date.now();
-      handler();
-    }, { passive: false });
-
-    el.addEventListener('click', (ev) => {
-      if (Date.now() - lastTouchTs < 500) {
-        ev.preventDefault();
-        return;
-      }
-      handler();
-    });
-  }
-
-  function sendCmd(obj) {
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify(obj));
-      return true;
-    }
-    return false;
-  }
-
-  let dragState = {
-    active: false,
-    srcId: null,
-    srcCard: null,
-    targetId: null,
-    targetCard: null,
-    ghostEl: null,
-    justDraggedTs: 0,
-  };
-  let mouseCand = null;
-
-  function clearDropTarget() {
-    if (dragState.targetCard) {
-      dragState.targetCard.classList.remove('drop-target');
-      dragState.targetCard = null;
-    }
-    dragState.targetId = null;
-  }
-
-  function updateDragHover(clientX, clientY) {
-    if (!dragState.active) return;
-    if (dragState.ghostEl) {
-      dragState.ghostEl.style.left = clientX + 'px';
-      dragState.ghostEl.style.top = clientY + 'px';
-    }
-    const el = document.elementFromPoint(clientX, clientY);
-    const hitCard = el ? el.closest('.pad-card') : null;
-    if (hitCard && hitCard !== dragState.srcCard && hitCard.dataset.id) {
-      if (dragState.targetCard !== hitCard) {
-        clearDropTarget();
-        dragState.targetCard = hitCard;
-        dragState.targetId = hitCard.dataset.id;
-        hitCard.classList.add('drop-target');
-      }
-    } else {
-      clearDropTarget();
-    }
-  }
-
-  function startReorderDrag(card, id, clientX, clientY) {
-    if (dragState.active) return;
-    dragState.active = true;
-    dragState.srcId = id;
-    dragState.srcCard = card;
-    card.classList.add('dragging');
-    const titleNode = card.querySelector('.pad-title');
-    const ghost = document.createElement('div');
-    ghost.className = 'drag-ghost';
-    ghost.textContent = titleNode ? titleNode.textContent : 'Moving pad';
-    ghost.style.left = clientX + 'px';
-    ghost.style.top = clientY + 'px';
-    document.body.appendChild(ghost);
-    dragState.ghostEl = ghost;
-    if (navigator.vibrate) {
-      try { navigator.vibrate(12); } catch (_) {}
-    }
-  }
-
-  function cleanupReorderVisuals() {
-    if (dragState.srcCard) dragState.srcCard.classList.remove('dragging');
-    clearDropTarget();
-    if (dragState.ghostEl) {
-      dragState.ghostEl.remove();
-      dragState.ghostEl = null;
-    }
-    dragState.active = false;
-    dragState.srcId = null;
-    dragState.srcCard = null;
-  }
-
-  function commitReorder(fromIdx, toIdx) {
-    if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return;
-    if (fromIdx >= currentSounds.length || toIdx >= currentSounds.length) return;
-    const moved = currentSounds.splice(fromIdx, 1)[0];
-    currentSounds.splice(toIdx, 0, moved);
-    syncSoundCards(currentSounds);
-    if (!sendCmd({ type: 'reorder', from: fromIdx, to: toIdx })) {
-      fetch('/api/reorder', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ from: fromIdx, to: toIdx }),
-      }).catch(() => {});
-    }
-  }
-
-  function finishReorderDrag() {
-    if (!dragState.active) return;
-    const srcId = dragState.srcId;
-    const targetId = dragState.targetId;
-    dragState.justDraggedTs = Date.now();
-    cleanupReorderVisuals();
-    if (srcId && targetId && srcId !== targetId) {
-      const fromIdx = currentSounds.findIndex((s) => s.id === srcId);
-      const toIdx = currentSounds.findIndex((s) => s.id === targetId);
-      commitReorder(fromIdx, toIdx);
-    }
-  }
-
-  function bindPadInteractions(el, id) {
-    let lastTouchTs = 0;
-    let startX = 0;
-    let startY = 0;
-    let moved = false;
-    let holdTimer = null;
-
-    function cancelHold() {
-      if (holdTimer) {
-        clearTimeout(holdTimer);
-        holdTimer = null;
-      }
-    }
-
-    el.addEventListener('touchstart', (ev) => {
-      if (ev.touches.length !== 1) return;
-      const t = ev.touches[0];
-      startX = t.clientX;
-      startY = t.clientY;
-      moved = false;
-      cancelHold();
-      holdTimer = setTimeout(() => {
-        holdTimer = null;
-        if (!moved) {
-          startReorderDrag(el, id, startX, startY);
-        }
-      }, 250);
-    }, { passive: true });
-
-    el.addEventListener('touchmove', (ev) => {
-      if (ev.touches.length !== 1) return;
-      const t = ev.touches[0];
-      if (dragState.active && dragState.srcCard === el) {
-        ev.preventDefault();
-        updateDragHover(t.clientX, t.clientY);
-        return;
-      }
-      const dx = t.clientX - startX;
-      const dy = t.clientY - startY;
-      if (dx * dx + dy * dy > 100) {
-        moved = true;
-        cancelHold();
-      }
-    }, { passive: false });
-
-    el.addEventListener('touchend', (ev) => {
-      cancelHold();
-      lastTouchTs = Date.now();
-      if (dragState.active && dragState.srcCard === el) {
-        ev.preventDefault();
-        finishReorderDrag();
-        return;
-      }
-      if (moved) return;
-      ev.preventDefault();
-      sendCmd({ cmd: 'PlaySound', id });
-    }, { passive: false });
-
-    el.addEventListener('touchcancel', () => {
-      cancelHold();
-      if (dragState.active && dragState.srcCard === el) {
-        cleanupReorderVisuals();
-      }
-    });
-
-    el.addEventListener('mousedown', (ev) => {
-      if (ev.button !== 0) return;
-      mouseCand = { el, id, startX: ev.clientX, startY: ev.clientY };
-    });
-
-    el.addEventListener('click', (ev) => {
-      if (Date.now() - lastTouchTs < 500 || Date.now() - dragState.justDraggedTs < 350) {
-        ev.preventDefault();
-        return;
-      }
-      sendCmd({ cmd: 'PlaySound', id });
-    });
-  }
-
-  window.addEventListener('mousemove', (ev) => {
-    if (dragState.active) {
-      updateDragHover(ev.clientX, ev.clientY);
-      return;
-    }
-    if (mouseCand) {
-      const dx = ev.clientX - mouseCand.startX;
-      const dy = ev.clientY - mouseCand.startY;
-      if (dx * dx + dy * dy > 64) {
-        const c = mouseCand;
-        mouseCand = null;
-        startReorderDrag(c.el, c.id, ev.clientX, ev.clientY);
-      }
-    }
-  });
-
-  window.addEventListener('mouseup', () => {
-    mouseCand = null;
-    if (dragState.active) {
-      finishReorderDrag();
-    }
-  });
-
-  function fmtTime(secs) {
-    const t = Math.max(0, Math.round(Number(secs || 0)));
-    const m = String(Math.floor(t / 60)).padStart(2, '0');
-    const s = String(t % 60).padStart(2, '0');
-    return m + ':' + s;
-  }
-
-  let accentContrastFg = '#ffffff';
-  function computeAccentFg(hex) {
-    if (!hex || typeof hex !== 'string' || hex.length < 7 || hex[0] !== '#') return '#ffffff';
-    const r = parseInt(hex.slice(1, 3), 16);
-    const g = parseInt(hex.slice(3, 5), 16);
-    const b = parseInt(hex.slice(5, 7), 16);
-    if (Number.isNaN(r) || Number.isNaN(g) || Number.isNaN(b)) return '#ffffff';
-    const luma = 0.299 * r + 0.587 * g + 0.114 * b;
-    return luma > 175 ? '#2B2520' : '#ffffff';
-  }
-
-  let currentAllowOverlap = true;
-  function updateOverlapVisual(allow) {
-    currentAllowOverlap = allow !== false;
-    overlapBtn.classList.toggle('active', currentAllowOverlap);
-    overlapBtn.textContent = currentAllowOverlap ? 'Overlap: ON' : 'Overlap: OFF';
-    overlapBtn.title = currentAllowOverlap
-      ? 'Multiple sounds can play at the same time'
-      : 'Playing a new sound stops the previous one';
-    overlapBtn.style.color = currentAllowOverlap ? accentContrastFg : '';
-  }
-
-  function applyTheme(t) {
-    if (!t) return;
-    const root = document.documentElement.style;
-    root.setProperty('--bg-main', t.bg_main);
-    root.setProperty('--bg-toolbar', t.bg_toolbar);
-    root.setProperty('--toolbar-divider', t.toolbar_divider);
-    root.setProperty('--icon-primary', t.icon_primary);
-    root.setProperty('--icon-secondary', t.icon_secondary);
-    root.setProperty('--gauge-track', t.gauge_and_track);
-    root.setProperty('--accent', t.accent_color);
-    root.setProperty('--pad-bg', t.pad_card_bg);
-    root.setProperty('--pad-hover', t.pad_card_hover);
-    root.setProperty('--pad-text', t.pad_text);
-    accentContrastFg = computeAccentFg(t.accent_color);
-    updateOverlapVisual(currentAllowOverlap);
-  }
-
-  function updatePitchVisual(speed) {
-    const clamped = Math.min(2.0, Math.max(0.5, Number(speed || 1.0)));
-    const pct = ((clamped - 0.5) / 1.5) * 100;
-    pitchThumb.style.bottom = pct.toFixed(2) + '%';
-    pitchReadout.textContent = clamped.toFixed(2) + 'x';
-  }
-
-  let lastDur = 0;
-  function updateSeekVisual(tick) {
-    const dur = Number(tick.duration_secs || 0);
-    lastDur = dur;
-    const prog = tick.is_playing ? Math.min(1, Math.max(0, Number(tick.progress || 0))) : 0;
-    if (!isSeeking) {
-      seekSlider.value = String(Math.round(prog * 1000));
-      const pct = (prog * 100).toFixed(2) + '%';
-      seekSlider.style.background = `linear-gradient(to right, var(--accent) 0%, var(--accent) ${pct}, var(--gauge-track) ${pct}, var(--gauge-track) 100%)`;
-      timeLabel.textContent = fmtTime(dur * prog) + ' / ' + fmtTime(dur);
-    }
-  }
-
-  function waveSvg() {
-    return '<svg width="46" height="46" viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round">' +
-      '<line x1="10" y1="20" x2="10" y2="28"/>' +
-      '<line x1="17" y1="14" x2="17" y2="34"/>' +
-      '<line x1="24" y1="9" x2="24" y2="39"/>' +
-      '<line x1="31" y1="14" x2="31" y2="34"/>' +
-      '<line x1="38" y1="20" x2="38" y2="28"/></svg>';
-  }
-
-  function createSoundCard(s) {
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'pad-card';
-    btn.dataset.id = s.id;
-    bindPadInteractions(btn, s.id);
-
-    const media = document.createElement('div');
-    media.className = 'pad-media';
-
-    let imgEl = null;
-    if (s.thumbnail_url) {
-      imgEl = document.createElement('img');
-      imgEl.src = s.thumbnail_url;
-      imgEl.alt = s.title;
-      imgEl.decoding = 'async';
-      imgEl.onerror = () => { media.innerHTML = waveSvg(); media.appendChild(badge); };
-      media.appendChild(imgEl);
-    } else {
-      media.innerHTML = waveSvg();
-    }
-
-    const badge = document.createElement('span');
-    badge.className = 'badge';
-    badge.textContent = 'PLAYING';
-    badge.hidden = true;
-    media.appendChild(badge);
-
-    const meta = document.createElement('div');
-    meta.className = 'pad-meta';
-    const titleEl = document.createElement('div');
-    titleEl.className = 'pad-title';
-    titleEl.textContent = s.title;
-    const durEl = document.createElement('div');
-    durEl.className = 'pad-dur';
-    durEl.textContent = s.duration;
-    meta.appendChild(titleEl);
-    meta.appendChild(durEl);
-
-    const prog = document.createElement('div');
-    prog.className = 'pad-prog';
-    prog.hidden = true;
-    const progFill = document.createElement('div');
-    progFill.className = 'pad-prog-fill';
-    prog.appendChild(progFill);
-
-    btn.appendChild(media);
-    btn.appendChild(meta);
-    btn.appendChild(prog);
-
-    return {
-      card: btn,
-      media,
-      imgEl,
-      titleEl,
-      durEl,
-      badge,
-      prog,
-      progFill,
-      thumbUrl: s.thumbnail_url || '',
-    };
-  }
-
-  function syncSoundCards(sounds) {
-    currentSounds = sounds || [];
-    emptyState.hidden = currentSounds.length > 0;
-    const sig = currentSounds
-      .map((s) => s.id + '|' + s.title + '|' + s.duration + '|' + (s.thumbnail_url || ''))
-      .join(';');
-    if (sig === lastGridSignature) return;
-    lastGridSignature = sig;
-
-    const nextIds = new Set(currentSounds.map((s) => s.id));
-    for (const [id, entry] of padMap.entries()) {
-      if (!nextIds.has(id)) {
-        entry.card.remove();
-        padMap.delete(id);
-      }
-    }
-
-    // Reorder / create / update cards in place without touching unchanged <img> elements.
-    for (const s of currentSounds) {
-      let entry = padMap.get(s.id);
-      const nextThumb = s.thumbnail_url || '';
-      if (!entry || entry.thumbUrl !== nextThumb) {
-        if (entry) entry.card.remove();
-        entry = createSoundCard(s);
-        padMap.set(s.id, entry);
-      } else {
-        if (entry.titleEl.textContent !== s.title) entry.titleEl.textContent = s.title;
-        if (entry.durEl.textContent !== s.duration) entry.durEl.textContent = s.duration;
-      }
-      grid.appendChild(entry.card);
-    }
-  }
-
-  function applyPlaybackTick(tick) {
-    selectedSoundId = tick.selected_sound_id || null;
-    playBtn.classList.toggle('playing', Boolean(tick.is_playing));
-    updateOverlapVisual(tick.allow_overlap !== false);
-    micBtn.className = 'icon-btn ' + (tick.mic_enabled ? 'toggle-on' : 'toggle-muted');
-    hpBtn.className = 'icon-btn ' + (tick.headphones_enabled ? 'toggle-on' : 'toggle-muted');
-
-    updateSeekVisual(tick);
-    if (!isDraggingPitch) {
-      updatePitchVisual(tick.speed);
-    }
-
-    const activeId = tick.is_playing ? tick.active_sound_id : null;
-    const pct = (Math.min(1, Math.max(0, Number(tick.progress || 0))) * 100).toFixed(1) + '%';
-    for (const [id, entry] of padMap.entries()) {
-      const isThis = Boolean(activeId && id === activeId);
-      entry.card.classList.toggle('playing', isThis);
-      entry.badge.hidden = !isThis;
-      entry.prog.hidden = !isThis;
-      if (isThis) {
-        entry.progFill.style.width = pct;
-      }
-    }
-  }
-
-  bindFastTap(playBtn, () => {
-    const targetId = selectedSoundId || (currentSounds[0] && currentSounds[0].id);
-    if (targetId) sendCmd({ cmd: 'PlaySound', id: targetId });
-  });
-  bindFastTap(stopBtn, () => sendCmd({ cmd: 'Stop' }));
-  bindFastTap(overlapBtn, () => sendCmd({ cmd: 'ToggleOverlap' }));
-  bindFastTap(micBtn, () => sendCmd({ cmd: 'ToggleMic' }));
-  bindFastTap(hpBtn, () => sendCmd({ cmd: 'ToggleHeadphones' }));
-
-  seekSlider.addEventListener('pointerdown', () => { isSeeking = true; });
-  seekSlider.addEventListener('pointerup', () => { isSeeking = false; });
-  seekSlider.addEventListener('input', () => {
-    const p = Number(seekSlider.value) / 1000;
-    const pct = (p * 100).toFixed(2) + '%';
-    seekSlider.style.background = `linear-gradient(to right, var(--accent) 0%, var(--accent) ${pct}, var(--gauge-track) ${pct}, var(--gauge-track) 100%)`;
-    timeLabel.textContent = fmtTime(lastDur * p) + ' / ' + fmtTime(lastDur);
-  });
-  seekSlider.addEventListener('change', () => {
-    isSeeking = false;
-    sendCmd({ cmd: 'Seek', progress: Number(seekSlider.value) / 1000 });
-  });
-
-  function pitchFromClientY(clientY) {
-    const rect = pitchTrackArea.getBoundingClientRect();
-    const norm = Math.min(1, Math.max(0, (rect.bottom - clientY) / Math.max(1, rect.height)));
-    const speed = 0.5 + norm * 1.5;
-    updatePitchVisual(speed);
-    if (!pitchTimer) {
-      pitchTimer = setTimeout(() => {
-        pitchTimer = null;
-        const txt = parseFloat(pitchReadout.textContent);
-        if (!Number.isNaN(txt)) sendCmd({ cmd: 'SetPitch', speed: txt });
-      }, 40);
-    }
-  }
-
-  pitchTrackArea.addEventListener('pointerdown', (ev) => {
-    isDraggingPitch = true;
-    pitchTrackArea.setPointerCapture(ev.pointerId);
-    pitchFromClientY(ev.clientY);
-  });
-  pitchTrackArea.addEventListener('pointermove', (ev) => {
-    if (isDraggingPitch) pitchFromClientY(ev.clientY);
-  });
-  function finishPitchDrag(ev) {
-    if (!isDraggingPitch) return;
-    isDraggingPitch = false;
-    pitchFromClientY(ev.clientY);
-    const val = parseFloat(pitchReadout.textContent);
-    if (!Number.isNaN(val)) sendCmd({ cmd: 'SetPitch', speed: val });
-  }
-  pitchTrackArea.addEventListener('pointerup', finishPitchDrag);
-  pitchTrackArea.addEventListener('pointercancel', () => { isDraggingPitch = false; });
-  bindFastTap(pitchReadout, () => {
-    updatePitchVisual(1.0);
-    sendCmd({ cmd: 'SetPitch', speed: 1.0 });
-  });
-
-  function scheduleReconnect() {
-    if (reconnectTimer) return;
-    reconnectTimer = setTimeout(() => {
-      reconnectTimer = null;
-      connect();
-    }, 1200);
-  }
-
-  function connect() {
-    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
-      return;
-    }
-    const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
-    ws = new WebSocket(proto + location.host + '/ws');
-    ws.onopen = () => {
-      connDot.classList.add('online');
-      connDot.title = 'Connected';
-    };
-    ws.onmessage = (ev) => {
-      try {
-        const msg = JSON.parse(ev.data);
-        if (!msg || !msg.payload) return;
-        if (msg.type === 'StateUpdated') {
-          applyTheme(msg.payload.theme);
-          syncSoundCards(msg.payload.sounds);
-          applyPlaybackTick(msg.payload);
-        } else if (msg.type === 'SoundsListUpdated') {
-          applyTheme(msg.payload.theme);
-          syncSoundCards(msg.payload.sounds);
-        } else if (msg.type === 'PlaybackTick') {
-          applyPlaybackTick(msg.payload);
-        }
-      } catch (_) {}
-    };
-    ws.onclose = () => {
-      connDot.classList.remove('online');
-      connDot.title = 'Reconnecting...';
-      scheduleReconnect();
-    };
-    ws.onerror = () => {
-      try { ws.close(); } catch (_) {}
-    };
-  }
-
-  document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible') connect();
-  });
-  window.addEventListener('pageshow', connect);
-  window.addEventListener('online', connect);
-
-  connect();
-})();
-</script>
-</body>
-</html>
-"##;
+const MOBILE_WEB_HTML: &str = include_str!("remote_ui.html");
 
 #[cfg(test)]
 mod tests {
@@ -2106,7 +1839,7 @@ mod tests {
         let cfg = AppConfig::default();
         assert!(cfg.allow_overlap);
         let engine = AudioEngine::new(&cfg.audio);
-        let shared = SyncShared::new(&cfg, engine);
+        let shared = Arc::new(SyncShared::new(&cfg, engine));
         assert!(shared.audio.allow_overlap());
 
         handle_ws_command(&shared, r#"{"cmd":"ToggleOverlap"}"#);
@@ -2173,5 +1906,168 @@ mod tests {
         let (ctype, served_bytes) = encoded.expect("gif thumbnail encoded");
         assert_eq!(ctype, "image/gif");
         assert_eq!(served_bytes.as_ref(), gif_bytes.as_slice());
+    }
+
+    #[test]
+    fn dj_remote_commands_deserialize_all_variants() {
+        let cmds = [
+            r#"{"cmd":"dj_load_track","deck":"A","sound_id":"s1"}"#,
+            r#"{"cmd":"dj_play_pause","deck":"A"}"#,
+            r#"{"cmd":"dj_stop","deck":"B"}"#,
+            r#"{"cmd":"dj_delay_play","deck":"A"}"#,
+            r#"{"cmd":"dj_cue","deck":"A"}"#,
+            r#"{"cmd":"dj_cue","deck":"B","set":true}"#,
+            r#"{"cmd":"dj_loop_toggle","deck":"A"}"#,
+            r#"{"cmd":"dj_seek","deck":"B","position_sec":12.5}"#,
+            r#"{"cmd":"dj_set_pitch","deck":"A","pitch":1.08}"#,
+            r#"{"cmd":"dj_nudge","deck":"A","dir":-1}"#,
+            r#"{"cmd":"dj_sync","deck":"A"}"#,
+            r#"{"cmd":"dj_bpm_half","deck":"B"}"#,
+            r#"{"cmd":"dj_bpm_double","deck":"B"}"#,
+            r#"{"cmd":"dj_bpm_tap","deck":"A"}"#,
+            r#"{"cmd":"dj_key_lock","deck":"A"}"#,
+            r#"{"cmd":"dj_pfl_cue","deck":"B"}"#,
+            r#"{"cmd":"dj_echo_out","deck":"A"}"#,
+            r#"{"cmd":"dj_hot_cue","deck":"A","slot":2,"action":"trigger"}"#,
+            r#"{"cmd":"dj_hot_cue","deck":"A","slot":2,"action":"clear"}"#,
+            r#"{"cmd":"dj_loop_roll","deck":"B","beats":0.5}"#,
+            r#"{"cmd":"dj_loop_roll","deck":"B","beats":null}"#,
+            r#"{"cmd":"dj_set_eq","deck":"A","band":"high","db":-12.0}"#,
+            r#"{"cmd":"dj_toggle_kill","deck":"B","band":"low"}"#,
+            r#"{"cmd":"dj_set_filter","deck":"A","value":-0.65}"#,
+            r#"{"cmd":"dj_set_volume","deck":"B","volume":1.2}"#,
+            r#"{"cmd":"dj_set_crossfader","value":0.35}"#,
+            r#"{"cmd":"dj_set_mode","mode":"dj"}"#,
+        ];
+        for raw in cmds {
+            let parsed = parse_ws_command(raw).unwrap_or_else(|e| panic!("failed {raw}: {e}"));
+            assert!(matches!(parsed, RemoteCommand::DjLoadTrack { .. } | RemoteCommand::DjPlayPause { .. } | RemoteCommand::DjStop { .. } | RemoteCommand::DjDelayPlay { .. } | RemoteCommand::DjCue { .. } | RemoteCommand::DjLoopToggle { .. } | RemoteCommand::DjSeek { .. } | RemoteCommand::DjSetPitch { .. } | RemoteCommand::DjNudge { .. } | RemoteCommand::DjSync { .. } | RemoteCommand::DjBpmHalf { .. } | RemoteCommand::DjBpmDouble { .. } | RemoteCommand::DjBpmTap { .. } | RemoteCommand::DjKeyLock { .. } | RemoteCommand::DjPflCue { .. } | RemoteCommand::DjEchoOut { .. } | RemoteCommand::DjHotCue { .. } | RemoteCommand::DjLoopRoll { .. } | RemoteCommand::DjSetEq { .. } | RemoteCommand::DjToggleKill { .. } | RemoteCommand::DjSetFilter { .. } | RemoteCommand::DjSetVolume { .. } | RemoteCommand::DjSetCrossfader { .. } | RemoteCommand::DjSetMode { .. }));
+        }
+    }
+
+    #[test]
+    fn dj_state_and_waveform_events_serialize_compact_payloads() {
+        let cfg = AppConfig::default();
+        let engine = AudioEngine::new(&cfg.audio);
+        let shared = Arc::new(SyncShared::new(&cfg, engine));
+        let state_ev = SyncEvent::DjState(shared.build_dj_state());
+        let state_json = serde_json::to_string(&state_ev).unwrap();
+        assert!(state_json.contains(r#""type":"DjState""#));
+        assert!(state_json.contains(r#""deck_a""#));
+        assert!(state_json.contains(r#""deck_b""#));
+        assert!(state_json.contains(r#""crossfader":0.0"#));
+
+        let wf_ev = SyncEvent::DjWaveform(DjWaveformPayload {
+            deck: "A".to_string(),
+            track_id: "track-1".to_string(),
+            peaks: vec![0.123; DJ_REMOTE_WAVEFORM_BARS],
+        });
+        let wf_json = serde_json::to_string(&wf_ev).unwrap();
+        assert!(wf_json.contains(r#""type":"DjWaveform""#));
+        assert!(wf_json.contains(r#""track_id":"track-1""#));
+    }
+
+    #[test]
+    fn dj_remote_commands_mutate_audio_decks_and_notify_desktop() {
+        let mut cfg = AppConfig::default();
+        let mut s1 = SoundItem::new("Track 1", PathBuf::from("t1.wav"), None, 1.0);
+        s1.bpm = Some(128.0);
+        s1.duration_secs = 60.0;
+        let sound_id = s1.id.clone();
+        cfg.sounds.push(s1.clone());
+
+        let engine = AudioEngine::new(&cfg.audio);
+        let active = Arc::new(crate::audio::ActiveSoundData {
+            id: sound_id.clone(),
+            title: s1.title.clone(),
+            samples: Arc::new(vec![0.25; 96_000]),
+            frame_count: 48_000,
+            trim_start_frame: 0,
+            trim_end_frame: 48_000,
+            volume_trim: 1.0,
+        });
+        // Preload Deck A directly into engine backend for deterministic offline testing.
+        let shared = Arc::new(SyncShared::new(&cfg, engine));
+        shared.audio.deck_set_base_bpm(DeckId::A, Some(128.0));
+        shared.audio.stop(); // no-op safety check
+
+        // Mutate mixer & deck controls via WebSocket commands.
+        handle_ws_command(&shared, r#"{"cmd":"dj_set_eq","deck":"A","band":"high","db":-10.5}"#);
+        handle_ws_command(&shared, r#"{"cmd":"dj_toggle_kill","deck":"A","band":"low"}"#);
+        handle_ws_command(&shared, r#"{"cmd":"dj_set_filter","deck":"A","value":0.45}"#);
+        handle_ws_command(&shared, r#"{"cmd":"dj_set_volume","deck":"A","volume":1.25}"#);
+        handle_ws_command(&shared, r#"{"cmd":"dj_set_pitch","deck":"A","pitch":1.10}"#);
+        handle_ws_command(&shared, r#"{"cmd":"dj_nudge","deck":"A","dir":1}"#);
+        handle_ws_command(&shared, r#"{"cmd":"dj_key_lock","deck":"A"}"#);
+        handle_ws_command(&shared, r#"{"cmd":"dj_pfl_cue","deck":"A"}"#);
+        handle_ws_command(&shared, r#"{"cmd":"dj_echo_out","deck":"A"}"#);
+        handle_ws_command(&shared, r#"{"cmd":"dj_set_crossfader","value":-0.75}"#);
+
+        let snap = shared.audio.deck_snapshot(DeckId::A);
+        assert!((snap.eq_high_db - (-10.5)).abs() < 1e-4);
+        assert!(snap.kill_low);
+        assert!((snap.filter - 0.45).abs() < 1e-4);
+        assert!((snap.gain - 1.25).abs() < 1e-4);
+        assert!((snap.pitch - 1.10).abs() < 1e-4);
+        assert!((snap.nudge_multiplier - DECK_NUDGE_UP_MULTIPLIER).abs() < 1e-4);
+        assert!(snap.key_lock);
+        assert!(snap.pfl_cue);
+        assert!(snap.echo_out);
+        assert!((shared.audio.crossfader() - (-0.75)).abs() < 1e-4);
+
+        handle_ws_command(&shared, r#"{"cmd":"dj_nudge","deck":"A","dir":0}"#);
+        assert!((shared.audio.deck_snapshot(DeckId::A).nudge_multiplier - 1.0).abs() < 1e-4);
+
+        handle_ws_command(&shared, r#"{"cmd":"dj_bpm_half","deck":"A"}"#);
+        assert_eq!(shared.audio.deck_snapshot(DeckId::A).base_bpm, Some(64.0));
+        handle_ws_command(&shared, r#"{"cmd":"dj_bpm_double","deck":"A"}"#);
+        assert_eq!(shared.audio.deck_snapshot(DeckId::A).base_bpm, Some(128.0));
+
+        // Simulate loaded sound on Deck A using a minimal valid 48 kHz stereo PCM WAV and test Hot Cue + Delay Play.
+        let temp_wav = std::env::temp_dir().join(format!("wawefx_dj_{}.wav", uuid::Uuid::new_v4()));
+        {
+            let frames = 48_000u32;
+            let data_bytes = frames * 4;
+            let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+            wav.extend_from_slice(b"RIFF");
+            wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+            wav.extend_from_slice(b"WAVE");
+            wav.extend_from_slice(b"fmt ");
+            wav.extend_from_slice(&16u32.to_le_bytes());
+            wav.extend_from_slice(&1u16.to_le_bytes());
+            wav.extend_from_slice(&2u16.to_le_bytes());
+            wav.extend_from_slice(&48_000u32.to_le_bytes());
+            wav.extend_from_slice(&(48_000u32 * 4).to_le_bytes());
+            wav.extend_from_slice(&4u16.to_le_bytes());
+            wav.extend_from_slice(&16u16.to_le_bytes());
+            wav.extend_from_slice(b"data");
+            wav.extend_from_slice(&data_bytes.to_le_bytes());
+            for _ in 0..frames {
+                wav.extend_from_slice(&1000i16.to_le_bytes());
+                wav.extend_from_slice(&1000i16.to_le_bytes());
+            }
+            std::fs::write(&temp_wav, &wav).unwrap();
+        }
+        shared.sounds.write().unwrap()[0].audio_path = temp_wav.clone();
+        let load_cmd = format!(r#"{{"cmd":"dj_load_track","deck":"A","sound_id":"{sound_id}"}}"#);
+        handle_ws_command(&shared, &load_cmd);
+        let _ = std::fs::remove_file(&temp_wav);
+        drop(active);
+
+        handle_ws_command(&shared, r#"{"cmd":"dj_seek","deck":"A","position_sec":0.5}"#);
+        handle_ws_command(&shared, r#"{"cmd":"dj_hot_cue","deck":"A","slot":0,"action":"trigger"}"#);
+        assert!(shared.sounds.read().unwrap()[0].hot_cues[0].is_some());
+
+        handle_ws_command(&shared, r#"{"cmd":"dj_delay_play","deck":"A"}"#);
+        assert!(shared.audio.deck_delay_countdown_secs(DeckId::A).is_some());
+        handle_ws_command(&shared, r#"{"cmd":"dj_delay_play","deck":"A"}"#);
+        assert!(shared.audio.deck_delay_countdown_secs(DeckId::A).is_none());
+
+        handle_ws_command(&shared, r#"{"cmd":"dj_hot_cue","deck":"A","slot":0,"action":"clear"}"#);
+        assert!(shared.sounds.read().unwrap()[0].hot_cues[0].is_none());
+
+        let notices = shared.desktop_notices.lock().unwrap();
+        assert!(notices.iter().any(|n| matches!(n, DesktopSyncNotice::SetHotCue { slot: 0, .. })));
+        assert!(notices.iter().any(|n| matches!(n, DesktopSyncNotice::ClearHotCue { slot: 0, .. })));
     }
 }

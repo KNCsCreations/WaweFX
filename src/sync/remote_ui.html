@@ -1,0 +1,2136 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+<title>WaweFX Remote</title>
+<style>
+  :root {
+    --bg-main: #181B22;
+    --bg-toolbar: #20242E;
+    --toolbar-divider: #0F1117;
+    --icon-primary: #CBD5E1;
+    --icon-secondary: #94A3B8;
+    --gauge-track: #64748B;
+    --accent: #38BDF8;
+    --accent-fg: #0F172A;
+    --accent-b: #F59E42;
+    --accent-b-fg: #1E150A;
+    --pad-bg: #242936;
+    --pad-hover: #2E3445;
+    --pad-text: #F1F5F9;
+    --hc-0: #EF4444;
+    --hc-1: #38BDF8;
+    --hc-2: #34D399;
+    --hc-3: #FBBF24;
+  }
+  * {
+    box-sizing: border-box;
+    -webkit-tap-highlight-color: transparent;
+    -webkit-touch-callout: none;
+    -webkit-user-select: none;
+    user-select: none;
+  }
+  html, body {
+    margin: 0;
+    padding: 0;
+    height: 100%;
+    font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: var(--bg-main);
+    color: var(--pad-text);
+    overflow: hidden;
+    touch-action: manipulation;
+  }
+  button {
+    font-family: inherit;
+    color: inherit;
+    touch-action: manipulation;
+    cursor: pointer;
+  }
+  .touch-ctrl {
+    touch-action: none !important;
+    user-select: none !important;
+    -webkit-user-select: none !important;
+  }
+  .app-shell {
+    display: flex;
+    flex-direction: column;
+    height: 100dvh;
+    width: 100%;
+    overflow: hidden;
+  }
+
+  /* ---- Global Top Header / Toolbar ---- */
+  .toolbar {
+    background: var(--bg-toolbar);
+    border-bottom: 2px solid var(--toolbar-divider);
+    padding: max(6px, env(safe-area-inset-top)) 10px 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+  .toolbar-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: nowrap;
+  }
+  .btn-group {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+  .mode-switch {
+    display: inline-flex;
+    align-items: center;
+    background: rgba(0, 0, 0, 0.25);
+    border: 1px solid rgba(148, 163, 184, 0.22);
+    border-radius: 999px;
+    padding: 2px;
+    gap: 2px;
+    flex-shrink: 0;
+  }
+  .mode-btn {
+    height: 26px;
+    padding: 0 10px;
+    border-radius: 999px;
+    border: none;
+    background: transparent;
+    color: var(--icon-secondary);
+    font-size: 0.72rem;
+    font-weight: 700;
+    transition: background 0.14s ease, color 0.14s ease;
+  }
+  .mode-btn.active {
+    background: var(--accent);
+    color: var(--accent-fg);
+  }
+  .circle-btn {
+    width: 32px;
+    height: 32px;
+    border-radius: 50%;
+    border: none;
+    background: var(--icon-primary);
+    color: var(--bg-toolbar);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    transition: transform 0.08s ease;
+    flex-shrink: 0;
+  }
+  .circle-btn:active, .icon-btn:active { transform: scale(0.92); }
+  .circle-btn.playing { background: var(--accent); color: var(--accent-fg); }
+  .icon-btn {
+    height: 32px;
+    min-width: 32px;
+    padding: 0 6px;
+    border-radius: 9px;
+    border: none;
+    background: transparent;
+    color: var(--icon-secondary);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    position: relative;
+  }
+  .icon-btn.toggle-on {
+    background: color-mix(in srgb, var(--accent) 22%, transparent);
+    color: var(--icon-primary);
+  }
+  .icon-btn.toggle-muted { opacity: 0.45; }
+  .icon-btn.toggle-muted::after {
+    content: "";
+    position: absolute;
+    width: 22px;
+    height: 2.3px;
+    background: var(--accent);
+    transform: rotate(-40deg);
+    border-radius: 2px;
+  }
+  .pill-toggle {
+    height: 28px;
+    padding: 0 9px;
+    border-radius: 999px;
+    border: 1px solid rgba(148, 163, 184, 0.35);
+    background: rgba(148, 163, 184, 0.14);
+    color: var(--pad-text);
+    font-size: 0.7rem;
+    font-weight: 700;
+    white-space: nowrap;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .pill-toggle.active {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: var(--accent-fg);
+  }
+  .conn-dot {
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    background: #9ca3af;
+    display: inline-block;
+    flex-shrink: 0;
+  }
+  .conn-dot.online { background: #10b981; box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.22); }
+  .seek-row {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+  }
+  .seek-wrap { flex: 1; display: flex; align-items: center; }
+  .seek-slider {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 100%;
+    height: 5px;
+    border-radius: 999px;
+    background: var(--gauge-track);
+    outline: none;
+    touch-action: none;
+  }
+  .seek-slider::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    background: var(--accent);
+    border: none;
+  }
+  .time-label {
+    font-size: 0.72rem;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  /* ---- Soundboard View ---- */
+  .sb-workspace {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: row;
+  }
+  .grid-pane {
+    flex: 1;
+    min-width: 0;
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+    padding: 12px;
+    touch-action: pan-y;
+  }
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(116px, 1fr));
+    gap: 10px;
+  }
+  .pad-card {
+    background: var(--pad-bg);
+    border: 2px solid rgba(0,0,0,0.14);
+    border-radius: 11px;
+    overflow: hidden;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    color: var(--pad-text);
+    text-align: left;
+    position: relative;
+  }
+  .pad-card:active { transform: scale(0.96); background: var(--pad-hover); }
+  .pad-card.playing {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 34%, transparent);
+  }
+  .pad-card.dragging { opacity: 0.42; transform: scale(0.95); }
+  .pad-card.drop-target {
+    border-color: var(--accent);
+    background: var(--pad-hover);
+    transform: scale(1.03);
+  }
+  .drag-ghost {
+    position: fixed;
+    z-index: 9999;
+    pointer-events: none;
+    padding: 7px 12px;
+    border-radius: 8px;
+    background: var(--pad-hover);
+    color: var(--pad-text);
+    border: 2px solid var(--accent);
+    font-size: 0.82rem;
+    font-weight: 700;
+    transform: translate(-50%, -125%);
+    white-space: nowrap;
+  }
+  .pad-media {
+    width: 100%;
+    aspect-ratio: 1 / 1;
+    background: rgba(0,0,0,0.14);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    position: relative;
+    overflow: hidden;
+  }
+  .pad-media img { width: 100%; height: 100%; object-fit: cover; display: block; pointer-events: none; }
+  .badge {
+    position: absolute;
+    top: 6px;
+    right: 6px;
+    background: var(--accent);
+    color: var(--accent-fg);
+    font-size: 0.62rem;
+    font-weight: 800;
+    padding: 2px 6px;
+    border-radius: 4px;
+  }
+  .pad-meta { padding: 7px 8px 8px; display: flex; flex-direction: column; gap: 2px; }
+  .pad-title { font-size: 0.8rem; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .pad-dur { font-size: 0.68rem; opacity: 0.78; }
+  .pad-prog { height: 3px; background: rgba(0,0,0,0.22); width: 100%; }
+  .pad-prog-fill { height: 100%; background: var(--accent); width: 0%; }
+
+  .pitch-rail {
+    width: 52px;
+    flex-shrink: 0;
+    border-left: 1px solid rgba(0,0,0,0.15);
+    padding: 12px 4px max(12px, env(safe-area-inset-bottom));
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .pitch-caption { font-size: 0.65rem; font-weight: 800; opacity: 0.78; }
+  .pitch-track-area {
+    flex: 1;
+    width: 38px;
+    min-height: 110px;
+    position: relative;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    touch-action: none;
+  }
+  .pitch-track { width: 4px; height: 100%; border-radius: 999px; background: var(--gauge-track); position: relative; }
+  .pitch-tick {
+    position: absolute; left: 50%; width: 16px; height: 2px;
+    background: var(--gauge-track); opacity: 0.75; transform: translate(-50%, 50%); bottom: 33.333%;
+  }
+  .pitch-thumb {
+    position: absolute; left: 50%; width: 18px; height: 18px; border-radius: 50%;
+    background: var(--accent); transform: translate(-50%, 50%); pointer-events: none;
+  }
+  .pitch-readout {
+    border: none;
+    background: rgba(0,0,0,0.2);
+    color: var(--pad-text);
+    border-radius: 6px;
+    padding: 4px 5px;
+    font-size: 0.7rem;
+    font-weight: 800;
+    font-variant-numeric: tabular-nums;
+  }
+  .empty { text-align: center; padding: 38px 14px; font-size: 0.88rem; opacity: 0.78; }
+
+  /* ---- DJ Mode Workspace ---- */
+  .dj-shell {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    padding: 8px 8px max(6px, env(safe-area-inset-bottom));
+    gap: 8px;
+    overflow: hidden;
+  }
+  .dj-phone-tabs {
+    display: none;
+    gap: 5px;
+    flex-shrink: 0;
+  }
+  .dj-tab-btn {
+    flex: 1;
+    height: 34px;
+    border-radius: 8px;
+    border: 1px solid rgba(148, 163, 184, 0.25);
+    background: var(--pad-bg);
+    color: var(--icon-secondary);
+    font-size: 0.78rem;
+    font-weight: 800;
+  }
+  .dj-tab-btn.active {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: var(--accent-fg);
+  }
+  .dj-console {
+    flex: 1;
+    min-height: 0;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(244px, 316px) minmax(0, 1fr);
+    gap: 8px;
+  }
+  .dj-card {
+    background: var(--pad-bg);
+    border: 1px solid var(--toolbar-divider);
+    border-radius: 11px;
+    padding: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-width: 0;
+    min-height: 0;
+    --deck-accent: var(--accent);
+    --deck-fg: var(--accent-fg);
+  }
+  .dj-card[data-deck="B"] {
+    --deck-accent: var(--accent-b);
+    --deck-fg: var(--accent-b-fg);
+  }
+  .dj-card.playing {
+    border-color: var(--deck-accent);
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--deck-accent) 45%, transparent);
+  }
+  .deck-head {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+  }
+  .deck-badge {
+    background: var(--deck-accent);
+    color: var(--deck-fg);
+    font-size: 0.66rem;
+    font-weight: 900;
+    letter-spacing: 0.04em;
+    padding: 3px 7px;
+    border-radius: 6px;
+    flex-shrink: 0;
+  }
+  .deck-title {
+    flex: 1;
+    min-width: 0;
+    font-size: 0.82rem;
+    font-weight: 700;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .deck-title.empty-title { opacity: 0.55; font-weight: 500; }
+  .deck-time {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 0.7rem;
+    opacity: 0.86;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  .bpm-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 4px;
+    flex-wrap: nowrap;
+  }
+  .bpm-readout {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 0.74rem;
+    font-weight: 800;
+    white-space: nowrap;
+    margin-right: 2px;
+  }
+  .mini-group { display: flex; align-items: center; gap: 3px; }
+  .mini-btn {
+    height: 24px;
+    min-width: 26px;
+    padding: 0 6px;
+    border-radius: 6px;
+    border: 1px solid rgba(148, 163, 184, 0.24);
+    background: var(--bg-toolbar);
+    color: var(--pad-text);
+    font-size: 0.68rem;
+    font-weight: 800;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .mini-btn:active { transform: scale(0.93); }
+  .mini-btn.active {
+    background: var(--deck-accent);
+    border-color: var(--deck-accent);
+    color: var(--deck-fg);
+  }
+  .mini-btn.amber {
+    background: #F59E0B;
+    border-color: #FDE047;
+    color: #1F1605;
+  }
+
+  .deck-body {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    gap: 8px;
+  }
+  .deck-main {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .wf-wrap {
+    flex: 1;
+    min-height: 58px;
+    border-radius: 8px;
+    background: color-mix(in srgb, var(--bg-toolbar) 82%, #000);
+    position: relative;
+    overflow: hidden;
+    border: 1px solid rgba(148, 163, 184, 0.14);
+  }
+  .wf-canvas {
+    width: 100%;
+    height: 100%;
+    display: block;
+  }
+
+  .perf-row {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .perf-lbl {
+    width: 30px;
+    font-size: 0.62rem;
+    font-weight: 800;
+    opacity: 0.68;
+    flex-shrink: 0;
+  }
+  .perf-grid {
+    flex: 1;
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 4px;
+  }
+  .hc-btn {
+    height: 28px;
+    border-radius: 6px;
+    border: 1px solid rgba(148, 163, 184, 0.28);
+    background: var(--bg-toolbar);
+    color: var(--pad-text);
+    font-size: 0.67rem;
+    font-weight: 800;
+    padding: 0 3px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .hc-btn[data-slot="0"] { --hc-col: var(--hc-0); }
+  .hc-btn[data-slot="1"] { --hc-col: var(--hc-1); }
+  .hc-btn[data-slot="2"] { --hc-col: var(--hc-2); }
+  .hc-btn[data-slot="3"] { --hc-col: var(--hc-3); }
+  .hc-btn.empty-hc { border-color: color-mix(in srgb, var(--hc-col) 50%, transparent); color: var(--hc-col); }
+  .hc-btn.set-hc { background: var(--hc-col); border-color: var(--hc-col); color: #0B111A; }
+  .hc-clear-toggle {
+    width: 24px;
+    height: 28px;
+    border-radius: 6px;
+    border: 1px solid rgba(148, 163, 184, 0.25);
+    background: var(--bg-toolbar);
+    color: var(--icon-secondary);
+    font-size: 0.78rem;
+    font-weight: 900;
+    flex-shrink: 0;
+  }
+  .hc-clear-toggle.active {
+    background: #EF4444;
+    border-color: #FCA5A5;
+    color: #fff;
+  }
+
+  .roll-btn {
+    height: 27px;
+    border-radius: 6px;
+    border: 1px solid rgba(148, 163, 184, 0.22);
+    background: var(--bg-toolbar);
+    color: var(--pad-text);
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 0.7rem;
+    font-weight: 800;
+  }
+  .roll-btn.active {
+    background: var(--deck-accent);
+    border-color: var(--deck-accent);
+    color: var(--deck-fg);
+  }
+
+  .transport-row {
+    display: grid;
+    grid-template-columns: 1.15fr 1.15fr 0.9fr 0.85fr;
+    gap: 5px;
+    flex-shrink: 0;
+  }
+  .tr-btn {
+    height: 34px;
+    border-radius: 7px;
+    border: 1px solid rgba(148, 163, 184, 0.24);
+    background: var(--bg-toolbar);
+    color: var(--pad-text);
+    font-size: 0.72rem;
+    font-weight: 800;
+    padding: 0 4px;
+    white-space: nowrap;
+  }
+  .tr-btn:active { transform: scale(0.94); }
+  .tr-btn.active {
+    background: var(--deck-accent);
+    border-color: var(--deck-accent);
+    color: var(--deck-fg);
+  }
+  .tr-btn.countdown {
+    background: #F59E0B;
+    border-color: #FDE047;
+    color: #1F1605;
+  }
+
+  .deck-pitch-col {
+    width: 54px;
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 4px;
+  }
+  .v-fader-wrap {
+    flex: 1;
+    width: 100%;
+    min-height: 70px;
+    position: relative;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .v-fader-track {
+    width: 6px;
+    height: 100%;
+    border-radius: 999px;
+    background: var(--gauge-track);
+    position: relative;
+  }
+  .v-fader-mid {
+    position: absolute; left: 50%; width: 16px; height: 2px;
+    background: rgba(255,255,255,0.45); transform: translate(-50%, 50%);
+  }
+  .v-fader-knob {
+    position: absolute; left: 50%; width: 26px; height: 14px; border-radius: 4px;
+    background: var(--deck-accent); border: 1px solid rgba(255,255,255,0.5);
+    transform: translate(-50%, 50%); pointer-events: none;
+    box-shadow: 0 1px 4px rgba(0,0,0,0.4);
+  }
+  .nudge-btn {
+    width: 100%;
+    height: 24px;
+    border-radius: 5px;
+    border: 1px solid rgba(148, 163, 184, 0.24);
+    background: var(--bg-toolbar);
+    color: var(--pad-text);
+    font-size: 0.65rem;
+    font-weight: 800;
+  }
+  .nudge-btn.held {
+    background: var(--deck-accent);
+    border-color: var(--deck-accent);
+    color: var(--deck-fg);
+  }
+
+  /* ---- Center Mixer ---- */
+  .mixer-card {
+    background: var(--pad-bg);
+    border: 1px solid var(--toolbar-divider);
+    border-radius: 11px;
+    padding: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-width: 0;
+    min-height: 0;
+  }
+  .mixer-strips {
+    flex: 1;
+    min-height: 0;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px;
+  }
+  .mixer-strip {
+    background: color-mix(in srgb, var(--bg-toolbar) 70%, transparent);
+    border: 1px solid rgba(148, 163, 184, 0.14);
+    border-radius: 8px;
+    padding: 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    min-width: 0;
+    min-height: 0;
+    --deck-accent: var(--accent);
+    --deck-fg: var(--accent-fg);
+  }
+  .mixer-strip[data-deck="B"] {
+    --deck-accent: var(--accent-b);
+    --deck-fg: var(--accent-b-fg);
+  }
+  .strip-top-btns {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 4px;
+  }
+  .pfl-btn.active {
+    background: var(--deck-accent);
+    border-color: var(--deck-accent);
+    color: var(--deck-fg);
+  }
+  .echo-btn.active {
+    background: #F59E0B;
+    border-color: #FDE047;
+    color: #1F1605;
+  }
+  .eq-row {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    height: 22px;
+  }
+  .eq-lbl {
+    width: 22px;
+    font-size: 0.6rem;
+    font-weight: 800;
+    opacity: 0.78;
+    flex-shrink: 0;
+  }
+  .bipolar-slider {
+    flex: 1;
+    height: 20px;
+    position: relative;
+    display: flex;
+    align-items: center;
+    min-width: 30px;
+  }
+  .bipolar-rail {
+    width: 100%;
+    height: 5px;
+    border-radius: 999px;
+    background: var(--gauge-track);
+    position: relative;
+    overflow: hidden;
+  }
+  .bipolar-fill {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    background: var(--deck-accent);
+  }
+  .bipolar-center {
+    position: absolute;
+    left: 50%;
+    top: 4px;
+    bottom: 4px;
+    width: 2px;
+    background: rgba(255,255,255,0.42);
+    transform: translateX(-50%);
+    pointer-events: none;
+  }
+  .bipolar-thumb {
+    position: absolute;
+    top: 50%;
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    background: #fff;
+    border: 2px solid var(--deck-accent);
+    transform: translate(-50%, -50%);
+    pointer-events: none;
+  }
+  .kill-btn {
+    width: 22px;
+    height: 20px;
+    border-radius: 5px;
+    border: 1px solid rgba(148, 163, 184, 0.25);
+    background: var(--bg-toolbar);
+    color: var(--pad-text);
+    font-size: 0.62rem;
+    font-weight: 900;
+    flex-shrink: 0;
+  }
+  .kill-btn.killed {
+    background: #EF4444;
+    border-color: #FCA5A5;
+    color: #fff;
+  }
+
+  .strip-fader-row {
+    flex: 1;
+    min-height: 64px;
+    display: flex;
+    align-items: stretch;
+    justify-content: center;
+    gap: 10px;
+    padding-top: 2px;
+  }
+  .meter-bar {
+    width: 10px;
+    display: flex;
+    flex-direction: column-reverse;
+    gap: 2px;
+    padding: 2px 0;
+  }
+  .meter-seg {
+    flex: 1;
+    border-radius: 2px;
+    background: rgba(148, 163, 184, 0.16);
+  }
+  .meter-seg.on-low { background: #10B981; }
+  .meter-seg.on-mid { background: #F59E0B; }
+  .meter-seg.on-high { background: #EF4444; }
+
+  .xfade-box {
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    padding: 4px 6px 2px;
+    border-radius: 8px;
+    background: color-mix(in srgb, var(--bg-toolbar) 72%, transparent);
+    border: 1px solid rgba(148, 163, 184, 0.14);
+  }
+  .xfade-labels {
+    display: flex;
+    justify-content: space-between;
+    font-size: 0.64rem;
+    font-weight: 800;
+    opacity: 0.85;
+  }
+  .xfade-slider {
+    height: 28px;
+    position: relative;
+    display: flex;
+    align-items: center;
+  }
+  .xfade-rail {
+    width: 100%;
+    height: 6px;
+    border-radius: 999px;
+    background: linear-gradient(90deg, var(--accent), var(--gauge-track) 50%, var(--accent-b));
+  }
+  .xfade-knob {
+    position: absolute;
+    top: 50%;
+    width: 24px;
+    height: 22px;
+    border-radius: 6px;
+    background: #F8FAFC;
+    border: 2px solid var(--bg-toolbar);
+    box-shadow: 0 2px 6px rgba(0,0,0,0.45);
+    transform: translate(-50%, -50%);
+    pointer-events: none;
+  }
+
+  /* ---- Bottom Jingle & Track Loader Dock ---- */
+  .dj-dock {
+    background: var(--pad-bg);
+    border: 1px solid var(--toolbar-divider);
+    border-radius: 11px;
+    padding: 6px 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+  .dj-dock.collapsed .dock-scroll { display: none; }
+  .dock-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 0.68rem;
+    font-weight: 800;
+    letter-spacing: 0.04em;
+    opacity: 0.85;
+  }
+  .dock-scroll {
+    display: flex;
+    gap: 8px;
+    overflow-x: auto;
+    overflow-y: hidden;
+    -webkit-overflow-scrolling: touch;
+    touch-action: pan-x;
+    padding-bottom: 2px;
+  }
+  .dock-item {
+    min-width: 136px;
+    max-width: 160px;
+    background: var(--bg-toolbar);
+    border: 1px solid rgba(148, 163, 184, 0.18);
+    border-radius: 8px;
+    padding: 6px 7px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    flex-shrink: 0;
+  }
+  .dock-item.playing { border-color: var(--accent); }
+  .dock-item-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    cursor: pointer;
+  }
+  .dock-item-title {
+    font-size: 0.74rem;
+    font-weight: 700;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .dock-item-dur {
+    font-size: 0.64rem;
+    opacity: 0.68;
+    flex-shrink: 0;
+  }
+  .dock-load-btns {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 4px;
+  }
+  .load-badge {
+    height: 22px;
+    border-radius: 5px;
+    border: none;
+    font-size: 0.66rem;
+    font-weight: 900;
+  }
+  .load-badge.load-a { background: color-mix(in srgb, var(--accent) 26%, var(--pad-bg)); color: var(--accent); border: 1px solid color-mix(in srgb, var(--accent) 60%, transparent); }
+  .load-badge.load-b { background: color-mix(in srgb, var(--accent-b) 26%, var(--pad-bg)); color: var(--accent-b); border: 1px solid color-mix(in srgb, var(--accent-b) 60%, transparent); }
+  .load-badge.loaded { background: var(--accent); color: var(--accent-fg); }
+  .load-badge.load-b.loaded { background: var(--accent-b); color: var(--accent-b-fg); }
+
+  /* Sticky phone crossfader (shown < 768px) */
+  .phone-sticky-xfade {
+    display: none;
+    background: var(--pad-bg);
+    border: 1px solid var(--toolbar-divider);
+    border-radius: 10px;
+    padding: 6px 10px;
+    flex-shrink: 0;
+  }
+
+  /* ---- Phone / Portrait (< 768px) Responsive Tab Layout ---- */
+  @media (max-width: 767px) {
+    .dj-phone-tabs { display: flex; }
+    .dj-console {
+      display: block;
+      position: relative;
+    }
+    .dj-console > .dj-card,
+    .dj-console > .mixer-card {
+      display: none;
+      height: 100%;
+    }
+    .dj-shell[data-phone-tab="a"] .dj-card[data-deck="A"],
+    .dj-shell[data-phone-tab="mixer"] .mixer-card,
+    .dj-shell[data-phone-tab="b"] .dj-card[data-deck="B"] {
+      display: flex;
+    }
+    .mixer-card .xfade-box { display: none; }
+    .dj-dock { display: none; flex: 1; min-height: 0; }
+    .dj-shell[data-phone-tab="jingles"] .dj-console { display: none; }
+    .dj-shell[data-phone-tab="jingles"] .dj-dock { display: flex; }
+    .dj-shell[data-phone-tab="jingles"] .dock-scroll {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      overflow-y: auto;
+      overflow-x: hidden;
+      touch-action: pan-y;
+    }
+    .dj-shell[data-phone-tab="jingles"] .dock-item { max-width: none; min-width: 0; }
+    .phone-sticky-xfade { display: block; }
+  }
+</style>
+</head>
+<body>
+<div class="app-shell">
+  <header class="toolbar">
+    <div class="toolbar-top">
+      <div class="btn-group">
+        <div class="mode-switch" role="tablist" aria-label="Controller Mode">
+          <button id="modeBtnSoundboard" class="mode-btn active" type="button">Soundboard</button>
+          <button id="modeBtnDj" class="mode-btn" type="button">DJ Mode</button>
+        </div>
+        <button id="playBtn" class="circle-btn sb-only" type="button" aria-label="Play Selected">
+          <svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor"><polygon points="4,2 14,8 4,14"/></svg>
+        </button>
+        <button id="stopBtn" class="circle-btn sb-only" type="button" aria-label="Stop Playback">
+          <svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor"><rect x="3" y="3" width="10" height="10" rx="1.5"/></svg>
+        </button>
+        <button id="overlapBtn" class="pill-toggle active sb-only" type="button">Overlap: ON</button>
+      </div>
+      <div class="btn-group">
+        <button id="micBtn" class="icon-btn" type="button" aria-label="Toggle Mic">
+          <svg width="17" height="20" viewBox="0 0 20 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <rect x="6.5" y="2" width="7" height="12" rx="3.5" fill="currentColor" stroke="none"/>
+            <path d="M3.5 11.5a6.5 6.5 0 0 0 13 0"/>
+            <line x1="10" y1="18" x2="10" y2="22"/>
+            <line x1="5" y1="22" x2="15" y2="22"/>
+          </svg>
+        </button>
+        <button id="hpBtn" class="icon-btn" type="button" aria-label="Toggle Headphones">
+          <svg width="20" height="18" viewBox="0 0 24 22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <polygon points="2,8 6,8 12,3 12,19 6,14 2,14" fill="currentColor" stroke="none"/>
+            <path d="M15.5 7.5a5 5 0 0 1 0 7"/>
+            <path d="M18.5 4.8a8.5 8.5 0 0 1 0 12.4"/>
+          </svg>
+        </button>
+        <span id="connDot" class="conn-dot" title="Disconnected"></span>
+      </div>
+    </div>
+    <div id="sbSeekRow" class="seek-row">
+      <div class="seek-wrap">
+        <input id="seekSlider" class="seek-slider" type="range" min="0" max="1000" value="0" aria-label="Playback Timeline" />
+      </div>
+      <span id="timeLabel" class="time-label">00:00 / 00:00</span>
+    </div>
+  </header>
+
+  <!-- Soundboard Workspace -->
+  <div id="soundboardShell" class="sb-workspace">
+    <main class="grid-pane">
+      <div id="soundGrid" class="grid"></div>
+      <div id="emptyState" class="empty" hidden>No sounds added on PC yet. Click + in WaweFX desktop to add sounds.</div>
+    </main>
+    <aside class="pitch-rail" aria-label="Pitch Control">
+      <span class="pitch-caption">PITCH</span>
+      <div id="pitchTrackArea" class="pitch-track-area">
+        <div class="pitch-track">
+          <div class="pitch-tick"></div>
+          <div id="pitchThumb" class="pitch-thumb" style="bottom: 33.333%;"></div>
+        </div>
+      </div>
+      <button id="pitchReadout" class="pitch-readout" type="button">1.00x</button>
+    </aside>
+  </div>
+
+  <!-- Touch-Optimized DJ Console -->
+  <div id="djShell" class="dj-shell" data-phone-tab="a" hidden>
+    <div class="dj-phone-tabs" role="tablist" aria-label="DJ View Tabs">
+      <button class="dj-tab-btn active" data-tab="a" type="button">Deck A</button>
+      <button class="dj-tab-btn" data-tab="mixer" type="button">Mixer</button>
+      <button class="dj-tab-btn" data-tab="b" type="button">Deck B</button>
+      <button class="dj-tab-btn" data-tab="jingles" type="button">Jingles</button>
+    </div>
+
+    <div class="dj-console">
+      <section id="deckACard" class="dj-card" data-deck="A"></section>
+
+      <section class="mixer-card" aria-label="DJ Mixer">
+        <div class="mixer-strips">
+          <div id="mixerStripA" class="mixer-strip" data-deck="A"></div>
+          <div id="mixerStripB" class="mixer-strip" data-deck="B"></div>
+        </div>
+        <div id="tabletXfadeBox" class="xfade-box">
+          <div class="xfade-labels"><span>DECK A</span><span>CROSSFADER</span><span>DECK B</span></div>
+          <div id="xfadeSlider" class="xfade-slider touch-ctrl">
+            <div class="xfade-rail"></div>
+            <div id="xfadeKnob" class="xfade-knob" style="left: 50%;"></div>
+          </div>
+        </div>
+      </section>
+
+      <section id="deckBCard" class="dj-card" data-deck="B"></section>
+    </div>
+
+    <div id="phoneStickyXfade" class="phone-sticky-xfade">
+      <div class="xfade-labels"><span>A</span><span>CROSSFADER (2x tap center)</span><span>B</span></div>
+      <div id="phoneXfadeSlider" class="xfade-slider touch-ctrl">
+        <div class="xfade-rail"></div>
+        <div id="phoneXfadeKnob" class="xfade-knob" style="left: 50%;"></div>
+      </div>
+    </div>
+
+    <section id="djDock" class="dj-dock">
+      <div class="dock-head">
+        <span>QUICK JINGLES &amp; DECK LOADER (TAP PAD TO PLAY &bull; A / B TO LOAD)</span>
+        <button id="dockCollapseBtn" class="mini-btn" type="button">Hide</button>
+      </div>
+      <div id="dockScroll" class="dock-scroll"></div>
+    </section>
+  </div>
+</div>
+
+<script>
+(() => {
+  const modeBtnSoundboard = document.getElementById('modeBtnSoundboard');
+  const modeBtnDj = document.getElementById('modeBtnDj');
+  const soundboardShell = document.getElementById('soundboardShell');
+  const sbSeekRow = document.getElementById('sbSeekRow');
+  const djShell = document.getElementById('djShell');
+  const playBtn = document.getElementById('playBtn');
+  const stopBtn = document.getElementById('stopBtn');
+  const overlapBtn = document.getElementById('overlapBtn');
+  const micBtn = document.getElementById('micBtn');
+  const hpBtn = document.getElementById('hpBtn');
+  const connDot = document.getElementById('connDot');
+  const seekSlider = document.getElementById('seekSlider');
+  const timeLabel = document.getElementById('timeLabel');
+  const grid = document.getElementById('soundGrid');
+  const emptyState = document.getElementById('emptyState');
+  const pitchTrackArea = document.getElementById('pitchTrackArea');
+  const pitchThumb = document.getElementById('pitchThumb');
+  const pitchReadout = document.getElementById('pitchReadout');
+  const dockScroll = document.getElementById('dockScroll');
+  const djDock = document.getElementById('djDock');
+  const dockCollapseBtn = document.getElementById('dockCollapseBtn');
+
+  let ws = null;
+  let reconnectTimer = null;
+  let isSeeking = false;
+  let isDraggingPitch = false;
+  let pitchTimer = null;
+  let currentSounds = [];
+  let selectedSoundId = null;
+  let lastGridSignature = '';
+  let lastDockSignature = '';
+  let uiMode = 'soundboard';
+  let userOverrodeMode = false;
+  let latestDjState = null;
+  const padMap = new Map();
+  const waveformCache = new Map();
+  const waveformFetching = new Set();
+  const hotCueClearMode = { A: false, B: false };
+  const activeDragGuards = new Map();
+
+  // iOS Safari double-tap zoom prevention outside interactive widgets
+  let lastGlobalTouchEnd = 0;
+  document.addEventListener('gesturestart', (e) => e.preventDefault(), { passive: false });
+  document.addEventListener('touchend', (e) => {
+    const now = Date.now();
+    if (now - lastGlobalTouchEnd <= 320) {
+      const tag = (e.target && e.target.tagName) ? e.target.tagName.toUpperCase() : '';
+      if (tag !== 'INPUT') e.preventDefault();
+    }
+    lastGlobalTouchEnd = now;
+  }, { passive: false });
+
+  function sendCmd(obj) {
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(obj));
+      return true;
+    }
+    return false;
+  }
+
+  function setDragGuard(key, active) {
+    if (active) activeDragGuards.set(key, Date.now() + 10000);
+    else activeDragGuards.set(key, Date.now() + 180);
+  }
+  function isDragGuarded(key) {
+    const until = activeDragGuards.get(key) || 0;
+    return Date.now() < until;
+  }
+
+  function setUiMode(mode, fromUser) {
+    const next = mode === 'dj' ? 'dj' : 'soundboard';
+    if (fromUser) userOverrodeMode = true;
+    uiMode = next;
+    const isDj = next === 'dj';
+    modeBtnSoundboard.classList.toggle('active', !isDj);
+    modeBtnDj.classList.toggle('active', isDj);
+    soundboardShell.hidden = isDj;
+    sbSeekRow.style.display = isDj ? 'none' : 'flex';
+    document.querySelectorAll('.sb-only').forEach((el) => { el.style.display = isDj ? 'none' : ''; });
+    djShell.hidden = !isDj;
+    if (isDj) {
+      renderDjView();
+      if (fromUser) sendCmd({ cmd: 'dj_set_mode', mode: 'dj' });
+    } else if (fromUser) {
+      sendCmd({ cmd: 'dj_set_mode', mode: 'soundboard' });
+    }
+  }
+  modeBtnSoundboard.addEventListener('click', () => setUiMode('soundboard', true));
+  modeBtnDj.addEventListener('click', () => setUiMode('dj', true));
+
+  document.querySelectorAll('.dj-tab-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const tab = btn.dataset.tab || 'a';
+      djShell.dataset.phoneTab = tab;
+      document.querySelectorAll('.dj-tab-btn').forEach((b) => b.classList.toggle('active', b === btn));
+      if (tab === 'a' || tab === 'b') drawDeckWaveform(tab.toUpperCase());
+    });
+  });
+
+  dockCollapseBtn.addEventListener('click', () => {
+    const collapsed = djDock.classList.toggle('collapsed');
+    dockCollapseBtn.textContent = collapsed ? 'Show' : 'Hide';
+  });
+
+  function bindFastTap(el, handler) {
+    let startX = 0, startY = 0, moved = false, lastTouchTs = 0;
+    el.addEventListener('touchstart', (ev) => {
+      if (ev.touches.length !== 1) return;
+      startX = ev.touches[0].clientX; startY = ev.touches[0].clientY; moved = false;
+    }, { passive: true });
+    el.addEventListener('touchmove', (ev) => {
+      if (ev.touches.length !== 1) return;
+      const dx = ev.touches[0].clientX - startX;
+      const dy = ev.touches[0].clientY - startY;
+      if (dx * dx + dy * dy > 100) moved = true;
+    }, { passive: true });
+    el.addEventListener('touchend', (ev) => {
+      if (moved) return;
+      ev.preventDefault();
+      lastTouchTs = Date.now();
+      handler();
+    }, { passive: false });
+    el.addEventListener('click', (ev) => {
+      if (Date.now() - lastTouchTs < 500) { ev.preventDefault(); return; }
+      handler();
+    });
+  }
+
+  // ---- Soundboard Drag-to-Reorder ----
+  let dragState = { active: false, srcId: null, srcCard: null, targetId: null, targetCard: null, ghostEl: null, justDraggedTs: 0 };
+  let mouseCand = null;
+  function clearDropTarget() {
+    if (dragState.targetCard) { dragState.targetCard.classList.remove('drop-target'); dragState.targetCard = null; }
+    dragState.targetId = null;
+  }
+  function updateDragHover(clientX, clientY) {
+    if (!dragState.active) return;
+    if (dragState.ghostEl) { dragState.ghostEl.style.left = clientX + 'px'; dragState.ghostEl.style.top = clientY + 'px'; }
+    const el = document.elementFromPoint(clientX, clientY);
+    const hitCard = el ? el.closest('.pad-card') : null;
+    if (hitCard && hitCard !== dragState.srcCard && hitCard.dataset.id) {
+      if (dragState.targetCard !== hitCard) {
+        clearDropTarget(); dragState.targetCard = hitCard; dragState.targetId = hitCard.dataset.id; hitCard.classList.add('drop-target');
+      }
+    } else { clearDropTarget(); }
+  }
+  function startReorderDrag(card, id, clientX, clientY) {
+    if (dragState.active) return;
+    dragState.active = true; dragState.srcId = id; dragState.srcCard = card; card.classList.add('dragging');
+    const titleNode = card.querySelector('.pad-title');
+    const ghost = document.createElement('div');
+    ghost.className = 'drag-ghost';
+    ghost.textContent = titleNode ? titleNode.textContent : 'Moving pad';
+    ghost.style.left = clientX + 'px'; ghost.style.top = clientY + 'px';
+    document.body.appendChild(ghost); dragState.ghostEl = ghost;
+  }
+  function cleanupReorderVisuals() {
+    if (dragState.srcCard) dragState.srcCard.classList.remove('dragging');
+    clearDropTarget();
+    if (dragState.ghostEl) { dragState.ghostEl.remove(); dragState.ghostEl = null; }
+    dragState.active = false; dragState.srcId = null; dragState.srcCard = null;
+  }
+  function commitReorder(fromIdx, toIdx) {
+    if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return;
+    if (fromIdx >= currentSounds.length || toIdx >= currentSounds.length) return;
+    const moved = currentSounds.splice(fromIdx, 1)[0];
+    currentSounds.splice(toIdx, 0, moved);
+    syncSoundCards(currentSounds);
+    if (!sendCmd({ type: 'reorder', from: fromIdx, to: toIdx })) {
+      fetch('/api/reorder', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ from: fromIdx, to: toIdx }) }).catch(() => {});
+    }
+  }
+  function finishReorderDrag() {
+    if (!dragState.active) return;
+    const srcId = dragState.srcId, targetId = dragState.targetId;
+    dragState.justDraggedTs = Date.now();
+    cleanupReorderVisuals();
+    if (srcId && targetId && srcId !== targetId) {
+      commitReorder(currentSounds.findIndex((s) => s.id === srcId), currentSounds.findIndex((s) => s.id === targetId));
+    }
+  }
+  function bindPadInteractions(el, id) {
+    let lastTouchTs = 0, startX = 0, startY = 0, moved = false, holdTimer = null;
+    function cancelHold() { if (holdTimer) { clearTimeout(holdTimer); holdTimer = null; } }
+    el.addEventListener('touchstart', (ev) => {
+      if (ev.touches.length !== 1) return;
+      startX = ev.touches[0].clientX; startY = ev.touches[0].clientY; moved = false;
+      cancelHold();
+      holdTimer = setTimeout(() => { holdTimer = null; if (!moved) startReorderDrag(el, id, startX, startY); }, 250);
+    }, { passive: true });
+    el.addEventListener('touchmove', (ev) => {
+      if (ev.touches.length !== 1) return;
+      const t = ev.touches[0];
+      if (dragState.active && dragState.srcCard === el) { ev.preventDefault(); updateDragHover(t.clientX, t.clientY); return; }
+      const dx = t.clientX - startX, dy = t.clientY - startY;
+      if (dx * dx + dy * dy > 100) { moved = true; cancelHold(); }
+    }, { passive: false });
+    el.addEventListener('touchend', (ev) => {
+      cancelHold(); lastTouchTs = Date.now();
+      if (dragState.active && dragState.srcCard === el) { ev.preventDefault(); finishReorderDrag(); return; }
+      if (moved) return;
+      ev.preventDefault(); sendCmd({ cmd: 'PlaySound', id });
+    }, { passive: false });
+    el.addEventListener('touchcancel', () => { cancelHold(); if (dragState.active && dragState.srcCard === el) cleanupReorderVisuals(); });
+    el.addEventListener('mousedown', (ev) => { if (ev.button === 0) mouseCand = { el, id, startX: ev.clientX, startY: ev.clientY }; });
+    el.addEventListener('click', (ev) => {
+      if (Date.now() - lastTouchTs < 500 || Date.now() - dragState.justDraggedTs < 350) { ev.preventDefault(); return; }
+      sendCmd({ cmd: 'PlaySound', id });
+    });
+  }
+  window.addEventListener('mousemove', (ev) => {
+    if (dragState.active) { updateDragHover(ev.clientX, ev.clientY); return; }
+    if (mouseCand) {
+      const dx = ev.clientX - mouseCand.startX, dy = ev.clientY - mouseCand.startY;
+      if (dx * dx + dy * dy > 64) { const c = mouseCand; mouseCand = null; startReorderDrag(c.el, c.id, ev.clientX, ev.clientY); }
+    }
+  });
+  window.addEventListener('mouseup', () => { mouseCand = null; if (dragState.active) finishReorderDrag(); });
+
+  function fmtTime(secs) {
+    const t = Math.max(0, Math.round(Number(secs || 0)));
+    return String(Math.floor(t / 60)).padStart(2, '0') + ':' + String(t % 60).padStart(2, '0');
+  }
+  function parseHex(hex) {
+    if (!hex || typeof hex !== 'string' || hex.length < 7 || hex[0] !== '#') return [56, 189, 248];
+    return [parseInt(hex.slice(1, 3), 16) || 0, parseInt(hex.slice(3, 5), 16) || 0, parseInt(hex.slice(5, 7), 16) || 0];
+  }
+  function computeContrastFg(hex) {
+    const [r, g, b] = parseHex(hex);
+    return (0.299 * r + 0.587 * g + 0.114 * b) > 175 ? '#2B2520' : '#ffffff';
+  }
+  function complementaryDeckBAccent(hex) {
+    const [r, , b] = parseHex(hex);
+    return b > r + 20 ? '#F59E42' : '#38BDF8';
+  }
+
+  let accentContrastFg = '#ffffff';
+  let currentAllowOverlap = true;
+  function updateOverlapVisual(allow) {
+    currentAllowOverlap = allow !== false;
+    overlapBtn.classList.toggle('active', currentAllowOverlap);
+    overlapBtn.textContent = currentAllowOverlap ? 'Overlap: ON' : 'Overlap: OFF';
+    overlapBtn.style.color = currentAllowOverlap ? accentContrastFg : '';
+  }
+
+  function applyTheme(t) {
+    if (!t) return;
+    const root = document.documentElement.style;
+    const bAccent = complementaryDeckBAccent(t.accent_color);
+    accentContrastFg = computeContrastFg(t.accent_color);
+    root.setProperty('--bg-main', t.bg_main);
+    root.setProperty('--bg-toolbar', t.bg_toolbar);
+    root.setProperty('--toolbar-divider', t.toolbar_divider);
+    root.setProperty('--icon-primary', t.icon_primary);
+    root.setProperty('--icon-secondary', t.icon_secondary);
+    root.setProperty('--gauge-track', t.gauge_and_track);
+    root.setProperty('--accent', t.accent_color);
+    root.setProperty('--accent-fg', accentContrastFg);
+    root.setProperty('--accent-b', bAccent);
+    root.setProperty('--accent-b-fg', computeContrastFg(bAccent));
+    root.setProperty('--pad-bg', t.pad_card_bg);
+    root.setProperty('--pad-hover', t.pad_card_hover);
+    root.setProperty('--pad-text', t.pad_text);
+    updateOverlapVisual(currentAllowOverlap);
+    if (uiMode === 'dj') { drawDeckWaveform('A'); drawDeckWaveform('B'); }
+  }
+
+  function updatePitchVisual(speed) {
+    const clamped = Math.min(2.0, Math.max(0.5, Number(speed || 1.0)));
+    pitchThumb.style.bottom = (((clamped - 0.5) / 1.5) * 100).toFixed(2) + '%';
+    pitchReadout.textContent = clamped.toFixed(2) + 'x';
+  }
+
+  let lastDur = 0;
+  function updateSeekVisual(tick) {
+    const dur = Number(tick.duration_secs || 0);
+    lastDur = dur;
+    const prog = tick.is_playing ? Math.min(1, Math.max(0, Number(tick.progress || 0))) : 0;
+    if (!isSeeking) {
+      seekSlider.value = String(Math.round(prog * 1000));
+      const pct = (prog * 100).toFixed(2) + '%';
+      seekSlider.style.background = `linear-gradient(to right, var(--accent) 0%, var(--accent) ${pct}, var(--gauge-track) ${pct}, var(--gauge-track) 100%)`;
+      timeLabel.textContent = fmtTime(dur * prog) + ' / ' + fmtTime(dur);
+    }
+  }
+
+  function waveSvg() {
+    return '<svg width="44" height="44" viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round">' +
+      '<line x1="10" y1="20" x2="10" y2="28"/><line x1="17" y1="14" x2="17" y2="34"/>' +
+      '<line x1="24" y1="9" x2="24" y2="39"/><line x1="31" y1="14" x2="31" y2="34"/><line x1="38" y1="20" x2="38" y2="28"/></svg>';
+  }
+
+  function createSoundCard(s) {
+    const btn = document.createElement('button');
+    btn.type = 'button'; btn.className = 'pad-card'; btn.dataset.id = s.id;
+    bindPadInteractions(btn, s.id);
+    const media = document.createElement('div'); media.className = 'pad-media';
+    if (s.thumbnail_url) {
+      const imgEl = document.createElement('img');
+      imgEl.src = s.thumbnail_url; imgEl.alt = s.title; imgEl.decoding = 'async';
+      imgEl.onerror = () => { media.innerHTML = waveSvg(); media.appendChild(badge); };
+      media.appendChild(imgEl);
+    } else { media.innerHTML = waveSvg(); }
+    const badge = document.createElement('span'); badge.className = 'badge'; badge.textContent = 'PLAYING'; badge.hidden = true;
+    media.appendChild(badge);
+    const meta = document.createElement('div'); meta.className = 'pad-meta';
+    const titleEl = document.createElement('div'); titleEl.className = 'pad-title'; titleEl.textContent = s.title;
+    const durEl = document.createElement('div'); durEl.className = 'pad-dur'; durEl.textContent = s.duration;
+    meta.appendChild(titleEl); meta.appendChild(durEl);
+    const prog = document.createElement('div'); prog.className = 'pad-prog'; prog.hidden = true;
+    const progFill = document.createElement('div'); progFill.className = 'pad-prog-fill';
+    prog.appendChild(progFill);
+    btn.appendChild(media); btn.appendChild(meta); btn.appendChild(prog);
+    return { card: btn, media, titleEl, durEl, badge, prog, progFill, thumbUrl: s.thumbnail_url || '' };
+  }
+
+  function syncSoundCards(sounds) {
+    currentSounds = sounds || [];
+    emptyState.hidden = currentSounds.length > 0;
+    const sig = currentSounds.map((s) => s.id + '|' + s.title + '|' + s.duration + '|' + (s.thumbnail_url || '')).join(';');
+    if (sig !== lastGridSignature) {
+      lastGridSignature = sig;
+      const nextIds = new Set(currentSounds.map((s) => s.id));
+      for (const [id, entry] of padMap.entries()) {
+        if (!nextIds.has(id)) { entry.card.remove(); padMap.delete(id); }
+      }
+      for (const s of currentSounds) {
+        let entry = padMap.get(s.id);
+        const nextThumb = s.thumbnail_url || '';
+        if (!entry || entry.thumbUrl !== nextThumb) {
+          if (entry) entry.card.remove();
+          entry = createSoundCard(s); padMap.set(s.id, entry);
+        } else {
+          if (entry.titleEl.textContent !== s.title) entry.titleEl.textContent = s.title;
+          if (entry.durEl.textContent !== s.duration) entry.durEl.textContent = s.duration;
+        }
+        grid.appendChild(entry.card);
+      }
+    }
+    syncDjDock(currentSounds);
+  }
+
+  function applyPlaybackTick(tick) {
+    selectedSoundId = tick.selected_sound_id || null;
+    playBtn.classList.toggle('playing', Boolean(tick.is_playing));
+    updateOverlapVisual(tick.allow_overlap !== false);
+    micBtn.className = 'icon-btn ' + (tick.mic_enabled ? 'toggle-on' : 'toggle-muted');
+    hpBtn.className = 'icon-btn ' + (tick.headphones_enabled ? 'toggle-on' : 'toggle-muted');
+    updateSeekVisual(tick);
+    if (!isDraggingPitch) updatePitchVisual(tick.speed);
+    const activeId = tick.is_playing ? tick.active_sound_id : null;
+    const pct = (Math.min(1, Math.max(0, Number(tick.progress || 0))) * 100).toFixed(1) + '%';
+    for (const [id, entry] of padMap.entries()) {
+      const isThis = Boolean(activeId && id === activeId);
+      entry.card.classList.toggle('playing', isThis);
+      entry.badge.hidden = !isThis; entry.prog.hidden = !isThis;
+      if (isThis) entry.progFill.style.width = pct;
+    }
+    document.querySelectorAll('.dock-item').forEach((el) => {
+      el.classList.toggle('playing', Boolean(activeId && el.dataset.id === activeId));
+    });
+  }
+
+  bindFastTap(playBtn, () => {
+    const targetId = selectedSoundId || (currentSounds[0] && currentSounds[0].id);
+    if (targetId) sendCmd({ cmd: 'PlaySound', id: targetId });
+  });
+  bindFastTap(stopBtn, () => sendCmd({ cmd: 'Stop' }));
+  bindFastTap(overlapBtn, () => sendCmd({ cmd: 'ToggleOverlap' }));
+  bindFastTap(micBtn, () => sendCmd({ cmd: 'ToggleMic' }));
+  bindFastTap(hpBtn, () => sendCmd({ cmd: 'ToggleHeadphones' }));
+
+  seekSlider.addEventListener('pointerdown', () => { isSeeking = true; });
+  seekSlider.addEventListener('pointerup', () => { isSeeking = false; });
+  seekSlider.addEventListener('input', () => {
+    const p = Number(seekSlider.value) / 1000;
+    const pct = (p * 100).toFixed(2) + '%';
+    seekSlider.style.background = `linear-gradient(to right, var(--accent) 0%, var(--accent) ${pct}, var(--gauge-track) ${pct}, var(--gauge-track) 100%)`;
+    timeLabel.textContent = fmtTime(lastDur * p) + ' / ' + fmtTime(lastDur);
+  });
+  seekSlider.addEventListener('change', () => { isSeeking = false; sendCmd({ cmd: 'Seek', progress: Number(seekSlider.value) / 1000 }); });
+
+  function pitchFromClientY(clientY) {
+    const rect = pitchTrackArea.getBoundingClientRect();
+    const norm = Math.min(1, Math.max(0, (rect.bottom - clientY) / Math.max(1, rect.height)));
+    const speed = 0.5 + norm * 1.5;
+    updatePitchVisual(speed);
+    if (!pitchTimer) {
+      pitchTimer = setTimeout(() => {
+        pitchTimer = null;
+        const txt = parseFloat(pitchReadout.textContent);
+        if (!Number.isNaN(txt)) sendCmd({ cmd: 'SetPitch', speed: txt });
+      }, 40);
+    }
+  }
+  pitchTrackArea.addEventListener('pointerdown', (ev) => { isDraggingPitch = true; pitchTrackArea.setPointerCapture(ev.pointerId); pitchFromClientY(ev.clientY); });
+  pitchTrackArea.addEventListener('pointermove', (ev) => { if (isDraggingPitch) pitchFromClientY(ev.clientY); });
+  function finishPitchDrag(ev) {
+    if (!isDraggingPitch) return; isDraggingPitch = false; pitchFromClientY(ev.clientY);
+    const val = parseFloat(pitchReadout.textContent);
+    if (!Number.isNaN(val)) sendCmd({ cmd: 'SetPitch', speed: val });
+  }
+  pitchTrackArea.addEventListener('pointerup', finishPitchDrag);
+  pitchTrackArea.addEventListener('pointercancel', () => { isDraggingPitch = false; });
+  bindFastTap(pitchReadout, () => { updatePitchVisual(1.0); sendCmd({ cmd: 'SetPitch', speed: 1.0 }); });
+
+  // ---- Multi-Touch DJ Control Bindings ----
+  function bindPointerSlider({ el, guardKey, axis, min, max, defaultVal, onUpdate, onCommit }) {
+    let activePtr = null;
+    let lastSend = 0;
+    let lastVal = defaultVal;
+    let lastTapTs = 0;
+
+    function computeVal(ev) {
+      const r = el.getBoundingClientRect();
+      const norm = axis === 'y'
+        ? Math.min(1, Math.max(0, (r.bottom - ev.clientY) / Math.max(1, r.height)))
+        : Math.min(1, Math.max(0, (ev.clientX - r.left) / Math.max(1, r.width)));
+      return min + norm * (max - min);
+    }
+
+    el.addEventListener('pointerdown', (ev) => {
+      if (activePtr !== null) return;
+      ev.preventDefault();
+      const now = Date.now();
+      if (now - lastTapTs < 300) {
+        lastTapTs = 0;
+        lastVal = defaultVal;
+        onUpdate(defaultVal);
+        onCommit(defaultVal);
+        return;
+      }
+      lastTapTs = now;
+      activePtr = ev.pointerId;
+      el.setPointerCapture(ev.pointerId);
+      setDragGuard(guardKey, true);
+      lastVal = computeVal(ev);
+      onUpdate(lastVal);
+      onCommit(lastVal);
+      lastSend = now;
+    });
+
+    el.addEventListener('pointermove', (ev) => {
+      if (ev.pointerId !== activePtr) return;
+      ev.preventDefault();
+      lastVal = computeVal(ev);
+      onUpdate(lastVal);
+      const now = Date.now();
+      if (now - lastSend >= 28) {
+        lastSend = now;
+        onCommit(lastVal);
+      }
+    });
+
+    function endDrag(ev) {
+      if (ev.pointerId !== activePtr) return;
+      activePtr = null;
+      setDragGuard(guardKey, false);
+      onCommit(lastVal);
+    }
+    el.addEventListener('pointerup', endDrag);
+    el.addEventListener('pointercancel', endDrag);
+  }
+
+  function bindMomentaryHold(el, onDown, onUp) {
+    const heldPointers = new Set();
+    el.addEventListener('pointerdown', (ev) => {
+      ev.preventDefault();
+      el.setPointerCapture(ev.pointerId);
+      const wasEmpty = heldPointers.size === 0;
+      heldPointers.add(ev.pointerId);
+      if (wasEmpty) onDown();
+    });
+    function release(ev) {
+      if (!heldPointers.has(ev.pointerId)) return;
+      heldPointers.delete(ev.pointerId);
+      if (heldPointers.size === 0) onUp();
+    }
+    el.addEventListener('pointerup', release);
+    el.addEventListener('pointercancel', release);
+  }
+
+  // ---- Build Static DOM for Deck A, Deck B, and Mixer Strips ----
+  const deckRefs = {};
+  const stripRefs = {};
+
+  function buildDeckDom(deck) {
+    const root = document.getElementById(deck === 'A' ? 'deckACard' : 'deckBCard');
+    root.innerHTML = `
+      <div class="deck-head">
+        <span class="deck-badge">DECK ${deck}</span>
+        <span class="deck-title empty-title" data-el="title">Load track from dock below</span>
+        <span class="deck-time" data-el="time">00:00 / 00:00 &bull; 1.00x</span>
+      </div>
+      <div class="bpm-row">
+        <div class="mini-group">
+          <span class="bpm-readout" data-el="bpm">--.- BPM</span>
+          <button class="mini-btn" data-act="bpm-half" type="button">&divide;2</button>
+          <button class="mini-btn" data-act="bpm-double" type="button">&times;2</button>
+          <button class="mini-btn" data-act="bpm-tap" type="button">TAP</button>
+        </div>
+        <div class="mini-group">
+          <button class="mini-btn" data-act="key-lock" type="button">KEY</button>
+          <button class="mini-btn" data-act="sync" type="button">SYNC</button>
+        </div>
+      </div>
+      <div class="deck-body">
+        <div class="deck-main">
+          <div class="wf-wrap touch-ctrl" data-el="wfWrap">
+            <canvas class="wf-canvas touch-ctrl" data-el="wfCanvas"></canvas>
+          </div>
+          <div class="perf-row">
+            <span class="perf-lbl">CUE</span>
+            <div class="perf-grid" data-el="hcGrid">
+              <button class="hc-btn empty-hc" data-slot="0" type="button">1</button>
+              <button class="hc-btn empty-hc" data-slot="1" type="button">2</button>
+              <button class="hc-btn empty-hc" data-slot="2" type="button">3</button>
+              <button class="hc-btn empty-hc" data-slot="3" type="button">4</button>
+            </div>
+            <button class="hc-clear-toggle" data-act="hc-clear" title="Toggle clear Hot Cue mode" type="button">&times;</button>
+          </div>
+          <div class="perf-row">
+            <span class="perf-lbl">ROLL</span>
+            <div class="perf-grid">
+              <button class="roll-btn touch-ctrl" data-beats="0.25" type="button">1/4</button>
+              <button class="roll-btn touch-ctrl" data-beats="0.5" type="button">1/2</button>
+              <button class="roll-btn touch-ctrl" data-beats="1" type="button">1</button>
+              <button class="roll-btn touch-ctrl" data-beats="4" type="button">4</button>
+            </div>
+          </div>
+          <div class="transport-row">
+            <button class="tr-btn" data-act="play" type="button">Play</button>
+            <button class="tr-btn" data-act="delay" type="button">Delay 3s</button>
+            <button class="tr-btn" data-act="cue" title="Tap: Jump to Cue | Hold: Set Cue" type="button">Cue</button>
+            <button class="tr-btn" data-act="loop" type="button">Loop</button>
+          </div>
+        </div>
+        <div class="deck-pitch-col">
+          <div class="v-fader-wrap touch-ctrl" data-el="pitchArea">
+            <div class="v-fader-track">
+              <div class="v-fader-mid" style="bottom: 33.333%;"></div>
+              <div class="v-fader-knob" data-el="pitchKnob" style="bottom: 33.333%;"></div>
+            </div>
+          </div>
+          <button class="nudge-btn touch-ctrl" data-act="nudge-minus" type="button">&lt; Nudge</button>
+          <button class="nudge-btn touch-ctrl" data-act="nudge-plus" type="button">Nudge &gt;</button>
+          <button class="mini-btn" style="width:100%" data-act="pitch-reset" type="button">1.00x</button>
+        </div>
+      </div>
+    `;
+
+    const refs = {
+      root,
+      title: root.querySelector('[data-el="title"]'),
+      time: root.querySelector('[data-el="time"]'),
+      bpm: root.querySelector('[data-el="bpm"]'),
+      keyLockBtn: root.querySelector('[data-act="key-lock"]'),
+      syncBtn: root.querySelector('[data-act="sync"]'),
+      wfWrap: root.querySelector('[data-el="wfWrap"]'),
+      wfCanvas: root.querySelector('[data-el="wfCanvas"]'),
+      hcBtns: Array.from(root.querySelectorAll('.hc-btn')),
+      hcClearBtn: root.querySelector('[data-act="hc-clear"]'),
+      rollBtns: Array.from(root.querySelectorAll('.roll-btn')),
+      playBtn: root.querySelector('[data-act="play"]'),
+      delayBtn: root.querySelector('[data-act="delay"]'),
+      cueBtn: root.querySelector('[data-act="cue"]'),
+      loopBtn: root.querySelector('[data-act="loop"]'),
+      pitchArea: root.querySelector('[data-el="pitchArea"]'),
+      pitchKnob: root.querySelector('[data-el="pitchKnob"]'),
+      pitchReset: root.querySelector('[data-act="pitch-reset"]'),
+      nudgeMinus: root.querySelector('[data-act="nudge-minus"]'),
+      nudgePlus: root.querySelector('[data-act="nudge-plus"]'),
+    };
+    deckRefs[deck] = refs;
+
+    root.querySelector('[data-act="bpm-half"]').addEventListener('click', () => sendCmd({ cmd: 'dj_bpm_half', deck }));
+    root.querySelector('[data-act="bpm-double"]').addEventListener('click', () => sendCmd({ cmd: 'dj_bpm_double', deck }));
+    root.querySelector('[data-act="bpm-tap"]').addEventListener('click', () => sendCmd({ cmd: 'dj_bpm_tap', deck }));
+    refs.keyLockBtn.addEventListener('click', () => sendCmd({ cmd: 'dj_key_lock', deck }));
+    refs.syncBtn.addEventListener('click', () => sendCmd({ cmd: 'dj_sync', deck }));
+    refs.playBtn.addEventListener('click', () => sendCmd({ cmd: 'dj_play_pause', deck }));
+    refs.delayBtn.addEventListener('click', () => sendCmd({ cmd: 'dj_delay_play', deck }));
+    refs.loopBtn.addEventListener('click', () => sendCmd({ cmd: 'dj_loop_toggle', deck }));
+    refs.pitchReset.addEventListener('click', () => {
+      updateDeckPitchKnob(deck, 1.0);
+      sendCmd({ cmd: 'dj_set_pitch', deck, pitch: 1.0 });
+    });
+
+    // Cue: tap = jump, long-press >= 420ms = set cue
+    let cueTimer = null, cueHeld = false;
+    refs.cueBtn.addEventListener('pointerdown', (ev) => {
+      ev.preventDefault(); cueHeld = false;
+      cueTimer = setTimeout(() => { cueHeld = true; sendCmd({ cmd: 'dj_cue', deck, set: true }); }, 420);
+    });
+    function endCue() {
+      if (cueTimer) { clearTimeout(cueTimer); cueTimer = null; }
+      if (!cueHeld) sendCmd({ cmd: 'dj_cue', deck, set: false });
+    }
+    refs.cueBtn.addEventListener('pointerup', endCue);
+    refs.cueBtn.addEventListener('pointercancel', () => { if (cueTimer) { clearTimeout(cueTimer); cueTimer = null; } });
+
+    refs.hcClearBtn.addEventListener('click', () => {
+      hotCueClearMode[deck] = !hotCueClearMode[deck];
+      refs.hcClearBtn.classList.toggle('active', hotCueClearMode[deck]);
+    });
+
+    refs.hcBtns.forEach((btn) => {
+      const slot = Number(btn.dataset.slot);
+      let hcTimer = null, hcLong = false;
+      btn.addEventListener('pointerdown', (ev) => {
+        ev.preventDefault(); hcLong = false;
+        hcTimer = setTimeout(() => {
+          hcLong = true;
+          sendCmd({ cmd: 'dj_hot_cue', deck, slot, action: 'clear' });
+        }, 460);
+      });
+      btn.addEventListener('pointerup', () => {
+        if (hcTimer) { clearTimeout(hcTimer); hcTimer = null; }
+        if (hcLong) return;
+        const action = hotCueClearMode[deck] ? 'clear' : 'trigger';
+        sendCmd({ cmd: 'dj_hot_cue', deck, slot, action });
+      });
+      btn.addEventListener('pointercancel', () => { if (hcTimer) { clearTimeout(hcTimer); hcTimer = null; } });
+    });
+
+    refs.rollBtns.forEach((btn) => {
+      const beats = Number(btn.dataset.beats);
+      bindMomentaryHold(btn,
+        () => { btn.classList.add('active'); sendCmd({ cmd: 'dj_loop_roll', deck, beats }); },
+        () => { btn.classList.remove('active'); sendCmd({ cmd: 'dj_loop_roll', deck, beats: null }); }
+      );
+    });
+
+    bindMomentaryHold(refs.nudgeMinus,
+      () => { refs.nudgeMinus.classList.add('held'); sendCmd({ cmd: 'dj_nudge', deck, dir: -1 }); },
+      () => { refs.nudgeMinus.classList.remove('held'); sendCmd({ cmd: 'dj_nudge', deck, dir: 0 }); }
+    );
+    bindMomentaryHold(refs.nudgePlus,
+      () => { refs.nudgePlus.classList.add('held'); sendCmd({ cmd: 'dj_nudge', deck, dir: 1 }); },
+      () => { refs.nudgePlus.classList.remove('held'); sendCmd({ cmd: 'dj_nudge', deck, dir: 0 }); }
+    );
+
+    bindPointerSlider({
+      el: refs.pitchArea, guardKey: 'pitch-' + deck, axis: 'y', min: 0.5, max: 2.0, defaultVal: 1.0,
+      onUpdate: (v) => updateDeckPitchKnob(deck, v),
+      onCommit: (v) => sendCmd({ cmd: 'dj_set_pitch', deck, pitch: Number(v.toFixed(3)) }),
+    });
+
+    // Interactive Waveform Scrubbing
+    let wfPtr = null, wfLastSend = 0, wfSeekPos = 0;
+    function seekFromEv(ev) {
+      const ds = latestDjState && (deck === 'A' ? latestDjState.deck_a : latestDjState.deck_b);
+      if (!ds || !ds.track_id || ds.duration_sec <= 0) return null;
+      const r = refs.wfWrap.getBoundingClientRect();
+      const frac = Math.min(1, Math.max(0, (ev.clientX - r.left) / Math.max(1, r.width)));
+      wfSeekPos = frac * ds.duration_sec;
+      drawDeckWaveform(deck, wfSeekPos);
+      return wfSeekPos;
+    }
+    refs.wfWrap.addEventListener('pointerdown', (ev) => {
+      if (wfPtr !== null) return;
+      ev.preventDefault();
+      wfPtr = ev.pointerId;
+      refs.wfWrap.setPointerCapture(ev.pointerId);
+      setDragGuard('wf-' + deck, true);
+      const pos = seekFromEv(ev);
+      if (pos !== null) { sendCmd({ cmd: 'dj_seek', deck, position_sec: pos }); wfLastSend = Date.now(); }
+    });
+    refs.wfWrap.addEventListener('pointermove', (ev) => {
+      if (ev.pointerId !== wfPtr) return;
+      ev.preventDefault();
+      const pos = seekFromEv(ev);
+      const now = Date.now();
+      if (pos !== null && now - wfLastSend >= 30) { wfLastSend = now; sendCmd({ cmd: 'dj_seek', deck, position_sec: pos }); }
+    });
+    function finishWf(ev) {
+      if (ev.pointerId !== wfPtr) return;
+      wfPtr = null; setDragGuard('wf-' + deck, false);
+      const ds = latestDjState && (deck === 'A' ? latestDjState.deck_a : latestDjState.deck_b);
+      if (ds && ds.track_id && ds.duration_sec > 0) sendCmd({ cmd: 'dj_seek', deck, position_sec: wfSeekPos });
+    }
+    refs.wfWrap.addEventListener('pointerup', finishWf);
+    refs.wfWrap.addEventListener('pointercancel', finishWf);
+  }
+
+  function buildMixerStripDom(deck) {
+    const root = document.getElementById(deck === 'A' ? 'mixerStripA' : 'mixerStripB');
+    const eqDefs = [['HI', 'high', -24, 6, 0], ['MID', 'mid', -24, 6, 0], ['LOW', 'low', -24, 6, 0]];
+    let eqHtml = '';
+    for (const [lbl, band] of eqDefs) {
+      eqHtml += `
+        <div class="eq-row">
+          <span class="eq-lbl">${lbl}</span>
+          <div class="bipolar-slider touch-ctrl" data-eq="${band}">
+            <div class="bipolar-rail"><div class="bipolar-fill" style="left:80%;right:20%"></div></div>
+            <div class="bipolar-center" style="left:80%"></div>
+            <div class="bipolar-thumb" style="left:80%"></div>
+          </div>
+          <button class="kill-btn" data-kill="${band}" type="button">K</button>
+        </div>
+      `;
+    }
+    let meterSegs = '';
+    for (let i = 0; i < 12; i++) meterSegs += `<div class="meter-seg" data-seg="${i}"></div>`;
+
+    root.innerHTML = `
+      <div class="strip-top-btns">
+        <button class="mini-btn pfl-btn" data-act="pfl" title="Headphone PFL Cue" type="button">CUE</button>
+        <button class="mini-btn echo-btn" data-act="echo" title="Post-fader Echo Out" type="button">ECHO</button>
+      </div>
+      ${eqHtml}
+      <div class="eq-row">
+        <span class="eq-lbl">FLT</span>
+        <div class="bipolar-slider touch-ctrl" data-el="filter">
+          <div class="bipolar-rail"><div class="bipolar-fill" style="left:50%;right:50%"></div></div>
+          <div class="bipolar-center" style="left:50%"></div>
+          <div class="bipolar-thumb" style="left:50%"></div>
+        </div>
+      </div>
+      <div class="strip-fader-row">
+        <div class="v-fader-wrap touch-ctrl" data-el="volArea">
+          <div class="v-fader-track">
+            <div class="v-fader-mid" style="bottom: 66.666%;"></div>
+            <div class="v-fader-knob" data-el="volKnob" style="bottom: 66.666%;"></div>
+          </div>
+        </div>
+        <div class="meter-bar" data-el="meter">${meterSegs}</div>
+      </div>
+    `;
+
+    const refs = {
+      root,
+      pflBtn: root.querySelector('[data-act="pfl"]'),
+      echoBtn: root.querySelector('[data-act="echo"]'),
+      eqSliders: {},
+      killBtns: {},
+      filterSlider: root.querySelector('[data-el="filter"]'),
+      volArea: root.querySelector('[data-el="volArea"]'),
+      volKnob: root.querySelector('[data-el="volKnob"]'),
+      meterSegs: Array.from(root.querySelectorAll('.meter-seg')),
+    };
+    stripRefs[deck] = refs;
+
+    refs.pflBtn.addEventListener('click', () => sendCmd({ cmd: 'dj_pfl_cue', deck }));
+    refs.echoBtn.addEventListener('click', () => sendCmd({ cmd: 'dj_echo_out', deck }));
+
+    for (const [, band] of eqDefs) {
+      const sEl = root.querySelector(`[data-eq="${band}"]`);
+      const kBtn = root.querySelector(`[data-kill="${band}"]`);
+      refs.eqSliders[band] = sEl;
+      refs.killBtns[band] = kBtn;
+      kBtn.addEventListener('click', () => sendCmd({ cmd: 'dj_toggle_kill', deck, band }));
+      bindPointerSlider({
+        el: sEl, guardKey: `eq-${deck}-${band}`, axis: 'x', min: -24, max: 6, defaultVal: 0,
+        onUpdate: (db) => updateBipolarUi(sEl, db, -24, 6, 0),
+        onCommit: (db) => sendCmd({ cmd: 'dj_set_eq', deck, band, db: Number(db.toFixed(2)) }),
+      });
+    }
+
+    bindPointerSlider({
+      el: refs.filterSlider, guardKey: `flt-${deck}`, axis: 'x', min: -1, max: 1, defaultVal: 0,
+      onUpdate: (val) => updateBipolarUi(refs.filterSlider, val, -1, 1, 0),
+      onCommit: (val) => sendCmd({ cmd: 'dj_set_filter', deck, value: Number(val.toFixed(3)) }),
+    });
+
+    bindPointerSlider({
+      el: refs.volArea, guardKey: `vol-${deck}`, axis: 'y', min: 0, max: 1.5, defaultVal: 1.0,
+      onUpdate: (v) => { refs.volKnob.style.bottom = ((Math.min(1.5, Math.max(0, v)) / 1.5) * 100).toFixed(2) + '%'; },
+      onCommit: (v) => sendCmd({ cmd: 'dj_set_volume', deck, volume: Number(v.toFixed(3)) }),
+    });
+  }
+
+  function updateBipolarUi(el, value, min, max, center) {
+    const span = max - min;
+    const norm = Math.min(1, Math.max(0, (value - min) / span));
+    const cNorm = (center - min) / span;
+    const thumb = el.querySelector('.bipolar-thumb');
+    const fill = el.querySelector('.bipolar-fill');
+    if (thumb) thumb.style.left = (norm * 100).toFixed(1) + '%';
+    if (fill) {
+      const leftPct = Math.min(norm, cNorm) * 100;
+      const rightPct = (1 - Math.max(norm, cNorm)) * 100;
+      fill.style.left = leftPct.toFixed(1) + '%';
+      fill.style.right = rightPct.toFixed(1) + '%';
+    }
+  }
+
+  function updateDeckPitchKnob(deck, pitch) {
+    const refs = deckRefs[deck];
+    if (!refs) return;
+    const clamped = Math.min(2.0, Math.max(0.5, Number(pitch || 1.0)));
+    refs.pitchKnob.style.bottom = (((clamped - 0.5) / 1.5) * 100).toFixed(2) + '%';
+  }
+
+  function updateCrossfaderVisual(val) {
+    const clamped = Math.min(1, Math.max(-1, Number(val || 0)));
+    const pct = (((clamped + 1) * 0.5) * 100).toFixed(2) + '%';
+    document.getElementById('xfadeKnob').style.left = pct;
+    document.getElementById('phoneXfadeKnob').style.left = pct;
+  }
+
+  buildDeckDom('A');
+  buildDeckDom('B');
+  buildMixerStripDom('A');
+  buildMixerStripDom('B');
+
+  [document.getElementById('xfadeSlider'), document.getElementById('phoneXfadeSlider')].forEach((el) => {
+    bindPointerSlider({
+      el, guardKey: 'xfade', axis: 'x', min: -1, max: 1, defaultVal: 0,
+      onUpdate: (v) => updateCrossfaderVisual(v),
+      onCommit: (v) => sendCmd({ cmd: 'dj_set_crossfader', value: Number(v.toFixed(3)) }),
+    });
+  });
+
+  function ensureWaveformFetched(trackId) {
+    if (!trackId || waveformCache.has(trackId) || waveformFetching.has(trackId)) return;
+    waveformFetching.add(trackId);
+    fetch('/api/dj/waveform/' + encodeURIComponent(trackId))
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (data && Array.isArray(data.peaks)) {
+          waveformCache.set(trackId, data.peaks);
+          drawDeckWaveform('A'); drawDeckWaveform('B');
+        }
+      })
+      .catch(() => {})
+      .finally(() => waveformFetching.delete(trackId));
+  }
+
+  function drawDeckWaveform(deck, overridePosSec) {
+    const refs = deckRefs[deck];
+    if (!refs || !latestDjState) return;
+    const ds = deck === 'A' ? latestDjState.deck_a : latestDjState.deck_b;
+    const canvas = refs.wfCanvas;
+    const wrap = refs.wfWrap;
+    const w = wrap.clientWidth;
+    const h = wrap.clientHeight;
+    if (w <= 2 || h <= 2) return;
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const pw = Math.round(w * dpr), ph = Math.round(h * dpr);
+    if (canvas.width !== pw || canvas.height !== ph) { canvas.width = pw; canvas.height = ph; }
+    const ctx = canvas.getContext('2d');
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+
+    const styles = getComputedStyle(refs.root);
+    const deckAccent = styles.getPropertyValue('--deck-accent').trim() || '#38BDF8';
+    const trackCol = styles.getPropertyValue('--gauge-track').trim() || '#64748B';
+
+    if (!ds || !ds.track_id || ds.duration_sec <= 0) {
+      ctx.strokeStyle = trackCol + '55';
+      ctx.beginPath(); ctx.moveTo(8, h / 2); ctx.lineTo(w - 8, h / 2); ctx.stroke();
+      ctx.fillStyle = trackCol; ctx.font = '600 11px system-ui'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillText(`Deck ${deck} Empty`, w / 2, h / 2);
+      return;
+    }
+
+    const dur = Math.max(0.001, ds.duration_sec);
+    const pos = overridePosSec !== undefined ? overridePosSec : ds.position_sec;
+    const playFrac = Math.min(1, Math.max(0, pos / dur));
+    const cueFrac = Math.min(1, Math.max(0, ds.cue_point_sec / dur));
+    const peaks = waveformCache.get(ds.track_id) || [];
+    const barCount = peaks.length || 90;
+    const stepX = (w - 8) / barCount;
+    const barW = Math.max(1.2, Math.min(4, stepX * 0.68));
+    const cy = h / 2, maxHalf = (h - 14) / 2;
+
+    for (let i = 0; i < barCount; i++) {
+      const frac = (i + 0.5) / barCount;
+      const amp = peaks.length ? Math.min(1, Math.max(0.07, peaks[i])) : 0.2;
+      const hh = amp * maxHalf;
+      const bx = 4 + i * stepX;
+      ctx.fillStyle = frac <= playFrac ? deckAccent : trackCol + '88';
+      ctx.fillRect(bx, cy - hh, barW, hh * 2);
+    }
+
+    // Cue line + triangle
+    const cueX = Math.min(w - 2, Math.max(2, cueFrac * w));
+    ctx.strokeStyle = '#FBBF24'; ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.moveTo(cueX, 2); ctx.lineTo(cueX, h - 2); ctx.stroke();
+    ctx.fillStyle = '#FBBF24';
+    ctx.beginPath(); ctx.moveTo(cueX - 4, 2); ctx.lineTo(cueX + 4, 2); ctx.lineTo(cueX, 8); ctx.closePath(); ctx.fill();
+
+    // Hot Cues
+    const hcCols = ['#EF4444', '#38BDF8', '#34D399', '#FBBF24'];
+    (ds.hot_cues || []).forEach((t, idx) => {
+      if (t === null || t === undefined) return;
+      const hx = Math.min(w - 2, Math.max(2, (t / dur) * w));
+      ctx.strokeStyle = hcCols[idx]; ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.moveTo(hx, 2); ctx.lineTo(hx, h - 2); ctx.stroke();
+      ctx.fillStyle = hcCols[idx]; ctx.fillRect(hx, 2, 10, 11);
+      ctx.fillStyle = '#0B111A'; ctx.font = 'bold 8.5px system-ui'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillText(String(idx + 1), hx + 5, 8);
+    });
+
+    // Live Playhead
+    const px = Math.min(w - 2, Math.max(2, playFrac * w));
+    ctx.strokeStyle = '#FFFFFF'; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.moveTo(px, 1); ctx.lineTo(px, h - 1); ctx.stroke();
+  }
+
+  function renderDeckFromState(deck, ds) {
+    const refs = deckRefs[deck];
+    if (!refs || !ds) return;
+    const loaded = Boolean(ds.track_id);
+    if (loaded && !waveformCache.has(ds.track_id)) ensureWaveformFetched(ds.track_id);
+
+    refs.root.classList.toggle('playing', Boolean(ds.is_playing));
+    refs.title.textContent = loaded ? (ds.title || 'Loaded Track') : 'Load track from dock below';
+    refs.title.classList.toggle('empty-title', !loaded);
+    refs.time.textContent = `${fmtTime(ds.position_sec)} / ${fmtTime(ds.duration_sec)} \u2022 ${Number(ds.pitch || 1).toFixed(2)}x`;
+    refs.bpm.textContent = ds.effective_bpm ? `${Number(ds.effective_bpm).toFixed(1)} BPM` : '--.- BPM';
+    refs.keyLockBtn.classList.toggle('active', Boolean(ds.key_lock));
+    refs.playBtn.textContent = ds.is_playing ? 'Pause' : 'Play';
+    refs.playBtn.classList.toggle('active', Boolean(ds.is_playing));
+    refs.loopBtn.classList.toggle('active', Boolean(ds.loop_enabled));
+
+    if (ds.delay_countdown_sec !== null && ds.delay_countdown_sec !== undefined) {
+      refs.delayBtn.textContent = Number(ds.delay_countdown_sec).toFixed(1) + 's';
+      refs.delayBtn.classList.add('countdown');
+    } else {
+      refs.delayBtn.textContent = 'Delay 3s';
+      refs.delayBtn.classList.remove('countdown');
+    }
+
+    const cues = ds.hot_cues || [null, null, null, null];
+    refs.hcBtns.forEach((btn, idx) => {
+      const val = cues[idx];
+      const hasVal = val !== null && val !== undefined;
+      btn.classList.toggle('set-hc', hasVal);
+      btn.classList.toggle('empty-hc', !hasVal);
+      btn.textContent = hasVal ? `${idx + 1} ${fmtTime(val)}` : `${idx + 1}`;
+    });
+
+    if (!isDragGuarded('pitch-' + deck)) updateDeckPitchKnob(deck, ds.pitch);
+    if (!isDragGuarded('wf-' + deck)) drawDeckWaveform(deck);
+
+    // Strip controls
+    const st = stripRefs[deck];
+    if (st) {
+      st.pflBtn.classList.toggle('active', Boolean(ds.pfl_cue));
+      st.echoBtn.classList.toggle('active', Boolean(ds.echo_out));
+      const eqMap = { high: ds.eq_high, mid: ds.eq_mid, low: ds.eq_low };
+      const killMap = { high: ds.kill_high, mid: ds.kill_mid, low: ds.kill_low };
+      for (const band of ['high', 'mid', 'low']) {
+        if (!isDragGuarded(`eq-${deck}-${band}`)) updateBipolarUi(st.eqSliders[band], eqMap[band], -24, 6, 0);
+        st.killBtns[band].classList.toggle('killed', Boolean(killMap[band]));
+      }
+      if (!isDragGuarded(`flt-${deck}`)) updateBipolarUi(st.filterSlider, ds.filter, -1, 1, 0);
+      if (!isDragGuarded(`vol-${deck}`)) {
+        st.volKnob.style.bottom = ((Math.min(1.5, Math.max(0, ds.volume)) / 1.5) * 100).toFixed(2) + '%';
+      }
+      const lvl = Math.min(1, Math.max(0, Number(ds.peak_level || 0) / 1.2));
+      const lit = Math.round(lvl * 12);
+      st.meterSegs.forEach((seg, idx) => {
+        seg.classList.remove('on-low', 'on-mid', 'on-high');
+        if (idx < lit) seg.classList.add(idx >= 10 ? 'on-high' : idx >= 7 ? 'on-mid' : 'on-low');
+      });
+    }
+  }
+
+  function syncDjDock(sounds) {
+    const aId = latestDjState && latestDjState.deck_a ? latestDjState.deck_a.track_id : '';
+    const bId = latestDjState && latestDjState.deck_b ? latestDjState.deck_b.track_id : '';
+    const sig = sounds.map((s) => s.id + '|' + s.title).join(';') + '##' + aId + '#' + bId;
+    if (sig === lastDockSignature) return;
+    lastDockSignature = sig;
+    dockScroll.innerHTML = '';
+    for (const s of sounds) {
+      const card = document.createElement('div');
+      card.className = 'dock-item';
+      card.dataset.id = s.id;
+      const top = document.createElement('div');
+      top.className = 'dock-item-top';
+      top.innerHTML = `<span class="dock-item-title"></span><span class="dock-item-dur">${s.duration}</span>`;
+      top.querySelector('.dock-item-title').textContent = s.title;
+      top.addEventListener('click', () => sendCmd({ cmd: 'PlaySound', id: s.id }));
+
+      const btns = document.createElement('div');
+      btns.className = 'dock-load-btns';
+      const btnA = document.createElement('button');
+      btnA.type = 'button';
+      btnA.className = 'load-badge load-a' + (aId === s.id ? ' loaded' : '');
+      btnA.textContent = aId === s.id ? 'A \u2713' : 'Load A';
+      btnA.addEventListener('click', (ev) => { ev.stopPropagation(); sendCmd({ cmd: 'dj_load_track', deck: 'A', sound_id: s.id }); });
+
+      const btnB = document.createElement('button');
+      btnB.type = 'button';
+      btnB.className = 'load-badge load-b' + (bId === s.id ? ' loaded' : '');
+      btnB.textContent = bId === s.id ? 'B \u2713' : 'Load B';
+      btnB.addEventListener('click', (ev) => { ev.stopPropagation(); sendCmd({ cmd: 'dj_load_track', deck: 'B', sound_id: s.id }); });
+
+      btns.appendChild(btnA); btns.appendChild(btnB);
+      card.appendChild(top); card.appendChild(btns);
+      dockScroll.appendChild(card);
+    }
+  }
+
+  function renderDjView() {
+    if (!latestDjState) return;
+    renderDeckFromState('A', latestDjState.deck_a);
+    renderDeckFromState('B', latestDjState.deck_b);
+    if (!isDragGuarded('xfade')) updateCrossfaderVisual(latestDjState.crossfader);
+    syncDjDock(currentSounds);
+  }
+
+  window.addEventListener('resize', () => {
+    if (uiMode === 'dj') { drawDeckWaveform('A'); drawDeckWaveform('B'); }
+  });
+
+  function scheduleReconnect() {
+    if (reconnectTimer) return;
+    reconnectTimer = setTimeout(() => { reconnectTimer = null; connect(); }, 1200);
+  }
+
+  function connect() {
+    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
+    const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
+    ws = new WebSocket(proto + location.host + '/ws');
+    ws.onopen = () => {
+      connDot.classList.add('online'); connDot.title = 'Connected';
+      if (uiMode === 'dj') sendCmd({ cmd: 'dj_set_mode', mode: 'dj' });
+    };
+    ws.onmessage = (ev) => {
+      try {
+        const msg = JSON.parse(ev.data);
+        if (!msg || !msg.payload) return;
+        if (msg.type === 'StateUpdated') {
+          applyTheme(msg.payload.theme);
+          syncSoundCards(msg.payload.sounds);
+          applyPlaybackTick(msg.payload);
+          if (!userOverrodeMode && msg.payload.active_mode) setUiMode(msg.payload.active_mode, false);
+        } else if (msg.type === 'SoundsListUpdated') {
+          applyTheme(msg.payload.theme);
+          syncSoundCards(msg.payload.sounds);
+        } else if (msg.type === 'PlaybackTick') {
+          applyPlaybackTick(msg.payload);
+        } else if (msg.type === 'DjWaveform') {
+          if (msg.payload.track_id && Array.isArray(msg.payload.peaks)) {
+            waveformCache.set(msg.payload.track_id, msg.payload.peaks);
+            if (uiMode === 'dj') drawDeckWaveform(msg.payload.deck === 'B' ? 'B' : 'A');
+          }
+        } else if (msg.type === 'DjState') {
+          latestDjState = msg.payload;
+          if (uiMode === 'dj') renderDjView();
+        }
+      } catch (_) {}
+    };
+    ws.onclose = () => { connDot.classList.remove('online'); connDot.title = 'Reconnecting...'; scheduleReconnect(); };
+    ws.onerror = () => { try { ws.close(); } catch (_) {} };
+  }
+
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') connect(); });
+  window.addEventListener('pageshow', connect);
+  window.addEventListener('online', connect);
+  connect();
+})();
+</script>
+</body>
+</html>

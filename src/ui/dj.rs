@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use eframe::egui::{
     self, Color32, CornerRadius, Id, LayerId, Order, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2,
@@ -32,123 +32,12 @@ const HOT_CUE_COLORS: [Color32; 4] = [
 ];
 
 const LOOP_ROLL_BEATS: [(&str, f32); 4] = [("1/4", 0.25), ("1/2", 0.5), ("1", 1.0), ("4", 4.0)];
-pub const DELAY_PLAY_DURATION: Duration = Duration::from_secs(3);
 
-#[derive(Clone, Debug, PartialEq)]
-struct DelayPlayTimer {
-    sound_id: String,
-    deadline: Instant,
-}
-
-#[inline]
-fn delay_play_id(deck: DeckId) -> Id {
-    Id::new(("wawefx_dj_delay_play", deck.index()))
-}
-
-fn step_delay_timer(
-    timer: &mut Option<DelayPlayTimer>,
-    sound_id: Option<&str>,
-    is_playing: bool,
-    now: Instant,
-) -> bool {
-    let Some(t) = timer.as_ref() else {
-        return false;
-    };
-    let still_valid = !is_playing && sound_id.is_some_and(|id| id == t.sound_id);
-    if !still_valid {
-        *timer = None;
-        return false;
-    }
-    if now >= t.deadline {
-        *timer = None;
-        return true;
-    }
-    false
-}
-
-fn remaining_secs_for_timer(
-    timer: Option<&DelayPlayTimer>,
-    sound_id: Option<&str>,
-    is_playing: bool,
-    now: Instant,
-) -> Option<f32> {
-    let t = timer?;
-    if is_playing || sound_id != Some(t.sound_id.as_str()) {
-        return None;
-    }
-    Some(
-        t.deadline
-            .saturating_duration_since(now)
-            .as_secs_f32()
-            .clamp(0.0, DELAY_PLAY_DURATION.as_secs_f32()),
-    )
-}
-
-/// Advances any active 3-second Delayed Play timers and starts playback once elapsed.
+/// Advances shared 3-second Delayed Play timers and requests UI repaints while counting down.
 pub fn tick_delay_play_timers(ctx: &egui::Context, audio: &AudioEngine) {
-    let now = Instant::now();
-    for deck in [DeckId::A, DeckId::B] {
-        let key = delay_play_id(deck);
-        let mut timer: Option<DelayPlayTimer> = ctx.data(|d| d.get_temp(key));
-        if timer.is_none() {
-            continue;
-        }
-        let snap = audio.deck_snapshot(deck);
-        let should_play =
-            step_delay_timer(&mut timer, snap.sound_id.as_deref(), snap.is_playing, now);
-        ctx.data_mut(|d| {
-            if let Some(t) = timer.clone() {
-                d.insert_temp(key, t);
-            } else {
-                d.remove::<DelayPlayTimer>(key);
-            }
-        });
-        if should_play {
-            audio.deck_play(deck);
-            ctx.request_repaint();
-        } else if timer.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(33));
-        }
-    }
-}
-
-fn cancel_delay_play(ctx: &egui::Context, deck: DeckId) {
-    let key = delay_play_id(deck);
-    ctx.data_mut(|d| {
-        d.remove::<DelayPlayTimer>(key);
-    });
-}
-
-fn toggle_delay_play(ctx: &egui::Context, deck: DeckId, sound_id: &str, now: Instant) {
-    let key = delay_play_id(deck);
-    let existing: Option<DelayPlayTimer> = ctx.data(|d| d.get_temp(key));
-    if existing.is_some_and(|t| t.sound_id == sound_id) {
-        ctx.data_mut(|d| {
-            d.remove::<DelayPlayTimer>(key);
-        });
-    } else {
-        ctx.data_mut(|d| {
-            d.insert_temp(
-                key,
-                DelayPlayTimer {
-                    sound_id: sound_id.to_string(),
-                    deadline: now + DELAY_PLAY_DURATION,
-                },
-            );
-        });
+    if audio.tick_deck_delay_play() {
         ctx.request_repaint_after(Duration::from_millis(33));
     }
-}
-
-fn delay_play_remaining_secs(
-    ctx: &egui::Context,
-    deck: DeckId,
-    sound_id: Option<&str>,
-    is_playing: bool,
-    now: Instant,
-) -> Option<f32> {
-    let timer: Option<DelayPlayTimer> = ctx.data(|d| d.get_temp(delay_play_id(deck)));
-    remaining_secs_for_timer(timer.as_ref(), sound_id, is_playing, now)
 }
 
 #[derive(Clone, Default)]
@@ -932,7 +821,7 @@ fn render_performance_pads(
                     } else if resp.clicked() {
                         match cue_opt {
                             Some(target_secs) => {
-                                cancel_delay_play(ui.ctx(), deck);
+                                audio.deck_cancel_delay_play(deck);
                                 audio.deck_seek(deck, *target_secs);
                                 audio.deck_play(deck);
                             }
@@ -1021,13 +910,7 @@ fn render_deck_transport(
 ) {
     let loaded = snap.sound_id.is_some();
     let compact = rect.width() < 276.0;
-    let countdown_rem = delay_play_remaining_secs(
-        ui.ctx(),
-        deck,
-        snap.sound_id.as_deref(),
-        snap.is_playing,
-        Instant::now(),
-    );
+    let countdown_rem = audio.deck_delay_countdown_secs(deck);
 
     ui.allocate_new_ui(egui::UiBuilder::new().max_rect(rect), |ui| {
         ui.horizontal_centered(|ui| {
@@ -1053,7 +936,7 @@ fn render_deck_transport(
                 )
                 .clicked()
             {
-                cancel_delay_play(ui.ctx(), deck);
+                audio.deck_cancel_delay_play(deck);
                 audio.deck_play_pause(deck);
             }
 
@@ -1105,11 +988,7 @@ fn render_deck_transport(
                 .on_hover_text(delay_tip)
                 .clicked()
             {
-                if delay_active {
-                    cancel_delay_play(ui.ctx(), deck);
-                } else if let Some(id) = snap.sound_id.as_deref() {
-                    toggle_delay_play(ui.ctx(), deck, id, Instant::now());
-                }
+                audio.deck_toggle_delay_play(deck);
                 ui.ctx().request_repaint();
             }
 
@@ -1121,7 +1000,7 @@ fn render_deck_transport(
                 .on_hover_text("Stop playback and return to Cue point")
                 .clicked()
             {
-                cancel_delay_play(ui.ctx(), deck);
+                audio.deck_cancel_delay_play(deck);
                 audio.deck_stop(deck);
             }
 
@@ -2527,45 +2406,4 @@ fn brighten_color(color: Color32, amount: u8) -> Color32 {
         color.g().saturating_add(amount),
         color.b().saturating_add(amount),
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn delay_play_timer_tracks_countdown_cancel_track_change_and_expiry() {
-        let t0 = Instant::now();
-        let mut timer = Some(DelayPlayTimer {
-            sound_id: "track-1".to_string(),
-            deadline: t0 + DELAY_PLAY_DURATION,
-        });
-
-        // Midway at 1.2s remaining ~1.8s, does not fire yet.
-        let t_mid = t0 + Duration::from_millis(1_200);
-        let rem = remaining_secs_for_timer(timer.as_ref(), Some("track-1"), false, t_mid)
-            .expect("timer active");
-        assert!((rem - 1.8).abs() < 0.01);
-        assert!(!step_delay_timer(&mut timer, Some("track-1"), false, t_mid));
-        assert!(timer.is_some());
-
-        // Switching track or manually starting playback cancels cleanly.
-        let mut changed_track = timer.clone();
-        assert!(!step_delay_timer(
-            &mut changed_track,
-            Some("track-2"),
-            false,
-            t_mid
-        ));
-        assert!(changed_track.is_none());
-
-        let mut manual_play = timer.clone();
-        assert!(!step_delay_timer(&mut manual_play, Some("track-1"), true, t_mid));
-        assert!(manual_play.is_none());
-
-        // Reaching deadline fires deck playback once and clears timer.
-        let t_done = t0 + DELAY_PLAY_DURATION;
-        assert!(step_delay_timer(&mut timer, Some("track-1"), false, t_done));
-        assert!(timer.is_none());
-    }
 }

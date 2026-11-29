@@ -495,18 +495,20 @@ impl WaweFxApp {
         }
     }
 
-    fn poll_pending_bpm_jobs(&mut self) -> bool {
+    fn poll_pending_bpm_jobs(&mut self) -> (bool, bool) {
         if self.pending_bpm_jobs.is_empty() {
-            return false;
+            return (false, false);
         }
 
         let mut config_dirty = false;
+        let mut sync_dirty = false;
         let mut remaining = Vec::with_capacity(self.pending_bpm_jobs.len());
         let jobs = std::mem::take(&mut self.pending_bpm_jobs);
 
         for rx in jobs {
             match rx.try_recv() {
                 Ok(res) => {
+                    sync_dirty = true;
                     if self.audio.deck_snapshot(res.deck).sound_id.as_deref()
                         == Some(res.sound_id.as_str())
                     {
@@ -537,7 +539,7 @@ impl WaweFxApp {
         }
 
         self.pending_bpm_jobs = remaining;
-        config_dirty
+        (config_dirty, sync_dirty)
     }
 
     fn capture_window_geometry(&mut self, ctx: &egui::Context) -> bool {
@@ -838,8 +840,12 @@ impl eframe::App for WaweFxApp {
             config_dirty = true;
             sync_dirty = true;
         }
-        if self.poll_pending_bpm_jobs() {
+        let (bpm_cfg_dirty, bpm_sync_dirty) = self.poll_pending_bpm_jobs();
+        if bpm_cfg_dirty {
             config_dirty = true;
+        }
+        if bpm_sync_dirty {
+            sync_dirty = true;
         }
 
         self.hotkeys.sync_bindings(&self.config);
@@ -909,6 +915,31 @@ impl eframe::App for WaweFxApp {
                     {
                         let item = self.config.sounds.remove(from);
                         self.config.sounds.insert(to, item);
+                    }
+                }
+                DesktopSyncNotice::SetSoundBpm { sound_id, bpm } => {
+                    if let Some(item) = self.config.sounds.iter_mut().find(|s| s.id == sound_id) {
+                        item.bpm = Some(bpm);
+                    }
+                }
+                DesktopSyncNotice::SetHotCue {
+                    sound_id,
+                    slot,
+                    secs,
+                } => {
+                    if slot < 4
+                        && let Some(item) =
+                            self.config.sounds.iter_mut().find(|s| s.id == sound_id)
+                    {
+                        item.hot_cues[slot] = Some(secs);
+                    }
+                }
+                DesktopSyncNotice::ClearHotCue { sound_id, slot } => {
+                    if slot < 4
+                        && let Some(item) =
+                            self.config.sounds.iter_mut().find(|s| s.id == sound_id)
+                    {
+                        item.hot_cues[slot] = None;
                     }
                 }
             }
@@ -1089,6 +1120,7 @@ impl eframe::App for WaweFxApp {
                 Ok(()) => {
                     self.last_error = None;
                     self.start_deck_bpm_analysis(ctx, deck, &sound);
+                    sync_dirty = true;
                 }
                 Err(err) => {
                     self.last_error = Some(format!(
@@ -1102,6 +1134,7 @@ impl eframe::App for WaweFxApp {
         if let Some((deck, new_bpm)) = dj_action.set_deck_bpm {
             self.audio.deck_set_base_bpm(deck, Some(new_bpm));
             self.audio.deck_set_bpm_analyzing(deck, false);
+            sync_dirty = true;
             if let Some(sound_id) = self.audio.deck_snapshot(deck).sound_id {
                 if let Some(item) = self.config.sounds.iter_mut().find(|s| s.id == sound_id) {
                     item.bpm = Some(new_bpm);
@@ -1126,6 +1159,7 @@ impl eframe::App for WaweFxApp {
             };
             item.hot_cues[slot] = Some(clamped);
             config_dirty = true;
+            sync_dirty = true;
         }
         if let Some((deck, slot)) = dj_action.clear_hot_cue
             && slot < 4
@@ -1134,6 +1168,7 @@ impl eframe::App for WaweFxApp {
         {
             item.hot_cues[slot] = None;
             config_dirty = true;
+            sync_dirty = true;
         }
 
         if hovered_image_drop {

@@ -8,6 +8,7 @@ pub mod yt_downloader;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 
@@ -24,6 +25,10 @@ pub const DECK_NUDGE_DOWN_MULTIPLIER: f32 = 0.94;
 pub const DECK_NUDGE_UP_MULTIPLIER: f32 = 1.06;
 pub const DECK_NUDGE_MIN_MULTIPLIER: f32 = 0.85;
 pub const DECK_NUDGE_MAX_MULTIPLIER: f32 = 1.15;
+/// Duration of the per-deck Delayed Play countdown timer.
+pub const DELAY_PLAY_DURATION: Duration = Duration::from_secs(3);
+/// Downsampled bar count streamed to web companion DJ decks when loading a track.
+pub const DJ_REMOTE_WAVEFORM_BARS: usize = 180;
 
 /// Selects one of the 3 DJ channel EQ bands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -298,6 +303,7 @@ pub struct AudioEngine {
     decoded_cache: Arc<RwLock<HashMap<String, DecodedSoundBuffer>>>,
     waveform_cache: Arc<RwLock<HashMap<PathBuf, Arc<Vec<f32>>>>>,
     last_preview_buffer: Arc<Mutex<Option<(PathBuf, DecodedSoundBuffer)>>>,
+    delay_play_timers: Arc<Mutex<[Option<(String, Instant)>; 2]>>,
 }
 
 impl AudioEngine {
@@ -315,6 +321,7 @@ impl AudioEngine {
             decoded_cache: Arc::new(RwLock::new(HashMap::new())),
             waveform_cache: Arc::new(RwLock::new(HashMap::new())),
             last_preview_buffer: Arc::new(Mutex::new(None)),
+            delay_play_timers: Arc::new(Mutex::new([None, None])),
         }
     }
 
@@ -588,23 +595,28 @@ impl AudioEngine {
             trim_end_frame,
             volume_trim: sound.volume_trim,
         });
+        self.deck_cancel_delay_play(deck);
         self.backend.deck_load(deck, active);
         Ok(())
     }
 
     pub fn unload_deck_track(&self, deck: DeckId) {
+        self.deck_cancel_delay_play(deck);
         self.backend.deck_unload(deck);
     }
 
     pub fn deck_play(&self, deck: DeckId) {
+        self.deck_cancel_delay_play(deck);
         self.backend.deck_play(deck);
     }
 
     pub fn deck_play_pause(&self, deck: DeckId) {
+        self.deck_cancel_delay_play(deck);
         self.backend.deck_play_pause(deck);
     }
 
     pub fn deck_stop(&self, deck: DeckId) {
+        self.deck_cancel_delay_play(deck);
         self.backend.deck_stop(deck);
     }
 
@@ -698,5 +710,177 @@ impl AudioEngine {
 
     pub fn any_deck_playing(&self) -> bool {
         self.backend.any_deck_playing()
+    }
+
+    /// Arms or cancels the shared 3-second Delayed Play countdown for `deck`.
+    pub fn deck_toggle_delay_play(&self, deck: DeckId) {
+        let snap = self.backend.deck_snapshot(deck);
+        let Some(track_id) = snap.sound_id else {
+            self.deck_cancel_delay_play(deck);
+            return;
+        };
+        if snap.is_playing {
+            self.deck_cancel_delay_play(deck);
+            return;
+        }
+        if let Ok(mut guard) = self.delay_play_timers.lock() {
+            let slot = &mut guard[deck.index()];
+            if slot.as_ref().is_some_and(|(id, _)| id == &track_id) {
+                *slot = None;
+            } else {
+                *slot = Some((track_id, Instant::now() + DELAY_PLAY_DURATION));
+            }
+        }
+    }
+
+    /// Cancels any active Delayed Play countdown on `deck`.
+    pub fn deck_cancel_delay_play(&self, deck: DeckId) {
+        if let Ok(mut guard) = self.delay_play_timers.lock() {
+            guard[deck.index()] = None;
+        }
+    }
+
+    /// Remaining seconds (`0.0..=3.0`) on `deck`'s active Delayed Play timer, or `None`.
+    pub fn deck_delay_countdown_secs(&self, deck: DeckId) -> Option<f32> {
+        let snap = self.backend.deck_snapshot(deck);
+        if snap.is_playing {
+            return None;
+        }
+        let current_id = snap.sound_id?;
+        let guard = self.delay_play_timers.lock().ok()?;
+        let (timer_id, deadline) = guard[deck.index()].as_ref()?;
+        if timer_id != &current_id {
+            return None;
+        }
+        Some(
+            deadline
+                .saturating_duration_since(Instant::now())
+                .as_secs_f32()
+                .clamp(0.0, DELAY_PLAY_DURATION.as_secs_f32()),
+        )
+    }
+
+    /// Advances both decks' Delayed Play timers, starting playback upon expiry.
+    /// Returns `true` while at least one countdown remains active.
+    pub fn tick_deck_delay_play(&self) -> bool {
+        let now = Instant::now();
+        let mut to_fire = [false; 2];
+        let mut any_active = false;
+        let snaps = [
+            self.backend.deck_snapshot(DeckId::A),
+            self.backend.deck_snapshot(DeckId::B),
+        ];
+
+        if let Ok(mut guard) = self.delay_play_timers.lock() {
+            for (idx, snap) in snaps.iter().enumerate() {
+                let Some((timer_id, deadline)) = guard[idx].as_ref() else {
+                    continue;
+                };
+                let valid = !snap.is_playing
+                    && snap
+                        .sound_id
+                        .as_deref()
+                        .is_some_and(|id| id == timer_id.as_str());
+                if !valid {
+                    guard[idx] = None;
+                } else if now >= *deadline {
+                    guard[idx] = None;
+                    to_fire[idx] = true;
+                } else {
+                    any_active = true;
+                }
+            }
+        }
+
+        if to_fire[0] {
+            self.deck_play(DeckId::A);
+        }
+        if to_fire[1] {
+            self.deck_play(DeckId::B);
+        }
+        any_active
+    }
+
+    /// Computes rounded (`0.0..=1.0`) downsampled waveform peaks for remote DJ clients.
+    pub fn dj_waveform_peaks(
+        &self,
+        sound_id: &str,
+        audio_path: Option<&Path>,
+        num_bars: usize,
+    ) -> Option<Vec<f32>> {
+        let round_peaks = |samples: &[f32]| -> Vec<f32> {
+            mixer::compute_waveform_peaks(samples, num_bars)
+                .into_iter()
+                .map(|v| (v * 1000.0).round() / 1000.0)
+                .collect()
+        };
+
+        if let Some(samples) = self.cached_decoded_samples(sound_id) {
+            return Some(round_peaks(&samples));
+        }
+        let path = audio_path?;
+        let resolved = AppConfig::resolve_asset_path(path);
+        let decoded = mixer::decode_audio_file(&resolved).ok()?;
+        Some(round_peaks(&decoded.samples))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_delay_play_timer_toggles_expires_and_cancels_on_track_change() {
+        let engine = AudioEngine::new(&AudioRoutingConfig::default());
+        let sound_a = SoundItem::new("Track A", PathBuf::from("a.wav"), None, 1.0);
+        let sound_b = SoundItem::new("Track B", PathBuf::from("b.wav"), None, 1.0);
+        let active_a = Arc::new(ActiveSoundData {
+            id: sound_a.id.clone(),
+            title: sound_a.title.clone(),
+            samples: Arc::new(vec![0.1; 4_800]),
+            frame_count: 2_400,
+            trim_start_frame: 0,
+            trim_end_frame: 2_400,
+            volume_trim: 1.0,
+        });
+        let active_b = Arc::new(ActiveSoundData {
+            id: sound_b.id.clone(),
+            title: sound_b.title.clone(),
+            samples: Arc::new(vec![0.1; 4_800]),
+            frame_count: 2_400,
+            trim_start_frame: 0,
+            trim_end_frame: 2_400,
+            volume_trim: 1.0,
+        });
+
+        engine.backend.deck_load(DeckId::A, active_a);
+        assert!(engine.deck_delay_countdown_secs(DeckId::A).is_none());
+
+        engine.deck_toggle_delay_play(DeckId::A);
+        let rem = engine
+            .deck_delay_countdown_secs(DeckId::A)
+            .expect("countdown active");
+        assert!(rem > 2.5 && rem <= 3.0);
+        assert!(engine.tick_deck_delay_play());
+
+        // Toggling again cancels cleanly.
+        engine.deck_toggle_delay_play(DeckId::A);
+        assert!(engine.deck_delay_countdown_secs(DeckId::A).is_none());
+
+        // Expired deadline triggers playback on tick.
+        if let Ok(mut guard) = engine.delay_play_timers.lock() {
+            guard[DeckId::A.index()] =
+                Some((sound_a.id.clone(), Instant::now() - Duration::from_millis(10)));
+        }
+        assert!(!engine.tick_deck_delay_play());
+        assert!(engine.deck_snapshot(DeckId::A).is_playing);
+
+        // Switching track cancels any pending timer for the old track.
+        engine.deck_stop(DeckId::A);
+        engine.deck_toggle_delay_play(DeckId::A);
+        assert!(engine.deck_delay_countdown_secs(DeckId::A).is_some());
+        engine.backend.deck_load(DeckId::A, active_b);
+        assert!(engine.deck_delay_countdown_secs(DeckId::A).is_none());
+        assert!(!engine.tick_deck_delay_play());
     }
 }
