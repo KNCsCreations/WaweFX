@@ -49,6 +49,9 @@
     touch-action: manipulation;
     cursor: pointer;
   }
+  [hidden] {
+    display: none !important;
+  }
   .touch-ctrl {
     touch-action: none !important;
     user-select: none !important;
@@ -60,6 +63,14 @@
     height: 100dvh;
     width: 100%;
     overflow: hidden;
+  }
+  #appShell[data-mode="soundboard"] .dj-shell {
+    display: none !important;
+  }
+  #appShell[data-mode="dj"] .sb-workspace,
+  #appShell[data-mode="dj"] .sb-only,
+  #appShell[data-mode="dj"] #sbSeekRow {
+    display: none !important;
   }
 
   /* ---- Global Top Header / Toolbar ---- */
@@ -456,6 +467,7 @@
     color: var(--pad-text);
     font-size: 0.68rem;
     font-weight: 800;
+    white-space: nowrap;
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -601,17 +613,20 @@
   }
 
   .deck-pitch-col {
-    width: 54px;
+    width: 76px;
+    min-width: 76px;
     flex-shrink: 0;
     display: flex;
     flex-direction: column;
     align-items: center;
-    gap: 4px;
+    gap: 5px;
+    min-height: 0;
   }
   .v-fader-wrap {
-    flex: 1;
+    flex: 1 1 0;
     width: 100%;
-    min-height: 70px;
+    min-height: 0;
+    padding: 8px 0;
     position: relative;
     display: flex;
     align-items: center;
@@ -634,15 +649,36 @@
     transform: translate(-50%, 50%); pointer-events: none;
     box-shadow: 0 1px 4px rgba(0,0,0,0.4);
   }
+  .nudge-caption {
+    font-size: 0.56rem;
+    font-weight: 800;
+    letter-spacing: 0.05em;
+    opacity: 0.65;
+    line-height: 1;
+    white-space: nowrap;
+  }
+  .nudge-row {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 4px;
+    width: 100%;
+    flex-shrink: 0;
+  }
   .nudge-btn {
     width: 100%;
-    height: 24px;
+    height: 26px;
+    padding: 0 2px;
     border-radius: 5px;
     border: 1px solid rgba(148, 163, 184, 0.24);
     background: var(--bg-toolbar);
     color: var(--pad-text);
-    font-size: 0.65rem;
-    font-weight: 800;
+    font-size: 0.8rem;
+    font-weight: 900;
+    line-height: 1;
+    white-space: nowrap;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
   }
   .nudge-btn.held {
     background: var(--deck-accent);
@@ -658,15 +694,17 @@
     padding: 8px;
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 8px;
     min-width: 0;
     min-height: 0;
+    overflow: hidden;
   }
   .mixer-strips {
-    flex: 1;
+    flex: 1 1 0;
     min-height: 0;
+    overflow: hidden;
     display: grid;
-    grid-template-columns: 1fr 1fr;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
     gap: 6px;
   }
   .mixer-strip {
@@ -679,6 +717,7 @@
     gap: 5px;
     min-width: 0;
     min-height: 0;
+    overflow: hidden;
     --deck-accent: var(--accent);
     --deck-fg: var(--accent-fg);
   }
@@ -775,20 +814,37 @@
   }
 
   .strip-fader-row {
-    flex: 1;
-    min-height: 64px;
+    flex: 1 1 0;
+    min-height: 44px;
+    overflow: hidden;
     display: flex;
     align-items: stretch;
     justify-content: center;
-    gap: 10px;
+    gap: 8px;
     padding-top: 2px;
+  }
+  .strip-vol-wrap {
+    flex: 1 1 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 2px;
+  }
+  .strip-vol-lbl {
+    font-size: 0.56rem;
+    font-weight: 800;
+    letter-spacing: 0.04em;
+    opacity: 0.7;
+    white-space: nowrap;
+    flex-shrink: 0;
   }
   .meter-bar {
     width: 10px;
     display: flex;
     flex-direction: column-reverse;
     gap: 2px;
-    padding: 2px 0;
+    padding: 6px 0;
   }
   .meter-seg {
     flex: 1;
@@ -800,11 +856,13 @@
   .meter-seg.on-high { background: #EF4444; }
 
   .xfade-box {
-    flex-shrink: 0;
+    flex: 0 0 auto;
+    position: relative;
+    z-index: 2;
     display: flex;
     flex-direction: column;
     gap: 3px;
-    padding: 4px 6px 2px;
+    padding: 6px 8px 4px;
     border-radius: 8px;
     background: color-mix(in srgb, var(--bg-toolbar) 72%, transparent);
     border: 1px solid rgba(148, 163, 184, 0.14);
@@ -914,11 +972,35 @@
     border: none;
     font-size: 0.66rem;
     font-weight: 900;
+    white-space: nowrap;
   }
   .load-badge.load-a { background: color-mix(in srgb, var(--accent) 26%, var(--pad-bg)); color: var(--accent); border: 1px solid color-mix(in srgb, var(--accent) 60%, transparent); }
   .load-badge.load-b { background: color-mix(in srgb, var(--accent-b) 26%, var(--pad-bg)); color: var(--accent-b); border: 1px solid color-mix(in srgb, var(--accent-b) 60%, transparent); }
   .load-badge.loaded { background: var(--accent); color: var(--accent-fg); }
   .load-badge.load-b.loaded { background: var(--accent-b); color: var(--accent-b-fg); }
+
+  /* Tablet / Landscape (~72% DJ Console + ~28% Quick Jingles Dock) */
+  @media (min-width: 768px) {
+    .dj-console {
+      flex: 1 1 72%;
+      min-height: 0;
+    }
+    .dj-dock {
+      flex: 0 1 28%;
+      max-height: 28%;
+      min-height: 108px;
+    }
+    .dj-dock.collapsed {
+      flex: 0 0 auto;
+      min-height: 0;
+      max-height: none;
+    }
+    .dock-scroll {
+      flex: 1;
+      min-height: 0;
+      align-items: center;
+    }
+  }
 
   /* Sticky phone crossfader (shown < 768px) */
   .phone-sticky-xfade {
@@ -964,7 +1046,7 @@
 </style>
 </head>
 <body>
-<div class="app-shell">
+<div id="appShell" class="app-shell" data-mode="soundboard">
   <header class="toolbar">
     <div class="toolbar-top">
       <div class="btn-group">
@@ -1074,6 +1156,7 @@
 
 <script>
 (() => {
+  const appShell = document.getElementById('appShell');
   const modeBtnSoundboard = document.getElementById('modeBtnSoundboard');
   const modeBtnDj = document.getElementById('modeBtnDj');
   const soundboardShell = document.getElementById('soundboardShell');
@@ -1148,14 +1231,18 @@
     if (fromUser) userOverrodeMode = true;
     uiMode = next;
     const isDj = next === 'dj';
+    appShell.dataset.mode = next;
     modeBtnSoundboard.classList.toggle('active', !isDj);
     modeBtnDj.classList.toggle('active', isDj);
     soundboardShell.hidden = isDj;
-    sbSeekRow.style.display = isDj ? 'none' : 'flex';
-    document.querySelectorAll('.sb-only').forEach((el) => { el.style.display = isDj ? 'none' : ''; });
+    sbSeekRow.hidden = isDj;
     djShell.hidden = !isDj;
     if (isDj) {
-      renderDjView();
+      requestAnimationFrame(() => {
+        renderDjView();
+        drawDeckWaveform('A');
+        drawDeckWaveform('B');
+      });
       if (fromUser) sendCmd({ cmd: 'dj_set_mode', mode: 'dj' });
     } else if (fromUser) {
       sendCmd({ cmd: 'dj_set_mode', mode: 'soundboard' });
@@ -1488,7 +1575,8 @@
     let lastTapTs = 0;
 
     function computeVal(ev) {
-      const r = el.getBoundingClientRect();
+      const track = el.querySelector('.v-fader-track, .bipolar-rail, .xfade-rail') || el;
+      const r = track.getBoundingClientRect();
       const norm = axis === 'y'
         ? Math.min(1, Math.max(0, (r.bottom - ev.clientY) / Math.max(1, r.height)))
         : Math.min(1, Math.max(0, (ev.clientX - r.left) / Math.max(1, r.width)));
@@ -1618,8 +1706,11 @@
               <div class="v-fader-knob" data-el="pitchKnob" style="bottom: 33.333%;"></div>
             </div>
           </div>
-          <button class="nudge-btn touch-ctrl" data-act="nudge-minus" type="button">&lt; Nudge</button>
-          <button class="nudge-btn touch-ctrl" data-act="nudge-plus" type="button">Nudge &gt;</button>
+          <span class="nudge-caption">NUDGE</span>
+          <div class="nudge-row">
+            <button class="nudge-btn touch-ctrl" data-act="nudge-minus" title="Hold to nudge tempo -6%" type="button">&minus;</button>
+            <button class="nudge-btn touch-ctrl" data-act="nudge-plus" title="Hold to nudge tempo +6%" type="button">+</button>
+          </div>
           <button class="mini-btn" style="width:100%" data-act="pitch-reset" type="button">1.00x</button>
         </div>
       </div>
@@ -1794,11 +1885,14 @@
         </div>
       </div>
       <div class="strip-fader-row">
-        <div class="v-fader-wrap touch-ctrl" data-el="volArea">
-          <div class="v-fader-track">
-            <div class="v-fader-mid" style="bottom: 66.666%;"></div>
-            <div class="v-fader-knob" data-el="volKnob" style="bottom: 66.666%;"></div>
+        <div class="strip-vol-wrap">
+          <div class="v-fader-wrap touch-ctrl" data-el="volArea">
+            <div class="v-fader-track">
+              <div class="v-fader-mid" style="bottom: 66.666%;"></div>
+              <div class="v-fader-knob" data-el="volKnob" style="bottom: 66.666%;"></div>
+            </div>
           </div>
+          <span class="strip-vol-lbl">VOL ${deck}</span>
         </div>
         <div class="meter-bar" data-el="meter">${meterSegs}</div>
       </div>
