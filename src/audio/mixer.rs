@@ -3177,20 +3177,20 @@ fn open_output_stream(
 #[derive(Clone, Copy)]
 enum DeckRoute {
     Master(f32),
-    Cue,
+    Cue(f32),
     Muted,
 }
 
 impl DeckRoute {
-    fn new(role: OutputRole, pfl: bool, gain: f32) -> Self {
+    fn new(role: OutputRole, pfl: bool, deck_gain: f32, xfade_gain: f32) -> Self {
         match (pfl, role) {
-            (false, _) => Self::Master(gain),
+            (false, _) => Self::Master(deck_gain * xfade_gain),
             (
                 true,
                 OutputRole::Headphones {
                     shares_cable: false,
                 },
-            ) => Self::Cue,
+            ) => Self::Cue(deck_gain),
             (true, _) => Self::Muted,
         }
     }
@@ -3199,7 +3199,7 @@ impl DeckRoute {
     fn master_gain(self) -> f32 {
         match self {
             Self::Master(gain) => gain,
-            Self::Cue | Self::Muted => 0.0,
+            Self::Cue(_) | Self::Muted => 0.0,
         }
     }
 
@@ -3207,7 +3207,7 @@ impl DeckRoute {
     fn mix(self, pre: (f32, f32), master: (f32, f32), volume: f32) -> (f32, f32) {
         let (l, r) = match self {
             Self::Master(_) => master,
-            Self::Cue => pre,
+            Self::Cue(cue_gain) => (pre.0 * cue_gain, pre.1 * cue_gain),
             // Even a zero master gain can still leave an audible echo tail.
             Self::Muted => return (0.0, 0.0),
         };
@@ -3272,8 +3272,8 @@ where
                     base_rate_step,
                 );
                 let (xfade_a, xfade_b) = crossfader_gains(shared.crossfader());
-                let route_a = DeckRoute::new(role, deck_pfl[0], deck_gain[0] * xfade_a);
-                let route_b = DeckRoute::new(role, deck_pfl[1], deck_gain[1] * xfade_b);
+                let route_a = DeckRoute::new(role, deck_pfl[0], deck_gain[0], xfade_a);
+                let route_b = DeckRoute::new(role, deck_pfl[1], deck_gain[1], xfade_b);
 
                 let playing_flag = shared.is_playing.load(Ordering::Acquire)
                     && !shared.scrub_paused.load(Ordering::Acquire);
@@ -4538,18 +4538,25 @@ mod tests {
         let pre = (0.5, -0.25);
         // Model a nonzero echo return even when the channel fader is closed.
         let master = (-0.25, 0.75);
-        for gain in [0.0, 0.5, 1.0, 1.5] {
-            let cue = DeckRoute::new(headphones, true, gain);
-            assert_eq!(cue.mix(pre, master, 0.5), (0.25, -0.125));
-            assert_eq!(cue.mix(pre, master, 0.0), (0.0, 0.0));
-            for role in [OutputRole::VirtualMic, shared_output] {
-                let muted = DeckRoute::new(role, true, gain);
-                assert_eq!(muted.mix(pre, master, 1.0), (0.0, 0.0));
-            }
-            for role in [headphones, OutputRole::VirtualMic, shared_output] {
-                let normal = DeckRoute::new(role, false, gain);
-                assert_eq!(normal.master_gain(), gain);
-                assert_eq!(normal.mix(pre, master, 0.5), (-0.125, 0.375));
+        for deck_gain in [0.0, 0.5, 1.0, 1.5] {
+            for xfade_gain in [0.0, 0.5, 1.0] {
+                let cue = DeckRoute::new(headphones, true, deck_gain, xfade_gain);
+                assert_eq!(cue.master_gain(), 0.0);
+                assert_eq!(
+                    cue.mix(pre, master, 0.5),
+                    (pre.0 * deck_gain * 0.5, pre.1 * deck_gain * 0.5)
+                );
+                assert_eq!(cue.mix(pre, master, 0.0), (0.0, 0.0));
+                for role in [OutputRole::VirtualMic, shared_output] {
+                    let muted = DeckRoute::new(role, true, deck_gain, xfade_gain);
+                    assert_eq!(muted.master_gain(), 0.0);
+                    assert_eq!(muted.mix(pre, master, 1.0), (0.0, 0.0));
+                }
+                for role in [headphones, OutputRole::VirtualMic, shared_output] {
+                    let normal = DeckRoute::new(role, false, deck_gain, xfade_gain);
+                    assert_eq!(normal.master_gain(), deck_gain * xfade_gain);
+                    assert_eq!(normal.mix(pre, master, 0.5), (-0.125, 0.375));
+                }
             }
         }
     }
@@ -4596,8 +4603,8 @@ mod tests {
             let mut cable = (0.0, 0.0);
             for (i, d) in states.iter_mut().enumerate() {
                 let pfl = shared.decks[i].pfl_cue.load(Ordering::Acquire);
-                let monitor = DeckRoute::new(headphones, pfl, [a, b][i]);
-                let send = DeckRoute::new(OutputRole::VirtualMic, pfl, [a, b][i]);
+                let monitor = DeckRoute::new(headphones, pfl, 1.0, [a, b][i]);
+                let send = DeckRoute::new(OutputRole::VirtualMic, pfl, 1.0, [a, b][i]);
                 let start = d.pos_frames;
                 let mut frame = ((0.0, 0.0), (0.0, 0.0), 0.0);
                 for _ in 0..512 {
@@ -4627,7 +4634,7 @@ mod tests {
     #[test]
     fn pfl_preview_cannot_return_through_echo_after_release() {
         let mut dsp = DeckDspChain::new(48000.0);
-        let preview = DeckRoute::new(OutputRole::VirtualMic, true, 1.0);
+        let preview = DeckRoute::new(OutputRole::VirtualMic, true, 1.0, 1.0);
         for _ in 0..4800 {
             let send = preview.master_gain() * 0.75;
             dsp.process_post_fader(send, -send, false, 0.05);
