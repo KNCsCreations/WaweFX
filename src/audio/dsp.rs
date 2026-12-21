@@ -1,4 +1,4 @@
-use std::f64::consts::PI;
+use std::f64::consts::{PI, SQRT_2};
 
 /// DJ 3-band EQ range (`-24 dB` cut to `+6 dB` boost) and `-60 dB` full kill attenuation.
 pub const EQ_MIN_DB: f32 = -24.0;
@@ -74,7 +74,7 @@ impl BiquadCoeffs {
         let w0 = (2.0 * PI * freq_hz.clamp(20.0, sr * 0.45)) / sr;
         let cos_w0 = w0.cos();
         let sin_w0 = w0.sin();
-        let alpha = (sin_w0 / 2.0) * ((a + 1.0 / a) * (1.0 / 0.7071 - 1.0) + 2.0).max(0.01).sqrt();
+        let alpha = (sin_w0 / 2.0) * ((a + 1.0 / a) * (SQRT_2 - 1.0) + 2.0).max(0.01).sqrt();
         let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
 
         let a0 = (a + 1.0) + (a - 1.0) * cos_w0 + two_sqrt_a_alpha;
@@ -101,7 +101,7 @@ impl BiquadCoeffs {
         let w0 = (2.0 * PI * freq_hz.clamp(20.0, sr * 0.45)) / sr;
         let cos_w0 = w0.cos();
         let sin_w0 = w0.sin();
-        let alpha = (sin_w0 / 2.0) * ((a + 1.0 / a) * (1.0 / 0.7071 - 1.0) + 2.0).max(0.01).sqrt();
+        let alpha = (sin_w0 / 2.0) * ((a + 1.0 / a) * (SQRT_2 - 1.0) + 2.0).max(0.01).sqrt();
         let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
 
         let a0 = (a + 1.0) - (a - 1.0) * cos_w0 + two_sqrt_a_alpha;

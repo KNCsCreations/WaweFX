@@ -426,7 +426,10 @@ pub struct WaweFxApp {
 struct BpmAnalysisResult {
     deck: DeckId,
     sound_id: String,
-    bpm: Option<f32>,
+    path: PathBuf,
+    previous: (Option<f32>, Option<f32>),
+    grid: Option<bpm::BeatGrid>,
+    force: bool,
 }
 
 struct PendingVideoDrop {
@@ -481,32 +484,37 @@ impl WaweFxApp {
         }
     }
 
-    fn start_deck_bpm_analysis(&mut self, ctx: &egui::Context, deck: DeckId, sound: &SoundItem) {
-        if let Some(cached_bpm) = sound.bpm {
-            self.audio.deck_set_base_bpm(deck, Some(cached_bpm));
-            self.audio.deck_set_bpm_analyzing(deck, false);
+    fn start_deck_bpm_analysis(
+        &mut self,
+        ctx: &egui::Context,
+        deck: DeckId,
+        sound: &SoundItem,
+        force: bool,
+    ) {
+        if !force && !sound.needs_beat_analysis() {
             return;
         }
-
         let Some(samples) = self.audio.cached_decoded_samples(&sound.id) else {
-            self.audio.deck_set_base_bpm(deck, None);
             self.audio.deck_set_bpm_analyzing(deck, false);
             return;
         };
-
-        self.audio.deck_set_base_bpm(deck, None);
         self.audio.deck_set_bpm_analyzing(deck, true);
         let sound_id = sound.id.clone();
+        let path = sound.audio_path.clone();
+        let previous = (sound.bpm, sound.beat_offset_secs);
         let ui_ctx = ctx.clone();
         let (tx, rx) = mpsc::channel();
         if thread::Builder::new()
-            .name("wawefx-bpm-analyze".to_string())
+            .name("wawefx-beat-analysis".to_string())
             .spawn(move || {
-                let detected = bpm::estimate_bpm(&samples, TARGET_SAMPLE_RATE);
+                let grid = bpm::analyze_beats(&samples, TARGET_SAMPLE_RATE);
                 let _ = tx.send(BpmAnalysisResult {
                     deck,
                     sound_id,
-                    bpm: detected,
+                    path,
+                    previous,
+                    grid,
+                    force,
                 });
                 ui_ctx.request_repaint();
             })
@@ -515,6 +523,19 @@ impl WaweFxApp {
             self.pending_bpm_jobs.push(rx);
         } else {
             self.audio.deck_set_bpm_analyzing(deck, false);
+        }
+    }
+
+    fn analyze_loaded_track(&mut self, ctx: &egui::Context, deck: DeckId, force: bool) {
+        let snap = self.audio.deck_snapshot(deck);
+        if let Some(item) = self
+            .config
+            .sounds
+            .iter()
+            .find(|s| Some(&s.id) == snap.sound_id.as_ref())
+            .cloned()
+        {
+            self.start_deck_bpm_analysis(ctx, deck, &item, force);
         }
     }
 
@@ -753,6 +774,8 @@ impl WaweFxApp {
                 existing.shortcut = normalized_shortcut;
                 if audio_changed {
                     existing.bpm = None;
+                    existing.beat_offset_secs = None;
+                    existing.grid_source = crate::config::BeatGridSource::Legacy;
                     existing.hot_cues = [None; 4];
                     self.audio.invalidate_cached_sound(&edit_id);
                 }
@@ -784,6 +807,8 @@ impl WaweFxApp {
                 trim_end,
                 shortcut: normalized_shortcut,
                 bpm: None,
+                beat_offset_secs: None,
+                grid_source: Default::default(),
                 hot_cues: [None; 4],
             };
             self.config.sounds.push(new_item);
@@ -797,41 +822,49 @@ fn apply_bpm_analysis_result_to_state(
     audio: &AudioEngine,
     res: BpmAnalysisResult,
 ) -> (bool, bool) {
-    let mut config_dirty = false;
-    let existing_cfg_bpm = config
-        .sounds
-        .iter()
-        .find(|s| s.id == res.sound_id)
-        .and_then(|s| s.bpm);
-
     let snap = audio.deck_snapshot(res.deck);
-    if snap.sound_id.as_deref() == Some(res.sound_id.as_str()) {
-        if snap.base_bpm.is_none() {
-            audio.deck_set_base_bpm(res.deck, existing_cfg_bpm.or(res.bpm));
+    let same_track = snap.sound_id.as_deref() == Some(&res.sound_id);
+    let Some(item) = config
+        .sounds
+        .iter_mut()
+        .find(|s| s.id == res.sound_id && s.audio_path == res.path)
+    else {
+        return (false, false);
+    };
+    // A TAP, a manual grid correction or an audio replacement wins a race
+    // against an old job, including jobs started from the phone.
+    if (item.bpm, item.beat_offset_secs) != res.previous || (same_track && !snap.bpm_analyzing) {
+        if same_track {
+            audio.deck_set_bpm_analyzing(res.deck, false);
         }
-        audio.deck_set_bpm_analyzing(res.deck, false);
+        return (false, true);
     }
-
-    if let Some(detected) = res.bpm
-        && existing_cfg_bpm.is_none()
+    let Some(mut grid) = res.grid else {
+        if same_track {
+            audio.deck_set_bpm_analyzing(res.deck, false);
+        }
+        return (false, true);
+    };
+    // A repeating break with a verified downbeat is evidence for an octave
+    // error in the old cache. Keep unrelated custom tempos on migration.
+    if !res.force
+        && let Some(old) = item.bpm
+        && (old - grid.bpm).abs() > 1.5
+        && !(grid.downbeat.is_some() && (old * 2.0 / grid.bpm - 1.0).abs() < 0.05)
     {
-        if let Some(item) = config.sounds.iter_mut().find(|s| s.id == res.sound_id)
-            && item.bpm.is_none()
-        {
-            item.bpm = Some(detected);
-            config_dirty = true;
-        }
-        let other = res.deck.other();
-        let other_snap = audio.deck_snapshot(other);
-        if other_snap.sound_id.as_deref() == Some(res.sound_id.as_str())
-            && other_snap.base_bpm.is_none()
-        {
-            audio.deck_set_base_bpm(other, Some(detected));
-            audio.deck_set_bpm_analyzing(other, false);
+        grid = bpm::BeatGrid::new(
+            old,
+            item.beat_offset_secs.unwrap_or(grid.offset_secs) as f64,
+        )
+        .unwrap_or(grid);
+    }
+    item.save_beat_grid(grid, false);
+    for deck in [res.deck, res.deck.other()] {
+        if audio.deck_snapshot(deck).sound_id.as_deref() == Some(&res.sound_id) {
+            audio.deck_set_grid(deck, grid);
         }
     }
-
-    (config_dirty, true)
+    (true, true)
 }
 
 fn resolve_edited_image_path(
@@ -998,9 +1031,13 @@ impl eframe::App for WaweFxApp {
                         self.config.sounds.insert(to, item);
                     }
                 }
-                DesktopSyncNotice::SetSoundBpm { sound_id, bpm } => {
+                DesktopSyncNotice::AnalyzeDeck { deck, force } => {
+                    self.analyze_loaded_track(ctx, deck, force);
+                    continue;
+                }
+                DesktopSyncNotice::SetSoundBpm { sound_id, grid } => {
                     if let Some(item) = self.config.sounds.iter_mut().find(|s| s.id == sound_id) {
-                        item.bpm = Some(bpm);
+                        item.save_beat_grid(grid, true);
                     }
                 }
                 DesktopSyncNotice::SetHotCue {
@@ -1235,7 +1272,7 @@ impl eframe::App for WaweFxApp {
             match self.audio.load_deck_track(deck, &sound) {
                 Ok(()) => {
                     self.last_error = None;
-                    self.start_deck_bpm_analysis(ctx, deck, &sound);
+                    self.start_deck_bpm_analysis(ctx, deck, &sound, false);
                     sync_dirty = true;
                 }
                 Err(err) => {
@@ -1247,19 +1284,20 @@ impl eframe::App for WaweFxApp {
                 }
             }
         }
-        if let Some((deck, new_bpm)) = dj_action.set_deck_bpm {
-            self.audio.deck_set_base_bpm(deck, Some(new_bpm));
-            self.audio.deck_set_bpm_analyzing(deck, false);
+        if let Some(deck) = dj_action.reanalyze {
+            self.analyze_loaded_track(ctx, deck, true);
+        }
+        if let Some((deck, grid)) = dj_action.set_grid {
+            self.audio.deck_set_grid(deck, grid);
             sync_dirty = true;
             if let Some(sound_id) = self.audio.deck_snapshot(deck).sound_id {
                 if let Some(item) = self.config.sounds.iter_mut().find(|s| s.id == sound_id) {
-                    item.bpm = Some(new_bpm);
+                    item.save_beat_grid(grid, true);
                     config_dirty = true;
                 }
                 let other = deck.other();
                 if self.audio.deck_snapshot(other).sound_id.as_deref() == Some(sound_id.as_str()) {
-                    self.audio.deck_set_base_bpm(other, Some(new_bpm));
-                    self.audio.deck_set_bpm_analyzing(other, false);
+                    self.audio.deck_set_grid(other, grid);
                 }
             }
         }
@@ -1888,10 +1926,6 @@ impl WaweFxApp {
     fn sync_midi_leds(&mut self) {
         let snap_a = self.audio.deck_snapshot(DeckId::A);
         let snap_b = self.audio.deck_snapshot(DeckId::B);
-        let synced = match (snap_a.effective_bpm, snap_b.effective_bpm) {
-            (Some(a), Some(b)) => (a - b).abs() < 0.1,
-            _ => false,
-        };
         let hot_cues_flags = |sound_id: Option<&str>| -> [bool; 4] {
             sound_id
                 .and_then(|id| self.config.sounds.iter().find(|s| s.id == id))
@@ -1902,7 +1936,7 @@ impl WaweFxApp {
             deck_a: DeckLedState {
                 playing: snap_a.is_playing,
                 loop_enabled: snap_a.loop_enabled,
-                synced,
+                synced: snap_a.synced,
                 key_lock: snap_a.key_lock,
                 pfl: snap_a.pfl_cue,
                 echo_out: snap_a.echo_out,
@@ -1914,7 +1948,7 @@ impl WaweFxApp {
             deck_b: DeckLedState {
                 playing: snap_b.is_playing,
                 loop_enabled: snap_b.loop_enabled,
-                synced,
+                synced: snap_b.synced,
                 key_lock: snap_b.key_lock,
                 pfl: snap_b.pfl_cue,
                 echo_out: snap_b.echo_out,
@@ -3045,6 +3079,8 @@ mod tests {
                 trim_end: 0.85,
                 shortcut: Some("Ctrl+F1".to_string()),
                 bpm: Some(124.0),
+                beat_offset_secs: Some(0.13),
+                grid_source: Default::default(),
                 hot_cues: [None; 4],
             },
             SoundItem {
@@ -3058,6 +3094,8 @@ mod tests {
                 trim_end: 1.0,
                 shortcut: None,
                 bpm: None,
+                beat_offset_secs: None,
+                grid_source: Default::default(),
                 hot_cues: [None; 4],
             },
         ];
@@ -3080,18 +3118,7 @@ mod tests {
         assert_eq!(cfg.sounds[2].id, "other-2");
     }
 
-    #[test]
-    fn manual_bpm_is_not_overwritten_by_late_auto_analysis() {
-        use std::path::PathBuf;
-
-        use super::{BpmAnalysisResult, apply_bpm_analysis_result_to_state};
-        use crate::audio::{AudioEngine, DeckId};
-        use crate::config::{AppConfig, SoundItem};
-
-        let mut cfg = AppConfig::default();
-        let mut item = SoundItem::new("Track", PathBuf::from("sounds/t.wav"), None, 2.0);
-        let id = item.id.clone();
-
+    fn bpm_test_track() -> crate::config::SoundItem {
         let dir = std::env::temp_dir().join(format!("wawefx_bpm_race_{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let wav_path = dir.join("t.wav");
@@ -3113,12 +3140,109 @@ mod tests {
         wav.extend_from_slice(&data_bytes.to_le_bytes());
         wav.resize(44 + data_bytes as usize, 0);
         std::fs::write(&wav_path, &wav).unwrap();
-        item.audio_path = wav_path;
-        cfg.sounds.push(item.clone());
+        crate::config::SoundItem::new("Track", wav_path, None, 1.0)
+    }
 
+    #[test]
+    fn legacy_bpm_gains_a_grid_and_explicit_reanalysis_updates_both_decks() {
+        use super::{BpmAnalysisResult, apply_bpm_analysis_result_to_state};
+        use crate::audio::{AudioEngine, DeckId, bpm::BeatGrid};
+        use crate::config::AppConfig;
+
+        let mut cfg = AppConfig::default();
+        let mut item = bpm_test_track();
+        item.bpm = Some(90.0);
+        cfg.sounds.push(item.clone());
+        let audio = AudioEngine::new(&cfg.audio);
+        let (a, b) = (DeckId::A, DeckId::B);
+        for id in [a, b] {
+            audio.load_deck_track(id, &item).unwrap();
+            assert!(audio.deck_snapshot(id).bpm_analyzing);
+        }
+        let detected = BeatGrid::new(179.873, 0.125).unwrap();
+        for force in [false, true] {
+            audio.deck_set_bpm_analyzing(a, true);
+            let result = BpmAnalysisResult {
+                deck: a,
+                sound_id: item.id.clone(),
+                path: item.audio_path.clone(),
+                previous: (cfg.sounds[0].bpm, cfg.sounds[0].beat_offset_secs),
+                grid: Some(detected),
+                force,
+            };
+            assert_eq!(
+                apply_bpm_analysis_result_to_state(&mut cfg, &audio, result),
+                (true, true)
+            );
+            let expected = if force { detected.bpm } else { 90.0 };
+            assert_eq!(cfg.sounds[0].bpm, Some(expected));
+            for id in [a, b] {
+                let snap = audio.deck_snapshot(id);
+                assert_eq!(snap.base_bpm, Some(expected));
+                assert_eq!(snap.beat_offset_secs, detected.offset_secs);
+                assert!(!snap.bpm_analyzing);
+            }
+        }
+        audio.load_deck_track(b, &cfg.sounds[0]).unwrap();
+        assert_eq!(audio.deck_snapshot(b).grid(), Some(detected));
+        assert!(!audio.deck_snapshot(b).bpm_analyzing);
+        let _ = std::fs::remove_dir_all(item.audio_path.parent().unwrap());
+    }
+
+    #[test]
+    fn old_half_time_grid_is_corrected_once_and_manual_edits_are_kept() {
+        use super::{BpmAnalysisResult, apply_bpm_analysis_result_to_state};
+        use crate::audio::{AudioEngine, DeckId, bpm::BeatGrid};
+        use crate::config::AppConfig;
+
+        let mut cfg = AppConfig::default();
+        let mut item = bpm_test_track();
+        item.bpm = Some(86.1);
+        item.beat_offset_secs = Some(0.367);
+        cfg.sounds.push(item.clone());
+        let audio = AudioEngine::new(&cfg.audio);
+        let deck = DeckId::A;
+        audio.load_deck_track(deck, &item).unwrap();
+        assert!(audio.deck_snapshot(deck).bpm_analyzing);
+        let grid = BeatGrid::new(174.25, 0.175).unwrap().with_downbeat(Some(2));
+        let result = BpmAnalysisResult {
+            deck,
+            sound_id: item.id.clone(),
+            path: item.audio_path.clone(),
+            previous: (item.bpm, item.beat_offset_secs),
+            grid: Some(grid),
+            force: false,
+        };
+        assert_eq!(
+            apply_bpm_analysis_result_to_state(&mut cfg, &audio, result),
+            (true, true)
+        );
+        assert_eq!(audio.deck_snapshot(deck).grid(), Some(grid));
+        audio.load_deck_track(deck, &cfg.sounds[0]).unwrap();
+        assert_eq!(audio.deck_snapshot(deck).grid(), Some(grid));
+        assert!(!audio.deck_snapshot(deck).bpm_analyzing);
+        let half = grid.retime(grid.bpm * 0.5, 1.0).unwrap();
+        cfg.sounds[0].save_beat_grid(half, true);
+        audio.load_deck_track(deck, &cfg.sounds[0]).unwrap();
+        assert_eq!(audio.deck_snapshot(deck).base_bpm, Some(half.bpm));
+        assert!(!audio.deck_snapshot(deck).bpm_analyzing);
+        let _ = std::fs::remove_dir_all(item.audio_path.parent().unwrap());
+    }
+
+    #[test]
+    fn manual_bpm_is_not_overwritten_by_late_auto_analysis() {
+        use super::{BpmAnalysisResult, apply_bpm_analysis_result_to_state};
+        use crate::audio::{AudioEngine, DeckId};
+        use crate::config::AppConfig;
+
+        let mut cfg = AppConfig::default();
+        let item = bpm_test_track();
+        let id = item.id.clone();
+        let dir = item.audio_path.parent().unwrap();
+        cfg.sounds.push(item.clone());
         let audio = AudioEngine::new(&cfg.audio);
         audio.load_deck_track(DeckId::A, &item).unwrap();
-        audio.deck_set_bpm_analyzing(DeckId::A, true);
+        assert!(audio.deck_snapshot(DeckId::A).bpm_analyzing);
 
         // User manually taps 135.0 BPM while background analysis is still running.
         audio.deck_set_base_bpm(DeckId::A, Some(135.0));
@@ -3131,7 +3255,10 @@ mod tests {
             BpmAnalysisResult {
                 deck: DeckId::A,
                 sound_id: id,
-                bpm: Some(92.4),
+                path: item.audio_path.clone(),
+                previous: (None, None),
+                grid: crate::audio::bpm::BeatGrid::new(92.4, 0.0),
+                force: false,
             },
         );
         assert!(!cfg_dirty);
@@ -3141,7 +3268,7 @@ mod tests {
         assert_eq!(snap.base_bpm, Some(135.0));
         assert!(!snap.bpm_analyzing);
 
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

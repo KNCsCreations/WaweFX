@@ -175,6 +175,11 @@ pub struct DjDeckStateDto {
     pub loop_enabled: bool,
     pub hot_cues: [Option<f32>; 4],
     pub base_bpm: Option<f32>,
+    pub beat_offset_sec: f32,
+    pub downbeat: Option<u8>,
+    pub synced: bool,
+    pub can_sync: bool,
+    pub analyzing: bool,
     pub effective_bpm: Option<f32>,
     pub pitch: f32,
     pub key_lock: bool,
@@ -290,6 +295,8 @@ pub enum RemoteCommand {
     DjSync {
         deck: String,
     },
+    #[serde(rename = "dj_analyze")]
+    DjAnalyze { deck: String },
     #[serde(rename = "dj_bpm_half")]
     DjBpmHalf {
         deck: String,
@@ -379,7 +386,8 @@ pub enum DesktopSyncNotice {
     SetHeadphonesEnabled(bool),
     SetAllowOverlap(bool),
     ReorderSounds { from: usize, to: usize },
-    SetSoundBpm { sound_id: String, bpm: f32 },
+    SetSoundBpm { sound_id: String, grid: bpm::BeatGrid },
+    AnalyzeDeck { deck: DeckId, force: bool },
     SetHotCue { sound_id: String, slot: usize, secs: f32 },
     ClearHotCue { sound_id: String, slot: usize },
 }
@@ -555,6 +563,7 @@ impl SyncShared {
             .map(|s| s.hot_cues.map(|c| c.map(round3)))
             .unwrap_or([None; 4]);
 
+        let can_sync = snap.can_sync_to(&self.audio.deck_snapshot(deck.other()));
         DjDeckStateDto {
             track_id: snap.sound_id,
             title: snap.title,
@@ -566,7 +575,12 @@ impl SyncShared {
             loop_enabled: snap.loop_enabled,
             hot_cues,
             base_bpm: snap.base_bpm,
-            effective_bpm: snap.effective_bpm.map(|b| (b * 10.0).round() / 10.0),
+            beat_offset_sec: snap.beat_offset_secs,
+            downbeat: snap.downbeat,
+            synced: snap.synced,
+            can_sync,
+            analyzing: snap.bpm_analyzing,
+            effective_bpm: snap.effective_bpm,
             pitch: round3(snap.pitch),
             key_lock: snap.key_lock,
             pfl_cue: snap.pfl_cue,
@@ -1387,27 +1401,23 @@ fn apply_remote_reorder(shared: &SyncShared, from: usize, to: usize) -> bool {
     reordered
 }
 
-fn apply_remote_deck_bpm(shared: &SyncShared, deck: DeckId, bpm_val: f32) {
-    let Some(clamped) = bpm::clamp_and_round_bpm(bpm_val) else {
+fn apply_remote_deck_bpm(shared: &SyncShared, deck: DeckId, bpm_val: f32, tapped: bool) {
+    let snap = shared.audio.deck_snapshot(deck);
+    let Some(grid) = snap.corrected_grid(bpm_val, tapped) else {
         return;
     };
-    shared.audio.deck_set_base_bpm(deck, Some(clamped));
-    shared.audio.deck_set_bpm_analyzing(deck, false);
-    if let Some(sound_id) = shared.audio.deck_snapshot(deck).sound_id {
+    shared.audio.deck_set_grid(deck, grid);
+    if let Some(sound_id) = snap.sound_id {
         if let Ok(mut list) = shared.sounds.write()
             && let Some(item) = list.iter_mut().find(|s| s.id == sound_id)
         {
-            item.bpm = Some(clamped);
+            item.save_beat_grid(grid, true);
         }
         let other = deck.other();
         if shared.audio.deck_snapshot(other).sound_id.as_deref() == Some(sound_id.as_str()) {
-            shared.audio.deck_set_base_bpm(other, Some(clamped));
-            shared.audio.deck_set_bpm_analyzing(other, false);
+            shared.audio.deck_set_grid(other, grid);
         }
-        shared.push_desktop_notice(DesktopSyncNotice::SetSoundBpm {
-            sound_id,
-            bpm: clamped,
-        });
+        shared.push_desktop_notice(DesktopSyncNotice::SetSoundBpm { sound_id, grid });
     }
 }
 
@@ -1510,39 +1520,14 @@ fn handle_ws_command_with_holds(
                     tracing::warn!("Remote dj_load_track({}) failed: {err}", sound.title);
                     return;
                 }
-                shared.audio.deck_set_base_bpm(deck_id, sound.bpm);
-                shared.audio.deck_set_bpm_analyzing(deck_id, sound.bpm.is_none());
-                if sound.bpm.is_none()
-                    && let Some(samples) = shared.audio.cached_decoded_samples(&sound.id)
-                {
-                    let bg_shared = Arc::clone(shared);
-                    let sid = sound.id.clone();
-                    let _ = thread::Builder::new()
-                        .name("wawefx-remote-bpm".to_string())
-                        .spawn(move || {
-                            let detected =
-                                bpm::estimate_bpm(&samples, crate::config::TARGET_SAMPLE_RATE);
-                            let snap = bg_shared.audio.deck_snapshot(deck_id);
-                            if snap.sound_id.as_deref() == Some(sid.as_str()) {
-                                bg_shared.audio.deck_set_bpm_analyzing(deck_id, false);
-                                let cfg_has_bpm = bg_shared
-                                    .sounds
-                                    .read()
-                                    .ok()
-                                    .and_then(|list| {
-                                        list.iter().find(|s| s.id == sid).and_then(|s| s.bpm)
-                                    })
-                                    .is_some();
-                                if let Some(b) = detected
-                                    && snap.base_bpm.is_none()
-                                    && !cfg_has_bpm
-                                {
-                                    apply_remote_deck_bpm(&bg_shared, deck_id, b);
-                                }
-                            }
-                            bg_shared.broadcast_dj_state();
-                            bg_shared.request_desktop_repaint();
-                        });
+                if let Ok(mut taps) = shared.tap_tempos.lock() {
+                    taps[deck_id.index()] = TapTempo::default();
+                }
+                if sound.needs_beat_analysis() {
+                    shared.push_desktop_notice(DesktopSyncNotice::AnalyzeDeck {
+                        deck: deck_id,
+                        force: false,
+                    });
                 }
                 shared.sync_and_broadcast_deck_waveform(deck_id, true);
                 shared.broadcast_dj_state();
@@ -1626,11 +1611,16 @@ fn handle_ws_command_with_holds(
                 shared.request_desktop_repaint();
             }
         }
+        RemoteCommand::DjAnalyze { deck } => {
+            if let Some(deck) = parse_deck(&deck) {
+                shared.push_desktop_notice(DesktopSyncNotice::AnalyzeDeck { deck, force: true });
+            }
+        }
         RemoteCommand::DjBpmHalf { deck } => {
             if let Some(deck_id) = parse_deck(&deck)
                 && let Some(base) = shared.audio.deck_snapshot(deck_id).base_bpm
             {
-                apply_remote_deck_bpm(shared, deck_id, base * 0.5);
+                apply_remote_deck_bpm(shared, deck_id, base * 0.5, false);
                 shared.broadcast_dj_state();
                 shared.request_desktop_repaint();
             }
@@ -1639,7 +1629,7 @@ fn handle_ws_command_with_holds(
             if let Some(deck_id) = parse_deck(&deck)
                 && let Some(base) = shared.audio.deck_snapshot(deck_id).base_bpm
             {
-                apply_remote_deck_bpm(shared, deck_id, base * 2.0);
+                apply_remote_deck_bpm(shared, deck_id, base * 2.0, false);
                 shared.broadcast_dj_state();
                 shared.request_desktop_repaint();
             }
@@ -1653,7 +1643,7 @@ fn handle_ws_command_with_holds(
                     .and_then(|mut arr| arr[deck_id.index()].tap());
                 if let Some(eff_bpm) = tapped {
                     let pitch = shared.audio.deck_snapshot(deck_id).pitch.max(0.1);
-                    apply_remote_deck_bpm(shared, deck_id, eff_bpm / pitch);
+                    apply_remote_deck_bpm(shared, deck_id, eff_bpm / pitch, true);
                     shared.broadcast_dj_state();
                     shared.request_desktop_repaint();
                 }
@@ -2004,6 +1994,7 @@ mod tests {
             r#"{"cmd":"dj_set_pitch","deck":"A","pitch":1.08}"#,
             r#"{"cmd":"dj_nudge","deck":"A","dir":-1}"#,
             r#"{"cmd":"dj_sync","deck":"A"}"#,
+            r#"{"cmd":"dj_analyze","deck":"A"}"#,
             r#"{"cmd":"dj_bpm_half","deck":"B"}"#,
             r#"{"cmd":"dj_bpm_double","deck":"B"}"#,
             r#"{"cmd":"dj_bpm_tap","deck":"A"}"#,
@@ -2023,7 +2014,7 @@ mod tests {
         ];
         for raw in cmds {
             let parsed = parse_ws_command(raw).unwrap_or_else(|e| panic!("failed {raw}: {e}"));
-            assert!(matches!(parsed, RemoteCommand::DjLoadTrack { .. } | RemoteCommand::DjPlayPause { .. } | RemoteCommand::DjStop { .. } | RemoteCommand::DjDelayPlay { .. } | RemoteCommand::DjCue { .. } | RemoteCommand::DjLoopToggle { .. } | RemoteCommand::DjSeek { .. } | RemoteCommand::DjSetPitch { .. } | RemoteCommand::DjNudge { .. } | RemoteCommand::DjSync { .. } | RemoteCommand::DjBpmHalf { .. } | RemoteCommand::DjBpmDouble { .. } | RemoteCommand::DjBpmTap { .. } | RemoteCommand::DjKeyLock { .. } | RemoteCommand::DjPflCue { .. } | RemoteCommand::DjEchoOut { .. } | RemoteCommand::DjHotCue { .. } | RemoteCommand::DjLoopRoll { .. } | RemoteCommand::DjSetEq { .. } | RemoteCommand::DjToggleKill { .. } | RemoteCommand::DjSetFilter { .. } | RemoteCommand::DjSetVolume { .. } | RemoteCommand::DjSetCrossfader { .. } | RemoteCommand::DjSetMode { .. }));
+            assert!(matches!(parsed, RemoteCommand::DjLoadTrack { .. } | RemoteCommand::DjPlayPause { .. } | RemoteCommand::DjStop { .. } | RemoteCommand::DjDelayPlay { .. } | RemoteCommand::DjCue { .. } | RemoteCommand::DjLoopToggle { .. } | RemoteCommand::DjSeek { .. } | RemoteCommand::DjSetPitch { .. } | RemoteCommand::DjNudge { .. } | RemoteCommand::DjSync { .. } | RemoteCommand::DjAnalyze { .. } | RemoteCommand::DjBpmHalf { .. } | RemoteCommand::DjBpmDouble { .. } | RemoteCommand::DjBpmTap { .. } | RemoteCommand::DjKeyLock { .. } | RemoteCommand::DjPflCue { .. } | RemoteCommand::DjEchoOut { .. } | RemoteCommand::DjHotCue { .. } | RemoteCommand::DjLoopRoll { .. } | RemoteCommand::DjSetEq { .. } | RemoteCommand::DjToggleKill { .. } | RemoteCommand::DjSetFilter { .. } | RemoteCommand::DjSetVolume { .. } | RemoteCommand::DjSetCrossfader { .. } | RemoteCommand::DjSetMode { .. }));
         }
     }
 
@@ -2133,6 +2124,37 @@ mod tests {
         shared.sounds.write().unwrap()[0].audio_path = temp_wav.clone();
         let load_cmd = format!(r#"{{"cmd":"dj_load_track","deck":"A","sound_id":"{sound_id}"}}"#);
         handle_ws_command(&shared, &load_cmd);
+        assert!(shared.audio.deck_snapshot(DeckId::A).bpm_analyzing);
+        assert!(
+            shared
+                .desktop_notices
+                .lock()
+                .unwrap()
+                .contains(&DesktopSyncNotice::AnalyzeDeck {
+                    deck: DeckId::A,
+                    force: false
+                })
+        );
+        let grid = bpm::BeatGrid::new(128.725, 0.175)
+            .unwrap()
+            .with_downbeat(Some(2));
+        shared.audio.deck_set_grid(DeckId::A, grid);
+        {
+            let mut list = shared.sounds.write().unwrap();
+            list[0].save_beat_grid(grid, false);
+        }
+        let load_b = format!(r#"{{"cmd":"dj_load_track","deck":"B","sound_id":"{sound_id}"}}"#);
+        handle_ws_command(&shared, &load_b);
+        let state = shared.build_dj_state();
+        assert_eq!(state.deck_b.beat_offset_sec, grid.offset_secs);
+        assert_eq!(state.deck_b.downbeat, Some(2));
+        assert!(!state.deck_b.analyzing && state.deck_b.can_sync && !state.deck_b.synced);
+        handle_ws_command(&shared, r#"{"cmd":"dj_sync","deck":"B"}"#);
+        let state = shared.build_dj_state();
+        assert!(state.deck_b.synced && !state.deck_a.synced);
+        assert_eq!(state.deck_a.effective_bpm, state.deck_b.effective_bpm);
+        handle_ws_command(&shared, r#"{"cmd":"dj_sync","deck":"B"}"#);
+        assert!(!shared.build_dj_state().deck_b.synced);
         let _ = std::fs::remove_file(&temp_wav);
         drop(active);
 

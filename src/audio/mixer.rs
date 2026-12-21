@@ -13,6 +13,7 @@ use cpal::{FromSample, Sample, SampleFormat, SizedSample, Stream, StreamConfig};
 use rodio::Source;
 
 use crate::audio::dsp::{DeckDspChain, DeckDspParams, ECHO_DEFAULT_SECS, ECHO_MAX_SECS, EQ_MAX_DB, EQ_MIN_DB};
+use crate::audio::bpm::BeatGrid;
 use crate::audio::timestretch::SolaTimeStretcher;
 use crate::audio::{
     ActiveSound, AudioBackend, AudioDeviceList, AudioEngineStatus, DECK_MAX_GAIN, DECK_MIN_GAIN,
@@ -524,13 +525,16 @@ impl JumpCrossfade {
         if !self.active {
             return new_sample;
         }
-        let old_sample =
-            if let Some(s) = sample_stereo_linear_bounded(samples, self.old_cursor, total_frames) {
-                self.old_last_sample = s;
-                s
-            } else {
-                self.old_last_sample
-            };
+        // A stretched grain can be out of phase with PCM at the logical cursor.
+        let old_sample = if self.old_was_sola {
+            self.old_last_sample
+        } else if let Some(s) = sample_stereo_linear_bounded(samples, self.old_cursor, total_frames)
+        {
+            self.old_last_sample = s;
+            s
+        } else {
+            self.old_last_sample
+        };
         self.old_cursor += old_step;
 
         let alpha = (self.pos as f32 / self.len.max(1) as f32).clamp(0.0, 1.0);
@@ -618,7 +622,11 @@ impl PitchSmoother {
     }
 }
 
+const SYNC_OFF: u8 = 2;
+
 struct SharedMixerState {
+    // At most one follower. The other deck is the tempo and phase master.
+    sync_follower: AtomicU8,
     speed_bits: AtomicU32,
     mic_volume_bits: AtomicU32,
     headphones_volume_bits: AtomicU32,
@@ -667,7 +675,8 @@ struct SharedDeckState {
     pitch_bits: AtomicU32,
     gain_bits: AtomicU32,
     peak_level_bits: AtomicU32,
-    base_bpm_bits: AtomicU32,
+    // Publish tempo and phase as one coherent update to both output streams.
+    grid_bits: AtomicU64,
     bpm_analyzing: AtomicBool,
     nudge_multiplier_bits: AtomicU32,
     eq_high_bits: AtomicU32,
@@ -703,7 +712,7 @@ impl SharedDeckState {
             pitch_bits: AtomicU32::new(1.0f32.to_bits()),
             gain_bits: AtomicU32::new(1.0f32.to_bits()),
             peak_level_bits: AtomicU32::new(0.0f32.to_bits()),
-            base_bpm_bits: AtomicU32::new(0.0f32.to_bits()),
+            grid_bits: AtomicU64::new(0),
             bpm_analyzing: AtomicBool::new(false),
             nudge_multiplier_bits: AtomicU32::new(1.0f32.to_bits()),
             eq_high_bits: AtomicU32::new(0.0f32.to_bits()),
@@ -736,8 +745,32 @@ impl SharedDeckState {
 
     #[inline]
     fn base_bpm(&self) -> Option<f32> {
-        let v = f32::from_bits(self.base_bpm_bits.load(Ordering::Acquire));
-        (v.is_finite() && v >= MIN_BPM_VALUE && v <= MAX_BPM_VALUE).then_some(v)
+        self.grid().map(|g| g.bpm)
+    }
+
+    // Low 32 bits hold the exact f32 tempo. A phase is at most 2 s, so
+    // 29 bits at 10 ns resolution leave 3 bits for an optional bar index.
+    const PHASE_TICKS: f64 = 100_000_000.0;
+
+    fn grid(&self) -> Option<BeatGrid> {
+        let bits = self.grid_bits.load(Ordering::Acquire);
+        let bpm = f32::from_bits(bits as u32);
+        (MIN_BPM_VALUE..=MAX_BPM_VALUE)
+            .contains(&bpm)
+            .then_some(BeatGrid {
+                bpm,
+                offset_secs: ((bits >> 35) as f64 / Self::PHASE_TICKS) as f32,
+                downbeat: (((bits >> 32) & 7) as u8).checked_sub(1),
+            })
+    }
+
+    fn set_grid(&self, grid: Option<BeatGrid>) {
+        let bits = grid.map_or(0, |g| {
+            let ticks = (g.offset_secs as f64 * Self::PHASE_TICKS).round() as u64;
+            let bar = g.downbeat.map_or(0, |i| u64::from(i) + 1);
+            (ticks << 35) | (bar << 32) | u64::from(g.bpm.to_bits())
+        });
+        self.grid_bits.store(bits, Ordering::Release);
     }
 
     #[inline]
@@ -788,6 +821,7 @@ struct StreamDeckState {
     local_load_epoch: u64,
     local_seek_epoch: u64,
     local_roll_epoch: u64,
+    launch_wait_frames: f64,
     sound: Option<ActiveSound>,
     pos_frames: f64,
     slip_pos_frames: f64,
@@ -815,6 +849,158 @@ struct StreamDeckState {
     last_raw_sample: (f32, f32),
 }
 
+fn frames_per_beat(grid: BeatGrid) -> f64 {
+    60.0 * TARGET_SAMPLE_RATE as f64 / grid.bpm as f64
+}
+
+fn beat_phase(grid: BeatGrid, cursor: f64) -> f64 {
+    (cursor - grid.offset_secs as f64 * TARGET_SAMPLE_RATE as f64) / frames_per_beat(grid)
+}
+
+// Match the position in the bar only if both grids identified a reliable
+// downbeat. For unknown meters and short loops stay on the nearest beat.
+fn sync_phase(
+    reference: BeatGrid,
+    master_pos: f64,
+    grid: BeatGrid,
+    pos: f64,
+    span: usize,
+) -> (f64, f64) {
+    let beats = beat_phase(reference, master_pos) - beat_phase(grid, pos);
+    let period = frames_per_beat(grid);
+    if let (Some(a), Some(b)) = (reference.downbeat, grid.downbeat)
+        && span as f64 >= 4.0 * period
+    {
+        return ((beats - a as f64 + b as f64) * 0.25, 4.0 * period);
+    }
+    (beats, period)
+}
+
+/// Choose the closest in-range beat with the master's phase. Do not wrap a
+/// non-integral trim loop to a different phase or seek outside a short sample.
+fn aligned_frame(pos: f64, phase_delta: f64, period: f64, start: usize, end: usize) -> Option<f64> {
+    let candidate = pos + (phase_delta - phase_delta.round()) * period;
+    [candidate, candidate + period, candidate - period]
+        .into_iter()
+        .find(|&p| p >= start as f64 && p < end as f64)
+}
+
+/// Run against the two cursors from the SAME output callback. The UI, network
+/// and other sound card all have different scheduling latencies.
+fn sync_deck_pair(
+    decks: &mut [StreamDeckState; 2],
+    shared: &SharedMixerState,
+    playing: [bool; 2],
+    loops: [bool; 2],
+    base_rate_step: f64,
+) {
+    for deck in decks.iter_mut() {
+        deck.launch_wait_frames = 0.0;
+    }
+    let i = shared.sync_follower.load(Ordering::Acquire) as usize;
+    if i >= 2 || !playing[0] || !playing[1] {
+        return;
+    }
+    let (Some(grid), Some(reference)) = (shared.decks[i].grid(), shared.decks[1 - i].grid()) else {
+        return;
+    };
+    let [a, b] = decks;
+    let (follower, master) = if i == 0 { (a, b) } else { (b, a) };
+    if follower.sound.is_none()
+        || master.sound.is_none()
+        || follower.reached_end
+        || master.reached_end
+    {
+        return;
+    }
+
+    // Follow the exact same speed ramp (including a master nudge), avoiding
+    // phase drift even while the operator moves the master's tempo fader.
+    let ratio = reference.bpm as f64 / grid.bpm as f64;
+    let mut ramp = master.pitch_smoother.clone();
+    ramp.current *= ratio;
+    ramp.target *= ratio;
+    ramp.step_per_frame *= ratio;
+    follower.pitch_smoother = ramp;
+    if (shared.decks[i].nudge_multiplier() - 1.0).abs() > 1e-5 {
+        // An intentional bend temporarily overrides the lock.
+        return;
+    }
+    follower.nudge_mult_current = master.nudge_mult_current;
+    follower.nudge_mult_target = master.nudge_mult_target;
+    if follower.roll_active {
+        return;
+    }
+    let master_pos = if master.roll_active {
+        master.slip_pos_frames
+    } else {
+        master.pos_frames
+    };
+    let (start, end) = if loops[i] {
+        (follower.loop_start_frame, follower.loop_end_frame)
+    } else {
+        (0, follower.total_frames)
+    };
+    let (delta, period) = sync_phase(
+        reference,
+        master_pos,
+        grid,
+        follower.pos_frames,
+        end.saturating_sub(start),
+    );
+    let error = (delta - delta.round()) * period;
+    if error.abs() < 1.5 * base_rate_step {
+        return;
+    }
+
+    if !follower.was_playing && follower.transport_gain == 0.0 {
+        // Quantized launch. Wait for the matching master phase without eating
+        // the first kick or changing a paused cue. Count down in source frames
+        // so the launch can track a tempo bend even inside this callback.
+        follower.launch_wait_frames = (-delta).rem_euclid(1.0) * period;
+        return;
+    }
+
+    if let Some(target) = aligned_frame(follower.pos_frames, delta, period, start, end) {
+        follower.trigger_jump_xfade(follower.pos_frames);
+        follower.pos_frames = target;
+        follower.slip_pos_frames = target;
+        follower.sola.reset();
+    }
+}
+
+fn sync_fallback_pair(shared: &SharedMixerState) {
+    let i = shared.sync_follower.load(Ordering::Acquire) as usize;
+    if i >= 2
+        || !shared
+            .decks
+            .iter()
+            .all(|d| d.is_playing.load(Ordering::Acquire))
+    {
+        return;
+    }
+    let (follower, master) = (&shared.decks[i], &shared.decks[1 - i]);
+    let (Some(grid), Some(reference)) = (follower.grid(), master.grid()) else {
+        return;
+    };
+    let pos = f64::from_bits(follower.pos_frames_bits.load(Ordering::Acquire));
+    let master_pos = f64::from_bits(master.pos_frames_bits.load(Ordering::Acquire));
+    let (start, end) = if follower.loop_enabled.load(Ordering::Acquire) {
+        (
+            follower.loop_start_frame.load(Ordering::Acquire),
+            follower.loop_end_frame.load(Ordering::Acquire),
+        )
+    } else {
+        (0, follower.total_frames.load(Ordering::Acquire))
+    };
+    let (delta, period) = sync_phase(reference, master_pos, grid, pos, end.saturating_sub(start));
+    if let Some(target) = aligned_frame(pos, delta, period, start, end) {
+        follower
+            .pos_frames_bits
+            .store(target.to_bits(), Ordering::Release);
+    }
+}
+
 impl StreamDeckState {
     fn new(out_rate: f64) -> Self {
         let rate = out_rate.max(1.0);
@@ -824,6 +1010,7 @@ impl StreamDeckState {
             local_load_epoch: 0,
             local_seek_epoch: 0,
             local_roll_epoch: 0,
+            launch_wait_frames: 0.0,
             sound: None,
             pos_frames: 0.0,
             slip_pos_frames: 0.0,
@@ -894,7 +1081,26 @@ impl StreamDeckState {
         }
     }
 
+    fn update_speed(&mut self, shared: &SharedDeckState, playing: bool) {
+        let pitch = shared.pitch() as f64;
+        let nudge = shared.nudge_multiplier() as f64;
+        if (!playing && self.transport_gain == 0.0) || self.sound.is_none() {
+            self.pitch_smoother.snap_to(pitch);
+            self.snap_nudge_multiplier(nudge);
+        } else {
+            self.pitch_smoother.set_target(pitch);
+            self.set_nudge_multiplier_target(nudge);
+        }
+    }
+
     fn sync_from_shared(&mut self, shared_deck: &SharedDeckState) {
+        self.sola.set_beat_grid(shared_deck.grid().map(|grid| {
+            (
+                grid.offset_secs as f64 * TARGET_SAMPLE_RATE as f64,
+                // Two-step patterns have a second kick between beats.
+                frames_per_beat(grid) * if grid.downbeat.is_some() { 0.5 } else { 1.0 },
+            )
+        }));
         let le = shared_deck.load_epoch.load(Ordering::Acquire);
         if le != self.local_load_epoch
             && let Ok(guard) = shared_deck.loaded_sound.try_read()
@@ -1105,22 +1311,18 @@ impl StreamDeckState {
                 } else {
                     effective_rate * base_rate_step
                 };
-                let (fade_sample, vol_trim) = {
-                    let sound = self.sound.as_ref().expect("checked loaded sound");
-                    let s = sample_stereo_linear_bounded(
+                let sound = self.sound.as_ref().expect("checked loaded sound");
+                let vol_trim = sound.volume_trim;
+                if !self.fade_out_was_sola
+                    && let Some(s) = sample_stereo_linear_bounded(
                         &sound.samples,
                         self.fade_out_cursor,
                         self.total_frames,
-                    );
-                    (s, sound.volume_trim)
-                };
-                let fade_sample = match fade_sample {
-                    Some(s) => {
-                        self.last_raw_sample = s;
-                        s
-                    }
-                    None => self.last_raw_sample,
-                };
+                    )
+                {
+                    self.last_raw_sample = s;
+                }
+                let fade_sample = self.last_raw_sample;
                 self.fade_out_cursor += fade_step;
                 self.transport_gain = (self.transport_gain - self.transport_ramp_step).max(0.0);
                 let g = vol_trim * self.transport_gain;
@@ -1149,6 +1351,16 @@ impl StreamDeckState {
             return ((0.0, 0.0), (0.0, 0.0), 0.0);
         }
 
+        let base_pitch = self.pitch_smoother.next_speed();
+        let nudge_mult = self.next_nudge_multiplier();
+        let effective_rate = (base_pitch * nudge_mult).max(0.1);
+        let slip_step = effective_rate * base_rate_step;
+        if self.launch_wait_frames > slip_step * 0.5 {
+            self.launch_wait_frames -= slip_step;
+            return ((0.0, 0.0), (0.0, 0.0), 0.0);
+        }
+        self.launch_wait_frames = 0.0;
+
         if !self.was_playing {
             if self.transport_gain > 1e-5 {
                 self.trigger_jump_xfade(self.fade_out_cursor);
@@ -1156,11 +1368,7 @@ impl StreamDeckState {
             self.was_playing = true;
         }
 
-        let base_pitch = self.pitch_smoother.next_speed();
-        let nudge_mult = self.next_nudge_multiplier();
-        let effective_rate = (base_pitch * nudge_mult).max(0.1);
-
-        let use_sola = key_lock && (effective_rate - 1.0).abs() > 0.002;
+        let use_sola = key_lock;
         if use_sola != self.was_sola {
             if self.transport_gain > 1e-5 {
                 self.trigger_jump_xfade(self.active_audible_cursor());
@@ -1169,7 +1377,6 @@ impl StreamDeckState {
             self.was_sola = use_sola;
         }
 
-        let slip_step = effective_rate * base_rate_step;
         let sampled = if self.roll_active && self.roll_end_frame > self.roll_start_frame {
             // Advance background slip playhead in sync with normal track/loop timeline.
             self.slip_pos_frames += slip_step;
@@ -1633,6 +1840,7 @@ impl SharedMixerState {
             pending_tracks: Mutex::new(Vec::new()),
             active_sound_id: RwLock::new(None),
             crossfader_bits: AtomicU32::new(0.0f32.to_bits()),
+            sync_follower: AtomicU8::new(SYNC_OFF),
             decks: [SharedDeckState::new(), SharedDeckState::new()],
             mic_ring: LockFreeStereoRingBuffer::new(),
             status: RwLock::new(AudioEngineStatus {
@@ -1671,6 +1879,35 @@ impl SharedMixerState {
     }
 
     #[inline]
+    fn matched_pitch(&self, follower: usize) -> Option<f32> {
+        let master = &self.decks[1 - follower];
+        let pitch = master.base_bpm()? * master.pitch() / self.decks[follower].base_bpm()?;
+        (MIN_PLAYBACK_SPEED..=MAX_PLAYBACK_SPEED)
+            .contains(&pitch)
+            .then_some(pitch)
+    }
+
+    fn refresh_sync_pitch(&self) {
+        let follower = self.sync_follower.load(Ordering::Acquire);
+        if follower == SYNC_OFF {
+            return;
+        }
+        let i = follower as usize;
+        if let Some(pitch) = self.matched_pitch(i) {
+            self.decks[i]
+                .pitch_bits
+                .store(pitch.to_bits(), Ordering::Release);
+        } else {
+            // Do not indicate a lock outside the pitch fader range.
+            let _ = self.sync_follower.compare_exchange(
+                follower,
+                SYNC_OFF,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
+    }
+
     fn any_deck_playing(&self) -> bool {
         self.decks[0].is_playing.load(Ordering::Acquire)
             || self.decks[1].is_playing.load(Ordering::Acquire)
@@ -1977,6 +2214,7 @@ impl AudioBackend for SoftwareMixerBackend {
     }
 
     fn deck_load(&self, deck: DeckId, sound: ActiveSound) {
+        self.shared.sync_follower.store(SYNC_OFF, Ordering::Release);
         let state = &self.shared.decks[deck.index()];
         let (trim_s, trim_e) = sound.effective_frame_bounds();
         let total = sound.frame_count.min(sound.samples.len() / 2);
@@ -1998,9 +2236,7 @@ impl AudioBackend for SoftwareMixerBackend {
         state
             .peak_level_bits
             .store(0.0f32.to_bits(), Ordering::Release);
-        state
-            .base_bpm_bits
-            .store(0.0f32.to_bits(), Ordering::Release);
+        state.set_grid(None);
         state.bpm_analyzing.store(false, Ordering::Release);
         state
             .nudge_multiplier_bits
@@ -2021,6 +2257,7 @@ impl AudioBackend for SoftwareMixerBackend {
     }
 
     fn deck_unload(&self, deck: DeckId) {
+        self.shared.sync_follower.store(SYNC_OFF, Ordering::Release);
         let state = &self.shared.decks[deck.index()];
         state.is_playing.store(false, Ordering::Release);
         state.total_frames.store(0, Ordering::Release);
@@ -2038,9 +2275,7 @@ impl AudioBackend for SoftwareMixerBackend {
         state
             .peak_level_bits
             .store(0.0f32.to_bits(), Ordering::Release);
-        state
-            .base_bpm_bits
-            .store(0.0f32.to_bits(), Ordering::Release);
+        state.set_grid(None);
         state.bpm_analyzing.store(false, Ordering::Release);
         state
             .nudge_multiplier_bits
@@ -2197,10 +2432,21 @@ impl AudioBackend for SoftwareMixerBackend {
     }
 
     fn deck_set_pitch(&self, deck: DeckId, pitch: f32) {
+        if !pitch.is_finite() {
+            return;
+        }
+        // Moving the follower's own fader intentionally takes back manual control.
+        let _ = self.shared.sync_follower.compare_exchange(
+            deck as u8,
+            SYNC_OFF,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
         let clamped = pitch.clamp(MIN_PLAYBACK_SPEED, MAX_PLAYBACK_SPEED);
         self.shared.decks[deck.index()]
             .pitch_bits
-            .store(clamped.to_bits(), Ordering::Relaxed);
+            .store(clamped.to_bits(), Ordering::Release);
+        self.shared.refresh_sync_pitch();
     }
 
     fn deck_set_gain(&self, deck: DeckId, gain: f32) {
@@ -2211,13 +2457,20 @@ impl AudioBackend for SoftwareMixerBackend {
     }
 
     fn deck_set_base_bpm(&self, deck: DeckId, bpm: Option<f32>) {
-        let bits = bpm
-            .and_then(crate::audio::bpm::clamp_and_round_bpm)
-            .unwrap_or(0.0)
-            .to_bits();
-        self.shared.decks[deck.index()]
-            .base_bpm_bits
-            .store(bits, Ordering::Release);
+        let state = &self.shared.decks[deck.index()];
+        let offset = state.grid().map_or(0.0, |g| g.offset_secs as f64);
+        state.set_grid(bpm.and_then(|b| BeatGrid::new(b, offset)));
+        self.shared.refresh_sync_pitch();
+    }
+
+    fn deck_set_grid(&self, deck: DeckId, grid: BeatGrid) {
+        let state = &self.shared.decks[deck.index()];
+        state.set_grid(
+            BeatGrid::new(grid.bpm, grid.offset_secs as f64)
+                .map(|g| g.with_downbeat(grid.downbeat)),
+        );
+        state.bpm_analyzing.store(false, Ordering::Release);
+        self.shared.refresh_sync_pitch();
     }
 
     fn deck_set_bpm_analyzing(&self, deck: DeckId, analyzing: bool) {
@@ -2238,14 +2491,25 @@ impl AudioBackend for SoftwareMixerBackend {
     }
 
     fn deck_sync_to_other(&self, deck: DeckId) -> bool {
-        let this = &self.shared.decks[deck.index()];
-        let other = &self.shared.decks[deck.other().index()];
-        let (Some(this_base), Some(other_base)) = (this.base_bpm(), other.base_bpm()) else {
+        if self
+            .shared
+            .sync_follower
+            .compare_exchange(deck as u8, SYNC_OFF, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            return true;
+        }
+        let i = deck.index();
+        if self.shared.decks.iter().any(|d| {
+            d.total_frames.load(Ordering::Acquire) == 0 || d.bpm_analyzing.load(Ordering::Acquire)
+        }) || self.shared.matched_pitch(i).is_none()
+        {
             return false;
-        };
-        let target_bpm = other_base * other.pitch();
-        let next_pitch = (target_bpm / this_base).clamp(MIN_PLAYBACK_SPEED, MAX_PLAYBACK_SPEED);
-        this.pitch_bits.store(next_pitch.to_bits(), Ordering::Relaxed);
+        }
+        self.shared
+            .sync_follower
+            .store(deck as u8, Ordering::Release);
+        self.shared.refresh_sync_pitch();
         true
     }
 
@@ -2290,9 +2554,9 @@ impl AudioBackend for SoftwareMixerBackend {
     }
 
     fn deck_toggle_pfl(&self, deck: DeckId) {
-        let flag = &self.shared.decks[deck.index()].pfl_cue;
-        let prev = flag.load(Ordering::Acquire);
-        flag.store(!prev, Ordering::Release);
+        self.shared.decks[deck.index()]
+            .pfl_cue
+            .fetch_xor(true, Ordering::AcqRel);
     }
 
     fn deck_set_loop_roll(&self, deck: DeckId, beats: Option<f32>) {
@@ -2334,8 +2598,19 @@ impl AudioBackend for SoftwareMixerBackend {
         let cue_frames = f64::from_bits(state.cue_frame_bits.load(Ordering::Acquire));
         let pitch = state.pitch();
         let nudge_multiplier = state.nudge_multiplier();
-        let effective_pitch = state.effective_pitch();
-        let base_bpm = state.base_bpm();
+        let synced = self.shared.sync_follower.load(Ordering::Acquire) == deck as u8;
+        let master = &self.shared.decks[deck.other().index()];
+        let effective_pitch = if synced
+            && nudge_multiplier == 1.0
+            && state.is_playing.load(Ordering::Acquire)
+            && master.is_playing.load(Ordering::Acquire)
+        {
+            pitch * master.nudge_multiplier()
+        } else {
+            pitch * nudge_multiplier
+        };
+        let grid = state.grid();
+        let base_bpm = grid.map(|g| g.bpm);
         let dsp = state.dsp_params();
 
         DeckSnapshot {
@@ -2352,6 +2627,9 @@ impl AudioBackend for SoftwareMixerBackend {
             gain: state.gain(),
             peak_level: f32::from_bits(state.peak_level_bits.load(Ordering::Relaxed)),
             base_bpm,
+            beat_offset_secs: grid.map_or(0.0, |grid| grid.offset_secs),
+            downbeat: grid.and_then(|grid| grid.downbeat),
+            synced,
             effective_bpm: base_bpm.map(|b| b * effective_pitch),
             bpm_analyzing: state.bpm_analyzing.load(Ordering::Acquire),
             nudge_multiplier,
@@ -2490,6 +2768,7 @@ fn audio_manager_loop(
                     advance_deck_fallback_clock(deck, dt);
                 }
             }
+            sync_fallback_pair(&shared);
         }
     }
 }
@@ -2680,7 +2959,21 @@ fn rebuild_streams(shared: &Arc<SharedMixerState>, cfg: &AudioRoutingConfig) -> 
     }
 
     let headphones_stream = hp_dev.and_then(|dev| {
-        match open_output_stream(&dev, Arc::clone(shared), OutputRole::Headphones) {
+        // The system default may itself be the cable. Keep normal monitoring
+        // intact, but never send private previews to that same endpoint.
+        let shares_cable = vmic_dev.as_ref().is_some_and(|cable| {
+            match (dev.id(), cable.id()) {
+                (Ok(a), Ok(b)) => a == b,
+                _ => device_display_name(&dev) == device_display_name(cable),
+            }
+        });
+        if shares_cable {
+            warnings.push(
+                "PFL is muted because both outputs use the same device. Select a separate Headphones Output in Settings.".into(),
+            );
+        }
+        let role = OutputRole::Headphones { shares_cable };
+        match open_output_stream(&dev, Arc::clone(shared), role) {
             Ok((stream, rate, ch, fmt)) => {
                 if let Some(ref mut label) = hp_label {
                     *label = format!("{label} ({rate} Hz, {ch} ch, {fmt})");
@@ -2771,7 +3064,7 @@ fn rebuild_streams(shared: &Arc<SharedMixerState>, cfg: &AudioRoutingConfig) -> 
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum OutputRole {
-    Headphones,
+    Headphones { shares_cable: bool },
     VirtualMic,
 }
 
@@ -2779,7 +3072,7 @@ impl OutputRole {
     #[inline]
     fn leader_id(self) -> u8 {
         match self {
-            OutputRole::Headphones => LEADER_HEADPHONES,
+            OutputRole::Headphones { .. } => LEADER_HEADPHONES,
             OutputRole::VirtualMic => LEADER_VIRTUAL_MIC,
         }
     }
@@ -2879,34 +3172,46 @@ fn open_output_stream(
     Ok((stream, rate, ch, sample_format))
 }
 
-#[inline]
-fn mix_deck_to_bus(
-    role: OutputRole,
-    pre: (f32, f32),
-    master: (f32, f32),
-    master_gain: f32,
-    echo_out: bool,
-    pfl_cue: bool,
-    stream_gain_scale: f32,
-) -> (f32, f32) {
-    match role {
-        OutputRole::VirtualMic => (master.0 * stream_gain_scale, master.1 * stream_gain_scale),
-        OutputRole::Headphones => {
-            let eff_master = if echo_out {
-                0.0
-            } else {
-                master_gain.clamp(0.0, 1.0)
-            };
-            let pfl_add = if pfl_cue {
-                (1.0 - eff_master).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
+/// Selected once per deck and output buffer. PFL replaces the master send
+/// for this deck only. The transport must keep running on both outputs.
+#[derive(Clone, Copy)]
+enum DeckRoute {
+    Master(f32),
+    Cue,
+    Muted,
+}
+
+impl DeckRoute {
+    fn new(role: OutputRole, pfl: bool, gain: f32) -> Self {
+        match (pfl, role) {
+            (false, _) => Self::Master(gain),
             (
-                (master.0 + pre.0 * pfl_add) * stream_gain_scale,
-                (master.1 + pre.1 * pfl_add) * stream_gain_scale,
-            )
+                true,
+                OutputRole::Headphones {
+                    shares_cable: false,
+                },
+            ) => Self::Cue,
+            (true, _) => Self::Muted,
         }
+    }
+
+    // Keep preview audio out of the post-fader echo buffer as well.
+    fn master_gain(self) -> f32 {
+        match self {
+            Self::Master(gain) => gain,
+            Self::Cue | Self::Muted => 0.0,
+        }
+    }
+
+    #[inline]
+    fn mix(self, pre: (f32, f32), master: (f32, f32), volume: f32) -> (f32, f32) {
+        let (l, r) = match self {
+            Self::Master(_) => master,
+            Self::Cue => pre,
+            // Even a zero master gain can still leave an audible echo tail.
+            Self::Muted => return (0.0, 0.0),
+        };
+        (l * volume, r * volume)
     }
 }
 
@@ -2957,20 +3262,18 @@ where
                     deck_gain[i] = shared.decks[i].gain();
                     deck_dsp_params[i] = shared.decks[i].dsp_params();
                     deck_states[i].dsp.update_targets(&deck_dsp_params[i]);
-                    let target_base_pitch = shared.decks[i].pitch() as f64;
-                    let target_nudge = shared.decks[i].nudge_multiplier() as f64;
-                    let is_silent = (!deck_playing[i] && deck_states[i].transport_gain == 0.0)
-                        || deck_states[i].sound.is_none();
-                    if is_silent {
-                        deck_states[i].pitch_smoother.snap_to(target_base_pitch);
-                        deck_states[i].snap_nudge_multiplier(target_nudge);
-                    } else {
-                        deck_states[i].pitch_smoother.set_target(target_base_pitch);
-                        deck_states[i].set_nudge_multiplier_target(target_nudge);
-                    }
+                    deck_states[i].update_speed(&shared.decks[i], deck_playing[i]);
                 }
+                sync_deck_pair(
+                    &mut deck_states,
+                    &shared,
+                    deck_playing,
+                    deck_loop,
+                    base_rate_step,
+                );
                 let (xfade_a, xfade_b) = crossfader_gains(shared.crossfader());
-                let deck_master_gain = [deck_gain[0] * xfade_a, deck_gain[1] * xfade_b];
+                let route_a = DeckRoute::new(role, deck_pfl[0], deck_gain[0] * xfade_a);
+                let route_b = DeckRoute::new(role, deck_pfl[1], deck_gain[1] * xfade_b);
 
                 let playing_flag = shared.is_playing.load(Ordering::Acquire)
                     && !shared.scrub_paused.load(Ordering::Acquire);
@@ -2985,7 +3288,7 @@ where
                 let is_leader = shared.leader_stream.load(Ordering::Acquire) == role_leader_id;
 
                 let (stream_enabled, stream_vol) = match role {
-                    OutputRole::Headphones => (
+                    OutputRole::Headphones { .. } => (
                         shared.headphones_enabled.load(Ordering::Relaxed),
                         shared.headphones_volume(),
                     ),
@@ -3030,7 +3333,7 @@ where
                         deck_playing[0],
                         deck_loop[0],
                         deck_key_lock[0],
-                        deck_master_gain[0],
+                        route_a.master_gain(),
                         deck_gain[0],
                         &deck_dsp_params[0],
                     );
@@ -3039,7 +3342,7 @@ where
                         deck_playing[1],
                         deck_loop[1],
                         deck_key_lock[1],
-                        deck_master_gain[1],
+                        route_b.master_gain(),
                         deck_gain[1],
                         &deck_dsp_params[1],
                     );
@@ -3050,24 +3353,8 @@ where
                         deck_buf_peaks[1] = peak_b;
                     }
 
-                    let (da_l, da_r) = mix_deck_to_bus(
-                        role,
-                        pre_a,
-                        master_a,
-                        deck_master_gain[0],
-                        deck_dsp_params[0].echo_out,
-                        deck_pfl[0],
-                        gain_scale,
-                    );
-                    let (db_l, db_r) = mix_deck_to_bus(
-                        role,
-                        pre_b,
-                        master_b,
-                        deck_master_gain[1],
-                        deck_dsp_params[1].echo_out,
-                        deck_pfl[1],
-                        gain_scale,
-                    );
+                    let (da_l, da_r) = route_a.mix(pre_a, master_a, gain_scale);
+                    let (db_l, db_r) = route_b.mix(pre_b, master_b, gain_scale);
 
                     // Physical mic passthrough runs strictly at 1.0x (`mic_rate / out_rate`),
                     // completely isolated from soundboard/deck pitch controls.
@@ -3677,6 +3964,252 @@ mod tests {
         assert!(!backend.deck_snapshot(DeckId::A).is_playing);
     }
 
+    fn rhythm_track(id: &str, tempo: f64, intro: f64) -> ActiveSound {
+        let n = 48_000 * 14;
+        let mut pcm = vec![0.0; 2 * n];
+        for i in 0..50 {
+            let frame = ((intro + i as f64 * 60.0 / tempo) * 48_000.0).round() as usize;
+            if frame + 4800 >= n {
+                break;
+            }
+            for k in 0..4800 {
+                let t = k as f32 / 48000.0;
+                let x = (t * 400.0).sin() * (-t * 40.0).exp() * 0.8;
+                pcm[(frame + k) * 2] = x;
+                pcm[(frame + k) * 2 + 1] = x;
+            }
+        }
+        Arc::new(ActiveSoundData {
+            id: id.into(),
+            title: id.into(),
+            samples: Arc::new(pcm),
+            frame_count: n,
+            trim_start_frame: 0,
+            trim_end_frame: n,
+            volume_trim: 1.0,
+        })
+    }
+
+    #[test]
+    fn key_lock_keeps_all_kicks_in_dense_music_at_half_and_double_speed() {
+        let mut track = rhythm_track("dense", 126.73, 0.183);
+        let samples = Arc::make_mut(&mut Arc::make_mut(&mut track).samples);
+        let mut kicks = Vec::new();
+        for (i, pair) in samples.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+            let t = i as f64 / 48000.0;
+            let bed = |hz: f64| (std::f64::consts::TAU * hz * t).sin() as f32;
+            let synth = 0.16 * bed(82.41) + 0.09 * bed(329.63) + 0.065 * bed(440.0);
+            let fresh = pair[0] > 0.001 && kicks.last().is_none_or(|&prev| i - prev > 12000);
+            if fresh {
+                kicks.push(i);
+            }
+            // The very short stereo attack lets us identify the rendered kick
+            // independently of the continuous mono synth at the output.
+            let marker = if kicks.last().is_some_and(|&prev| i - prev < 12) {
+                0.12
+            } else {
+                0.0
+            };
+            pair[0] += synth + marker;
+            pair[1] += synth - marker;
+        }
+        let grid = crate::audio::bpm::analyze_beats(samples, 48000).unwrap();
+        assert!((grid.bpm - 126.73).abs() < 0.03);
+        for speed in [0.5, 1.08, 2.0] {
+            let mut stretch = SolaTimeStretcher::new();
+            stretch.set_beat_grid(Some((
+                grid.offset_secs as f64 * 48000.0,
+                frames_per_beat(grid),
+            )));
+            let mut pos = 0.0;
+            let mut markers = Vec::new();
+            let mut i = 0usize;
+            while let Some((l, r)) =
+                stretch.next_frame(samples, &mut pos, 0, samples.len() / 2, false, speed, 1.0)
+            {
+                if (l - r).abs() > 0.10 && markers.last().is_none_or(|&prev| i - prev > 128) {
+                    markers.push(i);
+                }
+                i += 1;
+            }
+            assert_eq!(markers.len(), kicks.len(), "{speed}x");
+            for (hit, expected) in markers.iter().zip(&kicks) {
+                let error = (*hit as f64 - *expected as f64 / speed).abs() / 48.0;
+                assert!(error < 3.0, "{speed}x: kick off by {error:.3}ms");
+            }
+        }
+    }
+
+    #[test]
+    fn beat_sync_aligns_rendered_kicks_during_launch_seek_and_tempo_change() {
+        for (rate, lock, launch) in [
+            (44100, true, true),
+            (48000, false, false),
+            (48000, true, false),
+        ] {
+            let backend = SoftwareMixerBackend::new_headless(&AudioRoutingConfig::default());
+            let shared = backend.shared_state();
+            let step = 48000.0 / rate as f64;
+            let mut states = [
+                StreamDeckState::new(rate as f64),
+                StreamDeckState::new(rate as f64),
+            ];
+            for (id, tempo, intro) in [(DeckId::A, 120.0, 0.137), (DeckId::B, 133.37, 0.2945)] {
+                let track = rhythm_track(id.label(), tempo, intro);
+                let grid = crate::audio::bpm::analyze_beats(&track.samples, 48000).unwrap();
+                backend.deck_load(id, track);
+                backend.deck_set_grid(id, grid);
+                if lock {
+                    backend.deck_toggle_key_lock(id);
+                }
+            }
+            backend.deck_play(DeckId::A);
+            if !launch {
+                backend.deck_play(DeckId::B);
+            }
+            let mut hits = [Vec::<usize>::new(), Vec::new()];
+            let mut active = false;
+            let mut changed = false;
+            let mut sought = false;
+            for k in (0..rate * 9).step_by(257) {
+                if k > rate && !active {
+                    assert!(backend.deck_sync_to_other(DeckId::B));
+                    if launch {
+                        backend.deck_play(DeckId::B);
+                    }
+                    active = true;
+                }
+                if k > 3 * rate && !changed {
+                    backend.deck_set_pitch(DeckId::A, 1.083);
+                    changed = true;
+                }
+                if k > 5 * rate && !sought {
+                    backend.deck_seek(DeckId::B, 3.456);
+                    sought = true;
+                }
+                let playing =
+                    std::array::from_fn(|i| shared.decks[i].is_playing.load(Ordering::Acquire));
+                for (i, d) in states.iter_mut().enumerate() {
+                    d.sync_from_shared(&shared.decks[i]);
+                    d.update_speed(&shared.decks[i], playing[i]);
+                }
+                sync_deck_pair(&mut states, shared, playing, [false, false], step);
+                for frame in k..k + 257 {
+                    for i in 0..2 {
+                        let (_, (l, _), _) = states[i].process_frame(
+                            step,
+                            playing[i],
+                            false,
+                            lock,
+                            1.0,
+                            1.0,
+                            &DeckDspParams::default(),
+                        );
+                        if l.abs() > 0.15
+                            && hits[i].last().is_none_or(|&prev| frame - prev > rate / 5)
+                        {
+                            hits[i].push(frame);
+                        }
+                    }
+                }
+                for i in 0..2 {
+                    states[i].publish_leader_state(&shared.decks[i], 0.0, playing[i]);
+                }
+            }
+            let measured: Vec<_> = hits[0]
+                .iter()
+                .filter(|&&t| {
+                    t > rate * 2 && t < rate * 9 - rate / 10 && t.abs_diff(5 * rate) > rate / 20
+                })
+                .map(|&t| hits[1].iter().map(|&u| u.abs_diff(t)).min().unwrap())
+                .collect();
+            let worst = *measured.iter().max().unwrap() as f64 * 1000.0 / rate as f64;
+            eprintln!(
+                "beat sync {rate}Hz key_lock={lock} launch={launch}, {} beats, max error {worst:.3}ms",
+                measured.len()
+            );
+            assert!(measured.len() >= 12 && worst < 3.0, "{hits:?}");
+            assert!(backend.deck_snapshot(DeckId::B).synced);
+            assert!(!backend.deck_snapshot(DeckId::A).synced);
+            assert!(backend.deck_sync_to_other(DeckId::B));
+            assert!(!backend.deck_snapshot(DeckId::B).synced);
+        }
+    }
+
+    #[test]
+    fn beat_sync_distinguishes_kicks_from_snares_when_bar_positions_are_known() {
+        let a = BeatGrid::new(171.5, 0.172).unwrap().with_downbeat(Some(1));
+        let b = BeatGrid::new(175.0, 0.098).unwrap().with_downbeat(Some(3));
+        let a_start = a.offset_secs as f64 * 48000.0 + 5.0 * frames_per_beat(a);
+        let b_snare = b.offset_secs as f64 * 48000.0 + 8.0 * frames_per_beat(b);
+        let n = 48000 * 20;
+        let (delta, period) = sync_phase(a, a_start, b, b_snare, n);
+        let corrected = aligned_frame(b_snare, delta, period, 0, n).unwrap();
+        assert!((corrected - (b_snare - frames_per_beat(b))).abs() < 1e-6);
+        for (follower, span) in [(b.with_downbeat(None), n), (b, 24000)] {
+            let (delta, period) = sync_phase(a, a_start, follower, b_snare, span);
+            assert!((delta - delta.round()).abs() < 1e-6);
+            assert_eq!(period, frames_per_beat(b));
+        }
+    }
+
+    #[test]
+    fn beat_sync_launch_tracks_a_speed_ramp_within_one_buffer() {
+        let backend = SoftwareMixerBackend::new_headless(&AudioRoutingConfig::default());
+        let shared = backend.shared_state();
+        let mut states = [StreamDeckState::new(48000.0), StreamDeckState::new(48000.0)];
+        for id in [DeckId::A, DeckId::B] {
+            backend.deck_load(id, rhythm_track(id.label(), 120.0, 0.0));
+            backend.deck_set_base_bpm(id, Some(120.0));
+            backend.deck_play(id);
+            states[id.index()].sync_from_shared(&shared.decks[id.index()]);
+        }
+        // At the old speed the next beat would be 1,130 output frames away.
+        // During the ramp it falls inside this 1,024-frame callback.
+        states[0].pos_frames = 24000.0 - 1130.0;
+        states[0].was_playing = true;
+        backend.deck_set_pitch(DeckId::A, 2.0);
+        assert!(backend.deck_sync_to_other(DeckId::B));
+        for (i, d) in states.iter_mut().enumerate() {
+            d.update_speed(&shared.decks[i], true);
+        }
+        sync_deck_pair(&mut states, shared, [true; 2], [false; 2], 1.0);
+        for _ in 0..1024 {
+            for d in &mut states {
+                d.process_frame(1.0, true, false, true, 1.0, 1.0, &DeckDspParams::default());
+            }
+        }
+        assert!(states[1].was_playing);
+        let error = states[0].pos_frames - 24000.0 - states[1].pos_frames;
+        assert!(error.abs() <= 1.0, "missed by {error} frames");
+    }
+
+    #[test]
+    fn beat_sync_never_claims_an_impossible_lock_and_follows_only_one_master() {
+        let backend = SoftwareMixerBackend::new_headless(&AudioRoutingConfig::default());
+        let (a, b) = (DeckId::A, DeckId::B);
+        assert!(!backend.deck_sync_to_other(a));
+        backend.deck_load(a, rhythm_track("a", 120.0, 0.0));
+        backend.deck_load(b, rhythm_track("b", 120.0, 0.0));
+        backend.deck_set_base_bpm(a, Some(120.0));
+        assert!(!backend.deck_sync_to_other(a));
+        backend.deck_set_base_bpm(b, Some(120.0));
+        assert!(!backend.deck_snapshot(a).synced && !backend.deck_snapshot(b).synced);
+        assert!(backend.deck_sync_to_other(a));
+        backend.deck_set_grid(b, BeatGrid::new(126.0, 0.25).unwrap());
+        assert!((backend.deck_snapshot(a).pitch - 1.05).abs() < 0.0001);
+        assert!(backend.deck_sync_to_other(b));
+        assert!(!backend.deck_snapshot(a).synced && backend.deck_snapshot(b).synced);
+        backend.deck_set_pitch(b, 0.95);
+        assert!(!backend.deck_snapshot(b).synced);
+        backend.deck_set_base_bpm(b, Some(35.0));
+        assert!(!backend.deck_sync_to_other(b));
+        backend.deck_set_base_bpm(b, Some(130.0));
+        assert!(backend.deck_sync_to_other(b));
+        backend.deck_unload(a);
+        assert!(!backend.deck_snapshot(b).synced);
+    }
+
     #[test]
     fn deck_sync_matches_other_deck_effective_bpm_and_nudge_bends_pitch() {
         let backend = SoftwareMixerBackend::new_headless(&AudioRoutingConfig::default());
@@ -3997,18 +4530,111 @@ mod tests {
     }
 
     #[test]
-    fn pfl_cue_routes_only_to_headphones_without_doubling_master() {
-        let pre = (0.6f32, -0.6f32);
+    fn pfl_uses_pre_fader_audio_only_on_a_separate_headphone_output() {
+        let headphones = OutputRole::Headphones {
+            shares_cable: false,
+        };
+        let shared_output = OutputRole::Headphones { shares_cable: true };
+        let pre = (0.5, -0.25);
+        // Model a nonzero echo return even when the channel fader is closed.
+        let master = (-0.25, 0.75);
+        for gain in [0.0, 0.5, 1.0, 1.5] {
+            let cue = DeckRoute::new(headphones, true, gain);
+            assert_eq!(cue.mix(pre, master, 0.5), (0.25, -0.125));
+            assert_eq!(cue.mix(pre, master, 0.0), (0.0, 0.0));
+            for role in [OutputRole::VirtualMic, shared_output] {
+                let muted = DeckRoute::new(role, true, gain);
+                assert_eq!(muted.mix(pre, master, 1.0), (0.0, 0.0));
+            }
+            for role in [headphones, OutputRole::VirtualMic, shared_output] {
+                let normal = DeckRoute::new(role, false, gain);
+                assert_eq!(normal.master_gain(), gain);
+                assert_eq!(normal.mix(pre, master, 0.5), (-0.125, 0.375));
+            }
+        }
+    }
 
-        // Deck faded out (master_gain = 0.0) with PFL enabled: silent on VirtualMic, full pre-fader on Headphones.
-        let vmic_muted = mix_deck_to_bus(OutputRole::VirtualMic, pre, (0.0, 0.0), 0.0, false, true, 1.0);
-        assert!((vmic_muted.0).abs() < 1e-6);
-        let hp_cue = mix_deck_to_bus(OutputRole::Headphones, pre, (0.0, 0.0), 0.0, false, true, 1.0);
-        assert!((hp_cue.0 - 0.6).abs() < 1e-5);
+    #[test]
+    fn pfl_isolates_each_playing_deck_and_restores_it_without_stopping() {
+        let backend = SoftwareMixerBackend::new_headless(&AudioRoutingConfig::default());
+        let shared = backend.shared_state();
+        let mut states = [StreamDeckState::new(48000.0), StreamDeckState::new(48000.0)];
+        for deck in [DeckId::A, DeckId::B] {
+            // Different stereo channels identify each deck in the combined output.
+            let stereo = if deck == DeckId::A {
+                [0.4, 0.0]
+            } else {
+                [0.0, 0.2]
+            };
+            backend.deck_load(
+                deck,
+                Arc::new(ActiveSoundData {
+                    id: deck.label().into(),
+                    title: deck.label().into(),
+                    samples: Arc::new(stereo.repeat(4096)),
+                    frame_count: 4096,
+                    trim_start_frame: 0,
+                    trim_end_frame: 4096,
+                    volume_trim: 1.0,
+                }),
+            );
+            backend.deck_play(deck);
+            states[deck.index()].sync_from_shared(&shared.decks[deck.index()]);
+        }
+        let (a, b) = crossfader_gains(0.0);
+        let headphones = OutputRole::Headphones {
+            shares_cable: false,
+        };
+        for (toggle, expected_hp, expected_cable) in [
+            (DeckId::A, (0.4, 0.2 * b), (0.0, 0.2 * b)),
+            (DeckId::B, (0.4, 0.2), (0.0, 0.0)),
+            (DeckId::A, (0.4 * a, 0.2), (0.4 * a, 0.0)),
+            (DeckId::B, (0.4 * a, 0.2 * b), (0.4 * a, 0.2 * b)),
+        ] {
+            backend.deck_toggle_pfl(toggle);
+            let mut hp = (0.0, 0.0);
+            let mut cable = (0.0, 0.0);
+            for (i, d) in states.iter_mut().enumerate() {
+                let pfl = shared.decks[i].pfl_cue.load(Ordering::Acquire);
+                let monitor = DeckRoute::new(headphones, pfl, [a, b][i]);
+                let send = DeckRoute::new(OutputRole::VirtualMic, pfl, [a, b][i]);
+                let start = d.pos_frames;
+                let mut frame = ((0.0, 0.0), (0.0, 0.0), 0.0);
+                for _ in 0..512 {
+                    frame = d.process_frame(
+                        1.0,
+                        true,
+                        false,
+                        false,
+                        send.master_gain(),
+                        1.0,
+                        &DeckDspParams::default(),
+                    );
+                }
+                assert_eq!(d.pos_frames, start + 512.0);
+                let (l, r) = monitor.mix(frame.0, frame.1, 1.0);
+                hp.0 += l;
+                hp.1 += r;
+                let (l, r) = send.mix(frame.0, frame.1, 1.0);
+                cable.0 += l;
+                cable.1 += r;
+            }
+            assert_eq!(hp, expected_hp);
+            assert_eq!(cable, expected_cable);
+        }
+    }
 
-        // Deck fully in master (master_gain = 1.0) with PFL enabled: Headphones stays at 1.0x without doubling.
-        let hp_full = mix_deck_to_bus(OutputRole::Headphones, pre, pre, 1.0, false, true, 1.0);
-        assert!((hp_full.0 - 0.6).abs() < 1e-5);
+    #[test]
+    fn pfl_preview_cannot_return_through_echo_after_release() {
+        let mut dsp = DeckDspChain::new(48000.0);
+        let preview = DeckRoute::new(OutputRole::VirtualMic, true, 1.0);
+        for _ in 0..4800 {
+            let send = preview.master_gain() * 0.75;
+            dsp.process_post_fader(send, -send, false, 0.05);
+        }
+        for _ in 0..4800 {
+            assert_eq!(dsp.process_post_fader(0.0, 0.0, true, 0.05), (0.0, 0.0));
+        }
     }
 
     #[test]

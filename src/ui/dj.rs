@@ -23,7 +23,8 @@ use crate::ui::midi_learn::{self, MidiLearnAction, MidiLearnContext};
 pub struct DjAction {
     pub play_jingle_id: Option<String>,
     pub load_deck: Option<(DeckId, String)>,
-    pub set_deck_bpm: Option<(DeckId, f32)>,
+    pub set_grid: Option<(DeckId, bpm::BeatGrid)>,
+    pub reanalyze: Option<DeckId>,
     pub set_hot_cue: Option<(DeckId, usize, f32)>,
     pub clear_hot_cue: Option<(DeckId, usize)>,
     pub midi_learn: MidiLearnAction,
@@ -421,11 +422,7 @@ fn render_deck_bpm_bar(
     action: &mut DjAction,
 ) {
     let loaded = snap.sound_id.is_some();
-    let bpm_matched = match (snap.effective_bpm, other_snap.effective_bpm) {
-        (Some(a), Some(b)) => (a - b).abs() < 0.1,
-        _ => false,
-    };
-    let can_sync = snap.effective_bpm.is_some() && other_snap.effective_bpm.is_some();
+    let can_sync = snap.can_sync_to(other_snap);
 
     let compact_bpm = rect.width() < 265.0;
     let bpm_label = if !loaded {
@@ -434,9 +431,9 @@ fn render_deck_bpm_bar(
         if compact_bpm { "BPM..." } else { "Analyzing..." }.to_string()
     } else if let Some(eff) = snap.effective_bpm {
         if compact_bpm {
-            format!("{eff:.1}")
+            format!("{eff:.2}")
         } else {
-            format!("{eff:.1} BPM")
+            format!("{eff:.2} BPM")
         }
     } else if compact_bpm {
         "--.-".to_string()
@@ -455,13 +452,28 @@ fn render_deck_bpm_bar(
     ui.allocate_new_ui(egui::UiBuilder::new().max_rect(rect), |ui| {
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 3.0;
-            ui.label(
-                egui::RichText::new(bpm_label)
-                    .monospace()
-                    .strong()
-                    .size(11.5)
-                    .color(bpm_color),
-            );
+            let text = egui::RichText::new(bpm_label)
+                .monospace()
+                .strong()
+                .size(11.5)
+                .color(bpm_color);
+            let label = ui.add(egui::Label::new(text).sense(Sense::click()));
+            if loaded && !snap.bpm_analyzing {
+                let label = label.on_hover_text("Right-click to analyze tempo again or set a beat at the playhead");
+                label.context_menu(|ui| {
+                    if ui.button("Analyze BPM and beats again").clicked() {
+                        action.reanalyze = Some(deck);
+                        ui.close_menu();
+                    }
+                    if let Some(bpm) = snap.base_bpm
+                        && ui.button("Set beat at playhead").clicked()
+                    {
+                        action.set_grid = bpm::BeatGrid::new(bpm, snap.position_secs as f64)
+                            .map(|grid| (deck, grid));
+                        ui.close_menu();
+                    }
+                });
+            }
 
             let has_bpm = loaded && snap.base_bpm.is_some();
             if ui
@@ -473,9 +485,9 @@ fn render_deck_bpm_bar(
                 .on_hover_text("Halve detected BPM (\u{00f7}2)")
                 .clicked()
                 && let Some(base) = snap.base_bpm
-                && let Some(halved) = bpm::clamp_and_round_bpm(base * 0.5)
+                && let Some(grid) = snap.corrected_grid(base * 0.5, false)
             {
-                action.set_deck_bpm = Some((deck, halved));
+                action.set_grid = Some((deck, grid));
             }
 
             if ui
@@ -487,9 +499,9 @@ fn render_deck_bpm_bar(
                 .on_hover_text("Double detected BPM (\u{00d7}2)")
                 .clicked()
                 && let Some(base) = snap.base_bpm
-                && let Some(doubled) = bpm::clamp_and_round_bpm(base * 2.0)
+                && let Some(grid) = snap.corrected_grid(base * 2.0, false)
             {
-                action.set_deck_bpm = Some((deck, doubled));
+                action.set_grid = Some((deck, grid));
             }
 
             if ui
@@ -501,31 +513,31 @@ fn render_deck_bpm_bar(
                 .on_hover_text("Tap repeatedly to set track BPM manually")
                 .clicked()
             {
-                let tap_key = Id::new(("dj_tap_tempo", deck.index()));
+                let tap_key = Id::new(("dj_tap_tempo", deck.index(), &snap.sound_id));
                 let mut tap: TapTempo = ui.data(|d| d.get_temp(tap_key)).unwrap_or_default();
                 let tapped = tap.tap();
                 ui.data_mut(|d| d.insert_temp(tap_key, tap));
                 if let Some(eff_tapped) = tapped
                     && let Some(base) = bpm::clamp_and_round_bpm(eff_tapped / snap.pitch.max(0.1))
                 {
-                    action.set_deck_bpm = Some((deck, base));
+                    action.set_grid = snap.corrected_grid(base, true).map(|grid| (deck, grid));
                 }
             }
 
             let m_deck = deck_id_to_midi_deck(deck);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 3.0;
-                let sync_fill = if bpm_matched {
+                let sync_fill = if snap.synced {
                     deck_accent
                 } else {
                     surface
                 };
-                let sync_fg = if bpm_matched {
+                let sync_fg = if snap.synced {
                     contrast_fg(deck_accent)
                 } else {
                     text_col
                 };
-                let sync_stroke = if can_sync && !bpm_matched {
+                let sync_stroke = if can_sync && !snap.synced {
                     Stroke::new(1.0_f32, dim_color(deck_accent, 0.7))
                 } else {
                     Stroke::NONE
@@ -541,7 +553,7 @@ fn render_deck_bpm_bar(
                         .min_size(Vec2::new(40.0, 19.0)),
                     )
                     .on_hover_text(format!(
-                        "Match {} tempo to {} effective BPM",
+                        "Toggle beat sync. {} follows the tempo and beats of {}. Press again to unlink.",
                         deck.label(),
                         deck.other().label()
                     ));
@@ -687,7 +699,7 @@ fn render_waveform_scrubber(
     for i in 0..bar_count {
         let frac = (i as f32 + 0.5) / bar_count as f32;
         let amp = if !bars.is_empty() {
-            bars[i].clamp(0.06, 1.0)
+            bars[i * bars.len() / bar_count].clamp(0.06, 1.0)
         } else {
             0.18
         };
@@ -703,6 +715,32 @@ fn render_waveform_scrubber(
             CornerRadius::same(1),
             col,
         );
+    }
+
+    if let Some(grid) = snap.grid() {
+        let beat = 60.0 / grid.bpm;
+        let spacing = rect.width() * beat / dur;
+        let step = (6.0 / spacing).ceil().max(1.0) as usize;
+        let (first, stride) = match grid.downbeat {
+            Some(accent) if step > 1 => (accent as usize, step.div_ceil(4).saturating_mul(4)),
+            _ => (0, step),
+        };
+        let beats = ((dur - grid.offset_secs) / beat).ceil().max(0.0) as usize;
+        for i in (first..beats).step_by(stride) {
+            let x = rect.min.x + (grid.offset_secs + i as f32 * beat) * rect.width() / dur;
+            let bar = grid.downbeat == Some((i % 4) as u8);
+            let height = if bar { 10.0 } else { 6.0 };
+            painter.line_segment(
+                [
+                    Pos2::new(x, rect.max.y - height),
+                    Pos2::new(x, rect.max.y - 1.0),
+                ],
+                Stroke::new(
+                    1.0_f32,
+                    Color32::from_white_alpha(if bar { 220 } else { 150 }),
+                ),
+            );
+        }
     }
 
     // Cue marker (amber)
@@ -1638,7 +1676,7 @@ fn paint_pfl_button(
         .interact(rect, ui.id().with(("dj_pfl", deck.index())), Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(format!(
-            "{} PFL / Headphone Cue (pre-fader preview in headphones only)",
+            "{} PFL: hear this deck in headphones only. Mute it on the virtual cable.",
             deck.label()
         ));
     let fill = if active {

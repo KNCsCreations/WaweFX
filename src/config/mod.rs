@@ -96,6 +96,15 @@ pub fn sanitize_trim_range(start: f32, end: f32) -> (f32, f32) {
     (s, e)
 }
 
+/// Old caches cannot distinguish an estimated half tempo from a manual correction.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BeatGridSource {
+    #[default]
+    Legacy,
+    PercussionV2 { downbeat: Option<u8> },
+    Manual,
+}
+
 /// Represents a single sound pad entry on the WaweFX soundboard.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -113,6 +122,9 @@ pub struct SoundItem {
     pub shortcut: Option<String>,
     #[serde(default)]
     pub bpm: Option<f32>,
+    /// Phase of the first grid beat, in seconds from PCM frame zero. Missing in older libraries.
+    pub beat_offset_secs: Option<f32>,
+    pub grid_source: BeatGridSource,
     #[serde(default)]
     pub hot_cues: [Option<f32>; 4],
 }
@@ -130,6 +142,8 @@ impl Default for SoundItem {
             trim_end: 1.0,
             shortcut: None,
             bpm: None,
+            beat_offset_secs: None,
+            grid_source: BeatGridSource::Legacy,
             hot_cues: [None; 4],
         }
     }
@@ -154,8 +168,28 @@ impl SoundItem {
             trim_end: 1.0,
             shortcut: None,
             bpm: None,
+            beat_offset_secs: None,
+            grid_source: BeatGridSource::Legacy,
             hot_cues: [None; 4],
         }
+    }
+
+    pub fn needs_beat_analysis(&self) -> bool {
+        self.bpm.is_none()
+            || self.beat_offset_secs.is_none()
+            || self.grid_source == BeatGridSource::Legacy
+    }
+
+    pub fn save_beat_grid(&mut self, grid: crate::audio::bpm::BeatGrid, manual: bool) {
+        self.bpm = Some(grid.bpm);
+        self.beat_offset_secs = Some(grid.offset_secs);
+        self.grid_source = if manual {
+            BeatGridSource::Manual
+        } else {
+            BeatGridSource::PercussionV2 {
+                downbeat: grid.downbeat,
+            }
+        };
     }
 
     /// Returns the active trimmed duration (seconds) after applying `trim_start..trim_end`.
@@ -1298,8 +1332,17 @@ impl AppConfig {
             sound.trim_end = trim_end;
             sound.bpm = sound
                 .bpm
-                .filter(|v| v.is_finite() && *v >= MIN_BPM_VALUE && *v <= MAX_BPM_VALUE)
-                .map(|v| (v * 10.0).round() / 10.0);
+                .filter(|v| (MIN_BPM_VALUE..=MAX_BPM_VALUE).contains(v));
+            sound.beat_offset_secs = sound
+                .beat_offset_secs
+                .zip(sound.bpm)
+                .filter(|(phase, _)| phase.is_finite() && *phase >= 0.0)
+                .map(|(phase, bpm)| phase.rem_euclid(60.0 / bpm));
+            // Legacy single-value entries used display precision.
+            if sound.beat_offset_secs.is_none() {
+                sound.grid_source = BeatGridSource::Legacy;
+                sound.bpm = sound.bpm.map(|v| (v * 10.0).round() / 10.0);
+            }
             for slot in &mut sound.hot_cues {
                 *slot = slot
                     .filter(|t| t.is_finite() && *t >= 0.0)
@@ -1903,7 +1946,12 @@ mod tests {
         valid.bpm = Some(128.04);
         let mut invalid = SoundItem::new("Bad Bpm", PathBuf::from("sounds/bad.mp3"), None, 5.0);
         invalid.bpm = Some(999.0);
-        cfg.sounds = vec![valid, invalid];
+        let mut precise = valid.clone();
+        precise.bpm = Some(126.73456);
+        precise.beat_offset_secs = Some(0.1835);
+        precise.grid_source = BeatGridSource::PercussionV2 { downbeat: Some(3) };
+        invalid.beat_offset_secs = Some(0.321);
+        cfg.sounds = vec![valid, invalid, precise];
 
         let dir = std::env::temp_dir().join(format!("wawefx_bpm_cfg_{}", Uuid::new_v4()));
         let path = dir.join("config.json");
@@ -1912,6 +1960,15 @@ mod tests {
         let loaded = AppConfig::load_from_path(&path).expect("load bpm config");
         assert_eq!(loaded.sounds[0].bpm, Some(128.0));
         assert_eq!(loaded.sounds[1].bpm, None);
+        assert_eq!(loaded.sounds[1].beat_offset_secs, None);
+        assert_eq!(loaded.sounds[2].bpm, Some(126.73456));
+        assert_eq!(loaded.sounds[2].beat_offset_secs, Some(0.1835));
+        assert_eq!(
+            loaded.sounds[2].grid_source,
+            BeatGridSource::PercussionV2 { downbeat: Some(3) }
+        );
+        assert!(!loaded.sounds[2].needs_beat_analysis());
+        assert!(loaded.sounds[0].needs_beat_analysis());
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -450,6 +450,7 @@
     flex-wrap: nowrap;
   }
   .bpm-readout {
+    background: transparent; padding: 0; color: inherit; border: 0; cursor: pointer;
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
     font-size: 0.74rem;
     font-weight: 800;
@@ -1710,14 +1711,14 @@
       </div>
       <div class="bpm-row">
         <div class="mini-group">
-          <span class="bpm-readout" data-el="bpm">--.- BPM</span>
+          <button class="bpm-readout" type="button" data-el="bpm" title="Analyze tempo and beats again">--.- BPM</button>
           <button class="mini-btn" data-act="bpm-half" type="button">&divide;2</button>
           <button class="mini-btn" data-act="bpm-double" type="button">&times;2</button>
           <button class="mini-btn" data-act="bpm-tap" type="button">TAP</button>
         </div>
         <div class="mini-group">
-          <button class="mini-btn" data-act="key-lock" type="button">KEY</button>
-          <button class="mini-btn" data-act="sync" type="button">SYNC</button>
+          <button class="mini-btn" data-act="key-lock" type="button" title="Master Tempo / Key Lock">KEY</button>
+          <button class="mini-btn" data-act="sync" type="button" title="Follow tempo and beats of the other deck">SYNC</button>
         </div>
       </div>
       <div class="deck-body">
@@ -1792,6 +1793,7 @@
     };
     deckRefs[deck] = refs;
 
+    refs.bpm.addEventListener('click', () => sendCmd({ cmd: 'dj_analyze', deck }));
     root.querySelector('[data-act="bpm-half"]').addEventListener('click', () => sendCmd({ cmd: 'dj_bpm_half', deck }));
     root.querySelector('[data-act="bpm-double"]').addEventListener('click', () => sendCmd({ cmd: 'dj_bpm_double', deck }));
     root.querySelector('[data-act="bpm-tap"]').addEventListener('click', () => sendCmd({ cmd: 'dj_bpm_tap', deck }));
@@ -1924,7 +1926,7 @@
 
     root.innerHTML = `
       <div class="strip-top-btns">
-        <button class="mini-btn pfl-btn" data-act="pfl" title="Pre-Fade Listen (Headphones)" type="button"><svg width="12" height="12" viewBox="0 0 24 22" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M4 14v-2a8 8 0 0 1 16 0v2"/><rect x="2" y="13" width="4" height="6" rx="1.5" fill="currentColor" stroke="none"/><rect x="18" y="13" width="4" height="6" rx="1.5" fill="currentColor" stroke="none"/></svg><span>PFL</span></button>
+        <button class="mini-btn pfl-btn" data-act="pfl" title="Headphones only. Mute this deck on the virtual cable." type="button"><svg width="12" height="12" viewBox="0 0 24 22" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M4 14v-2a8 8 0 0 1 16 0v2"/><rect x="2" y="13" width="4" height="6" rx="1.5" fill="currentColor" stroke="none"/><rect x="18" y="13" width="4" height="6" rx="1.5" fill="currentColor" stroke="none"/></svg><span>PFL</span></button>
         <button class="mini-btn echo-btn" data-act="echo" title="Post-fader Echo Out" type="button">ECHO</button>
       </div>
       ${eqHtml}
@@ -2096,6 +2098,20 @@
       ctx.fillRect(bx, cy - hh, barW, hh * 2);
     }
 
+    if (ds.base_bpm > 0) {
+      const beat = 60 / ds.base_bpm;
+      const step = Math.max(1, Math.ceil(6 * dur / (beat * w)));
+      const barsOnly = ds.downbeat != null && step > 1;
+      const stride = barsOnly ? 4 * Math.ceil(step / 4) : step;
+      for (let i = barsOnly ? ds.downbeat : 0; i * beat < dur; i += stride) {
+        const t = (ds.beat_offset_sec || 0) + i * beat;
+        const bar = ds.downbeat === i % 4;
+        const height = bar ? 10 : 6;
+        ctx.fillStyle = bar ? 'rgba(255,255,255,0.86)' : 'rgba(255,255,255,0.6)';
+        ctx.fillRect(t * w / dur, h - height, 1, height - 1);
+      }
+    }
+
     // Cue line + triangle
     const cueX = Math.min(w - 2, Math.max(2, cueFrac * w));
     ctx.strokeStyle = '#FBBF24'; ctx.lineWidth = 1.5;
@@ -2131,7 +2147,11 @@
     refs.title.textContent = loaded ? (ds.title || 'Loaded Track') : 'Load track from dock below';
     refs.title.classList.toggle('empty-title', !loaded);
     refs.time.textContent = `${fmtTime(ds.position_sec)} / ${fmtTime(ds.duration_sec)} \u2022 ${Number(ds.pitch || 1).toFixed(2)}x`;
-    refs.bpm.textContent = ds.effective_bpm ? `${Number(ds.effective_bpm).toFixed(1)} BPM` : '--.- BPM';
+    refs.bpm.disabled = !loaded || ds.analyzing;
+    refs.bpm.textContent = ds.analyzing ? 'BPM...' : ds.effective_bpm ? `${Number(ds.effective_bpm).toFixed(2)} BPM` : '--.- BPM';
+    refs.syncBtn.disabled = !ds.can_sync;
+    refs.syncBtn.classList.toggle('active', Boolean(ds.synced));
+    refs.syncBtn.setAttribute('aria-pressed', String(Boolean(ds.synced)));
     refs.keyLockBtn.classList.toggle('active', Boolean(ds.key_lock));
     refs.playBtn.textContent = ds.is_playing ? 'Pause' : 'Play';
     refs.playBtn.classList.toggle('active', Boolean(ds.is_playing));
@@ -2169,6 +2189,7 @@
     const st = stripRefs[deck];
     if (st) {
       st.pflBtn.classList.toggle('active', Boolean(ds.pfl_cue));
+      st.pflBtn.setAttribute('aria-pressed', String(Boolean(ds.pfl_cue)));
       st.echoBtn.classList.toggle('active', Boolean(ds.echo_out));
       const eqMap = { high: ds.eq_high, mid: ds.eq_mid, low: ds.eq_low };
       const killMap = { high: ds.kill_high, mid: ds.kill_mid, low: ds.kill_low };
@@ -2253,11 +2274,6 @@
     if (!latestDjState) return;
     renderDeckFromState('A', latestDjState.deck_a);
     renderDeckFromState('B', latestDjState.deck_b);
-    const bpmA = latestDjState.deck_a && latestDjState.deck_a.effective_bpm;
-    const bpmB = latestDjState.deck_b && latestDjState.deck_b.effective_bpm;
-    const bpmsMatched = Boolean(bpmA && bpmB && Math.abs(Number(bpmA) - Number(bpmB)) < 0.15);
-    if (deckRefs.A && deckRefs.A.syncBtn) deckRefs.A.syncBtn.classList.toggle('active', bpmsMatched);
-    if (deckRefs.B && deckRefs.B.syncBtn) deckRefs.B.syncBtn.classList.toggle('active', bpmsMatched);
     if (!isDragGuarded('xfade')) updateCrossfaderVisual(latestDjState.crossfader);
     syncDjDock(currentSounds);
   }

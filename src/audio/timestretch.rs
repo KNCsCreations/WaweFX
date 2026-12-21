@@ -1,27 +1,21 @@
-use std::f32::consts::PI;
+// The source is always 48 kHz stereo. Render one hop at a time, retaining the
+// unwindowed tail for the *next* overlap. The transport never follows read-ahead.
+const HOP: usize = 768;
+const OVERLAP: usize = 576;
+const GRAIN: usize = HOP + OVERLAP;
+const SEARCH: usize = 600;
+type Stereo = (f32, f32);
 
-const GRAIN_SIZE: usize = 1920; // 40 ms at 48 kHz
-const SYNTH_HOP: usize = GRAIN_SIZE / 2; // 20 ms (50% Hann overlap)
-const SEARCH_RADIUS: isize = 240; // +/- 5 ms phase-alignment window
-const CORR_STRIDE: usize = 4;
-const RING_CAP_FRAMES: usize = GRAIN_SIZE * 4;
-
-/// Pre-allocated pure-Rust SOLA (Synchronized Overlap-Add) time-stretcher for Key Lock / Master Tempo.
-///
-/// Synthesizes 40 ms Hann-windowed grains with cross-correlation phase alignment so tempo
-/// can vary across `0.50x..=2.00x` at original pitch with zero real-time heap allocations.
+/// Stereo waveform-similarity overlap-add. One shared alignment for L/R, even
+/// when the channels cancel in mono. All storage is allocated off the callback.
 pub struct SolaTimeStretcher {
-    hann: Box<[f32]>,
-    ring: Box<[f32]>,
-    prev_tail_mono: Box<[f32]>,
-    read_idx: usize,
-    write_idx: usize,
-    buffered_frames: usize,
-    resample_frac: f64,
-    prev_out: (f32, f32),
-    cur_out: (f32, f32),
+    window: Box<[f32]>,
+    grain: Box<[Stereo]>,
+    candidates: Box<[Stereo]>,
+    phase: f64,
     primed: bool,
-    has_prev_tail: bool,
+    region: (usize, usize, bool),
+    beat_grid: Option<(f64, f64)>,
 }
 
 impl Default for SolaTimeStretcher {
@@ -31,212 +25,238 @@ impl Default for SolaTimeStretcher {
 }
 
 impl SolaTimeStretcher {
-    /// Allocates all grain and ring buffers once upfront.
     pub fn new() -> Self {
-        let mut hann = Vec::with_capacity(GRAIN_SIZE);
-        for i in 0..GRAIN_SIZE {
-            let w = 0.5 * (1.0 - (2.0 * PI * i as f32 / GRAIN_SIZE as f32).cos());
-            hann.push(w);
-        }
         Self {
-            hann: hann.into_boxed_slice(),
-            ring: vec![0.0f32; RING_CAP_FRAMES * 2].into_boxed_slice(),
-            prev_tail_mono: vec![0.0f32; SYNTH_HOP].into_boxed_slice(),
-            read_idx: 0,
-            write_idx: 0,
-            buffered_frames: 0,
-            resample_frac: 0.0,
-            prev_out: (0.0, 0.0),
-            cur_out: (0.0, 0.0),
+            window: (0..OVERLAP)
+                .map(|i| 0.5 - 0.5 * (std::f32::consts::PI * i as f32 / OVERLAP as f32).cos())
+                .collect(),
+            grain: vec![(0.0, 0.0); GRAIN].into_boxed_slice(),
+            candidates: vec![(0.0, 0.0); GRAIN + 2 * SEARCH].into_boxed_slice(),
+            phase: 0.0,
             primed: false,
-            has_prev_tail: false,
+            region: (0, 0, false),
+            beat_grid: None,
         }
     }
 
-    /// Clears buffered grains without freeing or reallocating memory.
+    /// Offset and period are source frames, independent of the output device.
+    pub fn set_beat_grid(&mut self, grid: Option<(f64, f64)>) {
+        self.beat_grid = grid;
+    }
+
     pub fn reset(&mut self) {
-        self.ring.fill(0.0);
-        self.prev_tail_mono.fill(0.0);
-        self.read_idx = 0;
-        self.write_idx = 0;
-        self.buffered_frames = 0;
-        self.resample_frac = 0.0;
-        self.prev_out = (0.0, 0.0);
-        self.cur_out = (0.0, 0.0);
+        self.phase = 0.0;
         self.primed = false;
-        self.has_prev_tail = false;
     }
 
     #[inline]
-    fn sample_source(
-        samples: &[f32],
-        frame_idx: isize,
-        range_start: usize,
-        range_end: usize,
-        wrap_loop: bool,
-    ) -> (f32, f32) {
-        let total_frames = samples.len() / 2;
-        let end = range_end.min(total_frames);
-        let start = range_start.min(end);
-        if end <= start {
+    fn sample(&self, pcm: &[f32], index: isize) -> Stereo {
+        let (start, end, looping) = self.region;
+        let i = if index >= start as isize && index < end as isize {
+            index as usize
+        } else if looping {
+            start + (index - start as isize).rem_euclid((end - start) as isize) as usize
+        } else {
             return (0.0, 0.0);
-        }
-        let resolved = if wrap_loop {
-            let span = (end - start) as isize;
-            (start as isize + (frame_idx - start as isize).rem_euclid(span)) as usize
-        } else {
-            if frame_idx < start as isize || frame_idx >= end as isize {
-                return (0.0, 0.0);
-            }
-            frame_idx as usize
         };
-        let base = resolved * 2;
-        (samples[base], samples[base + 1])
+        (pcm[2 * i], pcm[2 * i + 1])
     }
 
-    fn push_next_grain(
-        &mut self,
-        samples: &[f32],
-        analysis_pos: &mut f64,
-        range_start: usize,
-        range_end: usize,
-        wrap_loop: bool,
-        speed: f64,
-    ) -> bool {
-        let total_frames = samples.len() / 2;
-        let end = range_end.min(total_frames);
-        let start = range_start.min(end);
-        if end <= start {
-            return false;
-        }
-        if !wrap_loop && *analysis_pos >= end as f64 {
-            return false;
-        }
-
-        let nominal = analysis_pos.round() as isize;
-        let best_start = if self.has_prev_tail {
-            let mut best_off = 0isize;
-            let mut best_corr = f32::NEG_INFINITY;
-            let mut off = -SEARCH_RADIUS;
-            while off <= SEARCH_RADIUS {
-                let cand = nominal + off;
-                let mut dot = 0.0f32;
-                let mut i = 0usize;
-                while i < SYNTH_HOP {
-                    let (sl, sr) = Self::sample_source(
-                        samples,
-                        cand + i as isize,
-                        start,
-                        end,
-                        wrap_loop,
-                    );
-                    let mono = 0.5 * (sl + sr);
-                    dot += self.prev_tail_mono[i] * mono;
-                    i += CORR_STRIDE;
-                }
-                if dot > best_corr {
-                    best_corr = dot;
-                    best_off = off;
-                }
-                off += 2;
-            }
-            nominal + best_off
-        } else {
-            nominal
-        };
-
-        // Zero out the newly claimed future tail segment (`SYNTH_HOP..GRAIN_SIZE`) before overlap-add.
-        for i in SYNTH_HOP..GRAIN_SIZE {
-            let ring_i = (self.write_idx + i) % RING_CAP_FRAMES;
-            self.ring[ring_i * 2] = 0.0;
-            self.ring[ring_i * 2 + 1] = 0.0;
-        }
-
-        for i in 0..GRAIN_SIZE {
-            let w = self.hann[i];
-            let (sl, sr) =
-                Self::sample_source(samples, best_start + i as isize, start, end, wrap_loop);
-            let ring_i = (self.write_idx + i) % RING_CAP_FRAMES;
-            let base = ring_i * 2;
-            self.ring[base] += sl * w;
-            self.ring[base + 1] += sr * w;
-
-            if i >= SYNTH_HOP {
-                self.prev_tail_mono[i - SYNTH_HOP] = 0.5 * (sl + sr);
-            }
-        }
-        self.has_prev_tail = true;
-
-        self.write_idx = (self.write_idx + SYNTH_HOP) % RING_CAP_FRAMES;
-        self.buffered_frames += SYNTH_HOP;
-
-        *analysis_pos += SYNTH_HOP as f64 * speed.max(0.1);
-        if wrap_loop {
-            let span = (end - start).max(1) as f64;
-            let s = start as f64;
-            if *analysis_pos < s || *analysis_pos >= end as f64 {
-                *analysis_pos = s + (*analysis_pos - s).rem_euclid(span);
-            }
-        }
-
-        true
-    }
-
-    #[inline]
-    fn pop_ring_frame(&mut self) -> Option<(f32, f32)> {
-        if self.buffered_frames == 0 {
+    // Protect the entire search region around a grid beat. With dense backing
+    // music a kick can be quieter than the preceding synth, and correlation
+    // alone may select it twice at half speed or miss it at double speed.
+    fn grid_anchor(&self, pcm: &[f32], pos: f64, speed: f64) -> Option<isize> {
+        let (offset, period) = self.beat_grid?;
+        let center = pos + GRAIN as f64 * speed * 0.5;
+        let beat = offset + ((center - offset) / period).round() * period;
+        let radius = (GRAIN as f64 * 0.5 + SEARCH as f64).max(GRAIN as f64 * speed * 0.5);
+        if (center - beat).abs() > radius + 96.0 {
             return None;
         }
-        let base = self.read_idx * 2;
-        let out = (self.ring[base], self.ring[base + 1]);
-        self.ring[base] = 0.0;
-        self.ring[base + 1] = 0.0;
-        self.read_idx = (self.read_idx + 1) % RING_CAP_FRAMES;
-        self.buffered_frames -= 1;
-        Some(out)
+        // During a breakdown the grid may cross sustained notes. Leave these
+        // to the phase search unless this beat actually contains an attack.
+        let at = beat.round() as isize;
+        let peak = |from, to| {
+            (from..to)
+                .map(|k| {
+                    let (l, r) = self.sample(pcm, k);
+                    l.abs().max(r.abs())
+                })
+                .fold(0.0, f32::max)
+        };
+        let before = peak(at - 960, at - 192);
+        let attack = peak(at - 192, at + 480);
+        if attack < 0.001 {
+            return None;
+        }
+        if attack < 1.22 * before {
+            // A limiter can keep the peak level constant for an entire drop.
+            // Look for a burst of treble on the beat even at the same peak.
+            let brightness = |start: isize| {
+                let mut prev = self.sample(pcm, start - 1);
+                let mut treble = 0.0;
+                let mut energy = 0.0;
+                for k in start..start + 576 {
+                    let s = self.sample(pcm, k);
+                    treble += (s.0 - prev.0).powi(2) + (s.1 - prev.1).powi(2);
+                    energy += s.0 * s.0 + s.1 * s.1;
+                    prev = s;
+                }
+                (treble, energy)
+            };
+            let (now, power) = brightness(at - 96);
+            if now < 0.003 || (now < 0.04 * power && now < 2.0 * brightness(at - 768).0) {
+                return None;
+            }
+        }
+        Some((beat - (beat - pos) / speed).round() as isize)
     }
 
-    /// Produces the next stereo frame at the output stream's sample rate while holding pitch constant.
+    // A loud attack must land at the same time in both overlapping grains.
+    // Pin it to the transport before the similarity search can double or skip it.
+    fn attack_anchor(&self, pcm: &[f32], pos: f64, speed: f64) -> Option<isize> {
+        const BIN: isize = 48;
+        let from = pos.floor() as isize - 12 * BIN;
+        let to = (pos + GRAIN as f64 * speed).ceil() as isize + 4 * BIN;
+        let mut history = [0.0f32; 6];
+        let mut best = 0.0;
+        let mut anchor = None;
+        for (i, start) in (from..to).step_by(BIN as usize).enumerate() {
+            let mut peak = 0.0f32;
+            for k in 0..BIN {
+                let (l, r) = self.sample(pcm, start + k);
+                peak = peak.max(l.abs()).max(r.abs());
+            }
+            let previous = history.iter().copied().fold(0.0, f32::max);
+            history[i % 6] = peak;
+            if i >= 6 && peak > 0.001 && peak > 3.5 * previous && peak > best {
+                best = peak;
+                let onset = (start..start + BIN)
+                    .find(|&j| {
+                        let (l, r) = self.sample(pcm, j);
+                        l.abs().max(r.abs()) >= peak * 0.18
+                    })
+                    .unwrap_or(start);
+                let distance = onset as f64 - pos;
+                anchor = Some((pos + distance * (1.0 - 1.0 / speed)).round() as isize);
+            }
+        }
+        anchor
+    }
+
+    fn alignment(&mut self, pcm: &[f32], nominal: isize) -> isize {
+        for i in 0..self.candidates.len() {
+            self.candidates[i] = self.sample(pcm, nominal - SEARCH as isize + i as isize);
+        }
+        let tail = &self.grain[HOP..];
+        // Normalization avoids a bias toward louder samples. The distance cost
+        // breaks ties between equally good cycles without accumulating drift.
+        let score = |off: usize, stride: usize| {
+            let candidate = &self.candidates[off..off + OVERLAP];
+            let mut dot = 0.0;
+            let mut energy = 0.0;
+            for i in (0..OVERLAP).step_by(stride) {
+                let (a, b) = tail[i];
+                let (c, d) = candidate[i];
+                dot += a * c + b * d;
+                energy += a * a + b * b + c * c + d * d;
+            }
+            let distance = off.abs_diff(SEARCH) as f32 / SEARCH as f32;
+            2.0 * dot / (energy + 1e-10) - 0.06 * distance * distance
+        };
+        let mut best = SEARCH;
+        let mut max = score(best, 6);
+        for off in (0..=2 * SEARCH).step_by(4) {
+            let value = score(off, 6);
+            if value > max {
+                best = off;
+                max = value;
+            }
+        }
+        max = f32::NEG_INFINITY;
+        for off in best.saturating_sub(4)..=(best + 4).min(2 * SEARCH) {
+            let value = score(off, 1);
+            if value > max {
+                best = off;
+                max = value;
+            }
+        }
+        nominal + best as isize - SEARCH as isize
+    }
+
+    fn synthesize(&mut self, pcm: &[f32], pos: f64, speed: f64) {
+        let start = if (speed - 1.0).abs() < 1e-7 {
+            pos.round() as isize
+        } else if let Some(anchor) = self
+            .grid_anchor(pcm, pos, speed)
+            .or_else(|| self.attack_anchor(pcm, pos, speed))
+        {
+            anchor
+        } else if !self.primed {
+            pos.round() as isize
+        } else {
+            // Center the timing error around the middle of the grain.
+            let nominal = pos + 0.5 * GRAIN as f64 * (speed - 1.0);
+            self.alignment(pcm, nominal.round() as isize)
+        };
+        for i in 0..GRAIN {
+            let (l, r) = self.sample(pcm, start + i as isize);
+            self.grain[i] = if self.primed && i < OVERLAP {
+                let (a, b) = self.grain[i + HOP];
+                let w = self.window[i];
+                (a + (l - a) * w, b + (r - b) * w)
+            } else {
+                (l, r)
+            };
+        }
+        self.primed = true;
+    }
+
+    /// The caller's cursor always represents the next audible source frame.
+    /// Grain alignment, output resampling and loop wrapping never advance it twice.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
     pub fn next_frame(
         &mut self,
         samples: &[f32],
-        analysis_pos: &mut f64,
+        cursor: &mut f64,
         range_start: usize,
         range_end: usize,
         wrap_loop: bool,
         speed: f64,
         base_rate_step: f64,
-    ) -> Option<(f32, f32)> {
-        while self.buffered_frames < SYNTH_HOP + 4 {
-            if !self.push_next_grain(samples, analysis_pos, range_start, range_end, wrap_loop, speed) {
-                break;
-            }
+    ) -> Option<Stereo> {
+        let end = range_end.min(samples.len() / 2);
+        if range_start >= end {
+            return None;
         }
-
-        if !self.primed {
-            let first = self.pop_ring_frame()?;
-            let second = self.pop_ring_frame().unwrap_or(first);
-            self.prev_out = first;
-            self.cur_out = second;
-            self.resample_frac = 0.0;
-            self.primed = true;
+        let region = (range_start, end, wrap_loop);
+        if self.region != region {
+            self.reset();
+            self.region = region;
         }
-
-        while self.resample_frac >= 1.0 {
-            if let Some(next_f) = self.pop_ring_frame() {
-                self.prev_out = self.cur_out;
-                self.cur_out = next_f;
-                self.resample_frac -= 1.0;
-            } else {
+        let start = range_start as f64;
+        let span = (end - range_start) as f64;
+        if *cursor < start || *cursor >= end as f64 {
+            if !wrap_loop {
                 return None;
             }
+            *cursor = start + (*cursor - start).rem_euclid(span);
         }
-
-        let t = self.resample_frac as f32;
-        let out_l = self.prev_out.0 + t * (self.cur_out.0 - self.prev_out.0);
-        let out_r = self.prev_out.1 + t * (self.cur_out.1 - self.prev_out.1);
-        self.resample_frac += base_rate_step.max(0.01);
-        Some((out_l, out_r))
+        if !self.primed || self.phase >= HOP as f64 {
+            self.phase %= HOP as f64;
+            self.synthesize(samples, *cursor - self.phase * speed, speed);
+        }
+        let i = self.phase as usize;
+        let t = (self.phase - i as f64) as f32;
+        let (l, r) = self.grain[i];
+        let (a, b) = self.grain[i + 1];
+        self.phase += base_rate_step;
+        *cursor += speed * base_rate_step;
+        if wrap_loop && *cursor >= end as f64 {
+            *cursor = start + (*cursor - start).rem_euclid(span);
+        }
+        Some((l + (a - l) * t, r + (b - r) * t))
     }
 }
 
@@ -256,6 +276,92 @@ mod tests {
         }
         let dur_secs = (samples.len() - skip) as f32 / sr;
         crossings as f32 / dur_secs
+    }
+
+    #[test]
+    fn exact_clock_and_pitch_on_stereo_signals_and_multiple_output_rates() {
+        let frames = 48000 * 3;
+        for (freq, rate, speed) in [
+            (440.0, 48000, 0.5),
+            (220.0, 44100, 1.08),
+            (110.0, 96000, 1.33),
+            (55.0, 48000, 0.87),
+            (440.0, 48000, 2.0),
+            (330.0, 44100, 0.9985),
+        ] {
+            let mut pcm = Vec::with_capacity(frames * 2);
+            for i in 0..frames {
+                let t = i as f64 / 48000.0;
+                let v = (std::f64::consts::TAU * freq * t).sin() as f32 * 0.6;
+                pcm.extend([v, -v]);
+            }
+            let mut s = SolaTimeStretcher::new();
+            let step = 48000.0 / rate as f64;
+            let mut pos = 0.0;
+            let mut output = Vec::new();
+            while let Some((l, r)) = s.next_frame(&pcm, &mut pos, 0, frames, false, speed, step) {
+                assert!((l + r).abs() < 1e-6);
+                output.push(l);
+                assert!(output.len() <= rate * 7);
+            }
+            let len_error = (output.len() as f64 - 3.0 * rate as f64 / speed).abs();
+            let hz = estimate_freq_zero_crossings(&output, rate as f32);
+            let rms = (output.iter().map(|x| x * x).sum::<f32>() / output.len() as f32).sqrt();
+            eprintln!(
+                "{freq}Hz @ {speed}x -> {hz:.3}Hz rms={rms:.4} length error={len_error:.3} sample"
+            );
+            assert!(len_error <= 1.01);
+            assert!((hz as f64 - freq).abs() < 1.0, "{freq} -> {hz}");
+            assert!(rms > 0.38, "loss of energy: {rms}");
+        }
+    }
+
+    #[test]
+    fn transient_timing_and_count_survive_stretch() {
+        let frames = 48000 * 4;
+        let mut pcm = vec![0.0; frames * 2];
+        let clicks: Vec<_> = (6000..frames - 2000).step_by(19237).collect();
+        for &i in &clicks {
+            pcm[2 * i] = 1.0;
+            pcm[2 * i + 1] = -1.0;
+        }
+        for speed in [0.5, 0.87, 1.0, 1.13, 1.5, 2.0] {
+            let mut s = SolaTimeStretcher::new();
+            let mut pos = 0.0;
+            let mut peaks = Vec::new();
+            let mut n = 0;
+            while let Some((l, _)) = s.next_frame(&pcm, &mut pos, 0, frames, false, speed, 1.0) {
+                if l > 0.25 {
+                    peaks.push(n);
+                }
+                n += 1;
+            }
+            assert_eq!(peaks.len(), clicks.len(), "{speed}: {peaks:?}");
+            for (&p, &c) in peaks.iter().zip(&clicks) {
+                assert!(
+                    (p as f64 - c as f64 / speed).abs() <= 1.1,
+                    "{speed}: {p} vs {c}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn loop_and_live_tempo_changes_keep_an_exact_musical_clock() {
+        let mut s = SolaTimeStretcher::new();
+        let mut pcm = vec![0.6; 48000 * 2];
+        pcm[0..6000].fill(0.0);
+        pcm[44000..].fill(0.0);
+        let mut pos = 3000.0;
+        let mut expected = pos;
+        for i in 0..160000 {
+            let speed = 1.0 + 0.3 * (i as f64 / 17000.0).sin();
+            let (l, _) = s
+                .next_frame(&pcm, &mut pos, 3000, 22000, true, speed, 48000.0 / 44100.0)
+                .unwrap();
+            expected = 3000.0 + (expected - 3000.0 + speed * 48000.0 / 44100.0).rem_euclid(19000.0);
+            assert!((l - 0.6).abs() < 1e-5 && (pos - expected).abs() < 1e-6);
+        }
     }
 
     #[test]
@@ -285,12 +391,12 @@ mod tests {
             // Analysis cursor advances proportionally to speed while pitch stays near 440 Hz.
             let measured_hz = estimate_freq_zero_crossings(&rendered, sr as f32);
             assert!(
-                (measured_hz - 440.0).abs() <= 15.0,
+                (measured_hz - 440.0).abs() <= 1.5,
                 "speed={speed}: expected ~440 Hz, got {measured_hz} Hz"
             );
             let expected_frames = render_frames as f64 * speed;
             assert!(
-                (analysis_pos - expected_frames).abs() < 3_000.0,
+                (analysis_pos - expected_frames).abs() < 1.0,
                 "speed={speed}: analysis_pos={analysis_pos}, expected~{expected_frames}"
             );
         }

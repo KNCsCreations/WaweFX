@@ -92,6 +92,9 @@ pub struct DeckSnapshot {
     pub gain: f32,
     pub peak_level: f32,
     pub base_bpm: Option<f32>,
+    pub beat_offset_secs: f32,
+    pub downbeat: Option<u8>,
+    pub synced: bool,
     pub effective_bpm: Option<f32>,
     pub bpm_analyzing: bool,
     pub nudge_multiplier: f32,
@@ -106,6 +109,40 @@ pub struct DeckSnapshot {
     pub key_lock: bool,
     pub pfl_cue: bool,
     pub loop_roll_beats: Option<f32>,
+}
+
+impl DeckSnapshot {
+    pub fn grid(&self) -> Option<bpm::BeatGrid> {
+        bpm::BeatGrid::new(self.base_bpm?, self.beat_offset_secs as f64)
+            .map(|grid| grid.with_downbeat(self.downbeat))
+    }
+
+    pub fn can_sync_to(&self, other: &Self) -> bool {
+        if self.synced {
+            return true;
+        }
+        if self.bpm_analyzing
+            || other.bpm_analyzing
+            || self.sound_id.is_none()
+            || other.sound_id.is_none()
+        {
+            return false;
+        }
+        let (Some(a), Some(b)) = (self.base_bpm, other.base_bpm) else {
+            return false;
+        };
+        (crate::config::MIN_PLAYBACK_SPEED..=crate::config::MAX_PLAYBACK_SPEED)
+            .contains(&(b * other.pitch / a))
+    }
+
+    pub fn corrected_grid(&self, bpm: f32, tapped: bool) -> Option<bpm::BeatGrid> {
+        if (!tapped || !self.is_playing)
+            && let Some(grid) = self.grid()
+        {
+            return grid.retime(bpm, self.position_secs);
+        }
+        bpm::BeatGrid::new(bpm, self.position_secs as f64)
+    }
 }
 
 impl Default for DeckSnapshot {
@@ -124,6 +161,9 @@ impl Default for DeckSnapshot {
             gain: 1.0,
             peak_level: 0.0,
             base_bpm: None,
+            beat_offset_secs: 0.0,
+            downbeat: None,
+            synced: false,
             effective_bpm: None,
             bpm_analyzing: false,
             nudge_multiplier: 1.0,
@@ -272,6 +312,9 @@ pub trait AudioBackend: Send + Sync {
     fn deck_set_pitch(&self, _deck: DeckId, _pitch: f32) {}
     fn deck_set_gain(&self, _deck: DeckId, _gain: f32) {}
     fn deck_set_base_bpm(&self, _deck: DeckId, _bpm: Option<f32>) {}
+    fn deck_set_grid(&self, deck: DeckId, grid: bpm::BeatGrid) {
+        self.deck_set_base_bpm(deck, Some(grid.bpm));
+    }
     fn deck_set_bpm_analyzing(&self, _deck: DeckId, _analyzing: bool) {}
     fn deck_set_nudge_multiplier(&self, _deck: DeckId, _multiplier: f32) {}
     fn deck_sync_to_other(&self, _deck: DeckId) -> bool {
@@ -603,6 +646,19 @@ impl AudioEngine {
         });
         self.deck_cancel_delay_play(deck);
         self.backend.deck_load(deck, active);
+        if let Some(mut grid) = sound
+            .bpm
+            .zip(sound.beat_offset_secs)
+            .and_then(|(bpm, offset)| bpm::BeatGrid::new(bpm, offset as f64))
+        {
+            if let crate::config::BeatGridSource::PercussionV2 { downbeat } = sound.grid_source {
+                grid = grid.with_downbeat(downbeat);
+            }
+            self.backend.deck_set_grid(deck, grid);
+        } else {
+            self.backend.deck_set_base_bpm(deck, sound.bpm);
+        }
+        self.backend.deck_set_bpm_analyzing(deck, sound.needs_beat_analysis());
         Ok(())
     }
 
@@ -672,6 +728,10 @@ impl AudioEngine {
 
     pub fn deck_set_base_bpm(&self, deck: DeckId, bpm: Option<f32>) {
         self.backend.deck_set_base_bpm(deck, bpm);
+    }
+
+    pub fn deck_set_grid(&self, deck: DeckId, grid: bpm::BeatGrid) {
+        self.backend.deck_set_grid(deck, grid);
     }
 
     pub fn deck_set_bpm_analyzing(&self, deck: DeckId, analyzing: bool) {

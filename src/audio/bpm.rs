@@ -2,18 +2,12 @@ use std::collections::VecDeque;
 use std::time::Instant;
 
 /// Minimum and maximum tempo (BPM) detected by the automatic beat estimator.
-pub const MIN_ESTIMATED_BPM: f32 = 68.0;
-pub const MAX_ESTIMATED_BPM: f32 = 172.0;
+pub const MIN_ESTIMATED_BPM: f32 = 60.0;
+pub const MAX_ESTIMATED_BPM: f32 = 200.0;
 
 /// Valid user-configurable BPM range (e.g., via `÷2`, `×2`, or `TAP`).
 pub const MIN_BPM_VALUE: f32 = 30.0;
 pub const MAX_BPM_VALUE: f32 = 300.0;
-
-const MAX_ANALYZE_SECS: usize = 90;
-const TARGET_DECIM_RATE: f64 = 11_025.0;
-const LOWPASS_CUTOFF_HZ: f64 = 200.0;
-const WINDOW_SECS: f64 = 0.020;
-const HOP_SECS: f64 = 0.005;
 
 /// Clamps a BPM into `[MIN_BPM_VALUE, MAX_BPM_VALUE]` and rounds to 1 decimal place.
 pub fn clamp_and_round_bpm(bpm: f32) -> Option<f32> {
@@ -66,208 +60,440 @@ impl TapTempo {
     }
 }
 
-/// Pure-Rust background BPM estimator operating on interleaved stereo `f32` PCM samples.
-///
-/// Analyzes up to 90 seconds from the middle of the track using low-passed (~200 Hz)
-/// percussive onset energy and harmonic-weighted normalized autocorrelation across 68–172 BPM.
-pub fn estimate_bpm(samples: &[f32], sample_rate: u32) -> Option<f32> {
-    if sample_rate < 4_000 || samples.len() < (sample_rate as usize) * 6 {
-        return None;
-    }
+/// Phase is measured from the beginning of the decoded PCM, including any silence.
+/// Keep sub-display precision here and in the mixer. 0.1 BPM drifts ~150 ms in 3 minutes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BeatGrid {
+    pub bpm: f32,
+    pub offset_secs: f32,
+    /// Index of the first bar start relative to offset_secs, if the accents are clear.
+    pub downbeat: Option<u8>,
+}
 
-    let total_frames = samples.len() / 2;
-    let min_frames = (sample_rate as usize) * 3;
-    if total_frames < min_frames {
-        return None;
-    }
-
-    // Analyze up to 90s from the middle/active section so long tracks stay fast and representative.
-    let max_frames = (sample_rate as usize).saturating_mul(MAX_ANALYZE_SECS);
-    let analyze_frames = total_frames.min(max_frames);
-    let start_frame = if total_frames > max_frames {
-        (total_frames - max_frames) / 2
-    } else {
-        0
-    };
-
-    let decim = ((sample_rate as f64 / TARGET_DECIM_RATE).round() as usize).max(1);
-    let eff_sr = sample_rate as f64 / decim as f64;
-    let decimated_len = analyze_frames / decim;
-    if decimated_len < (eff_sr * 3.0) as usize {
-        return None;
-    }
-
-    // 1. Convert to mono, decimate via boxcar average, and apply 1-pole low-pass around 200 Hz.
-    let rc = 1.0 / (2.0 * std::f64::consts::PI * LOWPASS_CUTOFF_HZ);
-    let dt = 1.0 / eff_sr;
-    let alpha = (dt / (rc + dt)) as f32;
-    let mut lp = 0.0f32;
-    let mut filtered = Vec::with_capacity(decimated_len);
-    let mut abs_sum = 0.0f64;
-
-    for chunk_idx in 0..decimated_len {
-        let base_frame = start_frame + chunk_idx * decim;
-        let mut mono_sum = 0.0f32;
-        for j in 0..decim {
-            let idx = (base_frame + j) * 2;
-            mono_sum += 0.5 * (samples[idx] + samples[idx + 1]);
+impl BeatGrid {
+    pub fn new(bpm: f32, anchor: f64) -> Option<Self> {
+        if !(MIN_BPM_VALUE..=MAX_BPM_VALUE).contains(&bpm) || !anchor.is_finite() {
+            return None;
         }
-        let mono = mono_sum / decim as f32;
-        lp += alpha * (mono - lp);
-        abs_sum += lp.abs() as f64;
-        filtered.push(lp);
-    }
-
-    if (abs_sum / filtered.len() as f64) < 1e-4 {
-        return None;
-    }
-
-    // 2. Compute ~20 ms RMS energy envelope (5 ms hop) and subtract local moving average.
-    let win_len = (eff_sr * WINDOW_SECS).round().max(16.0) as usize;
-    let hop_len = (eff_sr * HOP_SECS).round().max(8.0) as usize;
-    if filtered.len() <= win_len {
-        return None;
-    }
-    let env_sr = eff_sr / hop_len as f64;
-    let num_env = (filtered.len() - win_len) / hop_len + 1;
-    let mut energy = Vec::with_capacity(num_env);
-
-    for i in 0..num_env {
-        let s = i * hop_len;
-        let e = s + win_len;
-        let sq_sum: f32 = filtered[s..e].iter().map(|&x| x * x).sum();
-        energy.push((sq_sum / win_len as f32).sqrt());
-    }
-
-    let avg_radius = (0.25 * env_sr).round().max(3.0) as usize;
-    let mut onset = Vec::with_capacity(num_env);
-    let mut prefix = Vec::with_capacity(num_env + 1);
-    prefix.push(0.0f64);
-    for &e in &energy {
-        prefix.push(prefix.last().copied().unwrap_or(0.0) + e as f64);
-    }
-
-    let mut onset_sum = 0.0f64;
-    for (i, &e) in energy.iter().enumerate() {
-        let lo = i.saturating_sub(avg_radius);
-        let hi = (i + avg_radius + 1).min(num_env);
-        let local_avg = ((prefix[hi] - prefix[lo]) / (hi - lo) as f64) as f32;
-        let val = (e - local_avg).max(0.0);
-        onset_sum += val as f64;
-        onset.push(val);
-    }
-
-    let onset_mean = (onset_sum / num_env as f64) as f32;
-    let mut var_acc = 0.0f64;
-    let mut centered = Vec::with_capacity(num_env);
-    for &v in &onset {
-        let d = v - onset_mean;
-        var_acc += (d as f64) * (d as f64);
-        centered.push(d);
-    }
-    if (var_acc / num_env as f64) < 1e-10 {
-        return None;
-    }
-
-    // 3. Normalized autocorrelation across lags covering 68..=172 BPM (+ harmonics).
-    let lag_min = (60.0 * env_sr / MAX_ESTIMATED_BPM as f64).floor().max(2.0) as usize;
-    let lag_max = (60.0 * env_sr / MIN_ESTIMATED_BPM as f64).ceil() as usize;
-    if lag_max + 2 >= num_env / 2 {
-        return None;
-    }
-    let acf_limit = (lag_max * 3 + 2).min(num_env - 8);
-    let mut acf = vec![0.0f32; acf_limit + 1];
-
-    // Prefix sum of squares for fast exact O(1) window normalization per lag.
-    let mut sq_prefix = Vec::with_capacity(num_env + 1);
-    sq_prefix.push(0.0f64);
-    for &c in &centered {
-        sq_prefix.push(sq_prefix.last().copied().unwrap_or(0.0) + (c as f64) * (c as f64));
-    }
-
-    for (lag, acf_slot) in acf.iter_mut().enumerate().take(acf_limit + 1).skip(lag_min.saturating_sub(1)) {
-        let overlap = num_env - lag;
-        let dot: f64 = centered[..overlap]
-            .iter()
-            .zip(&centered[lag..])
-            .map(|(&a, &b)| (a as f64) * (b as f64))
-            .sum();
-        let e0 = sq_prefix[overlap];
-        let e1 = sq_prefix[num_env] - sq_prefix[lag];
-        let denom = (e0 * e1).sqrt();
-        if denom > 1e-12 {
-            *acf_slot = (dot / denom) as f32;
-        }
-    }
-
-    // Gather in-range ACF statistics for prominence filtering against speech/noise.
-    let range_count = (lag_max - lag_min + 1) as f64;
-    let acf_slice = &acf[lag_min..=lag_max];
-    let acf_mean = acf_slice.iter().map(|&v| v as f64).sum::<f64>() / range_count;
-    let acf_std = (acf_slice
-        .iter()
-        .map(|&v| {
-            let d = v as f64 - acf_mean;
-            d * d
+        let period = 60.0 / bpm as f64;
+        Some(Self {
+            bpm,
+            offset_secs: anchor.rem_euclid(period) as f32,
+            downbeat: None,
         })
-        .sum::<f64>()
-        / range_count)
-        .sqrt();
+    }
 
-    let mut best_lag = None;
-    let mut best_score = f32::NEG_INFINITY;
+    pub fn with_downbeat(mut self, downbeat: Option<u8>) -> Self {
+        self.downbeat = downbeat.filter(|&index| index < 4);
+        self
+    }
 
-    for lag in lag_min..=lag_max {
-        let raw = acf[lag];
-        if raw <= 0.05 {
+    /// Keep a beat near the playhead fixed during a manual tempo correction.
+    pub fn retime(self, bpm: f32, position: f32) -> Option<Self> {
+        let period = 60.0 / self.bpm as f64;
+        let offset = self.offset_secs as f64;
+        let beat = ((position as f64 - offset) / period).round();
+        Self::new(bpm, offset + beat * period)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Onset {
+    time: f64,
+    weight: f64,
+}
+
+// Measure bass attacks and broadband percussion separately. Sum channel energies
+// after filtering, so out-of-phase stereo material does not disappear in a mono mix.
+fn onsets(samples: &[f32], rate: u32) -> Vec<Onset> {
+    let hop = (rate as f64 / 500.0).round() as usize;
+    let dt = hop as f64 / rate as f64;
+    let lp = 1.0 - (-std::f32::consts::TAU * 160.0 / rate as f32).exp();
+    let mut low = [0.0f32; 2];
+    let mut env = Vec::with_capacity(samples.len() / (2 * hop));
+    for chunk in samples.chunks_exact(2 * hop) {
+        let mut bass = 0.0;
+        let mut wide = 0.0;
+        for frame in chunk.as_chunks::<2>().0 {
+            for ch in 0..2 {
+                low[ch] += lp * (frame[ch] - low[ch]);
+                bass += low[ch] * low[ch];
+                wide += frame[ch] * frame[ch];
+            }
+        }
+        env.push(((bass / hop as f32).sqrt(), (wide / hop as f32).sqrt()));
+    }
+    let mut events: Vec<Onset> = Vec::new();
+    let mut slow = (0.0f32, 0.0f32);
+    let mut recent = [(0.0f32, 0.0f32); 4];
+    let mut peak = 0.0f32;
+    for (i, &(bass, wide)) in env.iter().enumerate() {
+        let prev = recent[i % 4];
+        recent[i % 4] = (bass, wide);
+        let b = (bass - prev.0.max(slow.0) * 1.35).max(0.0);
+        let w = (wide - prev.1.max(slow.1) * 1.28).max(0.0);
+        slow.0 += 0.045 * (bass - slow.0);
+        slow.1 += 0.045 * (wide - slow.1);
+        let strength = b + 0.38 * w;
+        peak = peak.max(strength);
+        if strength <= 0.0001 {
             continue;
         }
-        let h2 = acf.get(lag * 2).copied().unwrap_or(0.0).max(0.0);
-        let h3 = acf.get(lag * 3).copied().unwrap_or(0.0).max(0.0);
-        let mut score = raw + 0.35 * h2 + 0.15 * h3;
-
-        // Avoid picking sub-harmonic (half-tempo) when the double-tempo lag has nearly equal periodicity.
-        let half_lag = lag / 2;
-        if half_lag >= lag_min && acf[half_lag] >= 0.72 * raw {
-            score *= 0.45;
+        // Backtrack from the attack maximum to its leading edge (not the RMS peak).
+        let mut start = i;
+        let threshold = (bass + 0.38 * wide) - 0.84 * strength;
+        while start > i.saturating_sub(6) {
+            let prev = env[start - 1];
+            if prev.0 + 0.38 * prev.1 <= threshold {
+                break;
+            }
+            start -= 1;
         }
-
-        let bpm = (60.0 * env_sr / lag as f64) as f32;
-        let prior = 0.88 + 0.12 * (-0.5 * ((bpm - 120.0) / 45.0).powi(2)).exp();
-        score *= prior;
-
-        if score > best_score {
-            best_score = score;
-            best_lag = Some(lag);
+        let hit = Onset {
+            time: start as f64 * dt,
+            weight: strength as f64,
+        };
+        if let Some(last) = events.last_mut()
+            && hit.time - last.time < 0.068
+        {
+            if hit.weight > last.weight {
+                *last = hit;
+            }
+            continue;
+        }
+        events.push(hit);
+    }
+    events.retain(|e| e.weight > peak as f64 * 0.055);
+    // Limit the influence of a few exceptionally loud accents.
+    if !events.is_empty() {
+        let mean = events.iter().map(|e| e.weight).sum::<f64>() / events.len() as f64;
+        for e in &mut events {
+            e.weight = e.weight.min(3.0 * mean);
         }
     }
+    events
+}
 
-    let lag = best_lag?;
-    let peak_acf = acf[lag] as f64;
-    let prominence = peak_acf - acf_mean;
-    if peak_acf < 0.16 || prominence < 1.6 * acf_std.max(0.02) {
+// Each pair of attacks votes for an interval. Integrate several multiples of a
+// candidate period, then refine using long baselines instead of rounding one lag.
+fn estimate_period(hits: &[Onset]) -> Option<f64> {
+    let mut intervals = vec![0.0; 8120];
+    for (i, a) in hits.iter().enumerate() {
+        for b in &hits[i + 1..] {
+            let lag = (1000.0 * (b.time - a.time)).round() as usize;
+            if lag > 8100 {
+                break;
+            }
+            intervals[lag] += a.weight * b.weight;
+        }
+    }
+    let mut smooth = vec![0.0; intervals.len()];
+    for (i, &v) in intervals.iter().enumerate() {
+        if v == 0.0 {
+            continue;
+        }
+        for d in -16i32..=16 {
+            smooth[(i as i32 + d) as usize] += v * (1.0 - (d as f64 / 17.0).powi(2)).powi(2);
+        }
+    }
+    let vote = |ms: f64| smooth[ms.round() as usize];
+    let mut best = 0.0;
+    let mut period = 0.0;
+    let min = 60_000.0 / MAX_ESTIMATED_BPM as f64;
+    let max = 60_000.0 / MIN_ESTIMATED_BPM as f64;
+    for tick in (min * 4.0) as usize..=(max * 4.0) as usize {
+        let p = tick as f64 * 0.25;
+        let mut score = 0.0;
+        for n in 1..=8 {
+            score += vote(p * n as f64) / (n as f64).sqrt();
+        }
+        // A repeating four-beat pattern is stronger evidence than a single
+        // syncopated kick interval. Compare subdivisions against two beats
+        // as well, so alternating kick/snare accents do not double the tempo.
+        score += 0.5 * vote(4.0 * p);
+        for divisor in [2.0, 3.0] {
+            let sub = vote(p / divisor);
+            if p / divisor >= min - 2.0
+                && (sub > 0.80 * vote(p).max(vote(2.0 * p)) || sub > 1.65 * vote(p))
+            {
+                score *= 0.65;
+            }
+        }
+        // Ambiguous half/double pulses are common in breaks. Use a gentle
+        // tempo prior only at the edges of the detection range.
+        let bpm = 60_000.0 / p;
+        score *= 1.0 - 0.18 * ((bpm - bpm.clamp(90.0, 155.0)).abs() / 25.0).min(1.0);
+        if score > best {
+            best = score;
+            period = p * 0.001;
+        }
+    }
+    if best <= 0.0 {
         return None;
     }
+    Some(refine(hits, period))
+}
 
-    // Parabolic interpolation around `lag` for sub-frame BPM accuracy.
-    let refined_lag = if lag > lag_min && lag < lag_max {
-        let y0 = acf[lag - 1] as f64;
-        let y1 = acf[lag] as f64;
-        let y2 = acf[lag + 1] as f64;
-        let denom = 2.0 * (2.0 * y1 - y0 - y2);
-        if denom.abs() > 1e-9 {
-            let delta = ((y0 - y2) / denom).clamp(-0.5, 0.5);
-            lag as f64 + delta
-        } else {
-            lag as f64
+fn refine(hits: &[Onset], mut period: f64) -> f64 {
+    // A sub-millisecond initial error still matters for long tracks. Fit pairs
+    // over progressively wider time spans before folding everything onto one beat.
+    for horizon in [8.0, 32.0, 96.0] {
+        let mut num = 0.0;
+        let mut denom = 0.0;
+        for (i, a) in hits.iter().enumerate() {
+            for b in &hits[i + 1..] {
+                let elapsed = b.time - a.time;
+                if elapsed > horizon {
+                    break;
+                }
+                let beats = (elapsed / period).round();
+                let residual = elapsed - beats * period;
+                if residual.abs() < 0.022 {
+                    let weight = a.weight * b.weight * (1.0 - (residual / 0.022).powi(2));
+                    num += weight * elapsed * beats;
+                    denom += weight * beats * beats;
+                }
+            }
         }
-    } else {
-        lag as f64
-    };
+        if denom > 0.0 {
+            period = num / denom;
+        }
+    }
+    period
+}
 
-    let bpm = (60.0 * env_sr / refined_lag) as f32;
-    let clamped = bpm.clamp(MIN_ESTIMATED_BPM, MAX_ESTIMATED_BPM);
-    Some((clamped * 10.0).round() / 10.0)
+fn estimate_phase(hits: &[Onset], period: f64) -> f64 {
+    const BINS: usize = 256;
+    let mut phases = [0.0; BINS];
+    let radius = (0.022 * BINS as f64 / period).round() as isize;
+    for hit in hits {
+        let center = (hit.time / period * BINS as f64).round() as isize;
+        for d in -radius..=radius {
+            let i = (center + d).rem_euclid(BINS as isize) as usize;
+            phases[i] += hit.weight * (1.0 - (d as f64 / radius as f64).powi(2)).powi(2);
+        }
+    }
+    let bin = (0..BINS)
+        .max_by(|&a, &b| phases[a].total_cmp(&phases[b]))
+        .unwrap_or(0);
+    bin as f64 * period / BINS as f64
+}
+
+// Separate the attacks of hats and snares even when bass notes are sustained.
+fn percussion(samples: &[f32], rate: u32) -> (Vec<Onset>, Vec<f32>) {
+    let hop = (rate as f64 / 500.0).round() as usize;
+    let dt = hop as f64 / rate as f64;
+    let lp = 1.0 - (-std::f32::consts::TAU * 4000.0 / rate as f32).exp();
+    let bass_lp = 1.0 - (-std::f32::consts::TAU * 125.0 / rate as f32).exp();
+    let mut bass = [0.0f32; 2];
+    let mut bass_env = Vec::with_capacity(samples.len() / (2 * hop));
+    let mut low = [0.0f32; 2];
+    let mut env = Vec::with_capacity(samples.len() / (2 * hop));
+    for chunk in samples.chunks_exact(2 * hop) {
+        let mut wide = 0.0;
+        let mut energy = 0.0;
+        for frame in chunk.as_chunks::<2>().0 {
+            for ch in 0..2 {
+                bass[ch] += bass_lp * (frame[ch] - bass[ch]);
+                energy += bass[ch] * bass[ch];
+                low[ch] += lp * (frame[ch] - low[ch]);
+                wide += (frame[ch] - low[ch]).powi(2);
+            }
+        }
+        bass_env.push((energy / hop as f32).sqrt());
+        env.push((wide / hop as f32).sqrt());
+    }
+    let mut events: Vec<Onset> = vec![];
+    let mut trend = 0.0f32;
+    let mut peak = 0.0f32;
+    for (i, &e) in env.iter().enumerate() {
+        let strength = e - 1.28 * trend;
+        trend += 0.12 * (e - trend);
+        if strength < 0.0005 {
+            continue;
+        }
+        peak = peak.max(strength);
+        let mut start = i;
+        while start > i.saturating_sub(5) && env[start - 1] > e - 0.8 * strength {
+            start -= 1;
+        }
+        let hit = Onset {
+            time: start as f64 * dt,
+            weight: strength as f64,
+        };
+        if let Some(last) = events.last_mut()
+            && hit.time - last.time < 0.055
+        {
+            if hit.weight > last.weight {
+                *last = hit;
+            }
+        } else {
+            events.push(hit);
+        }
+    }
+    events.retain(|e| e.weight > peak as f64 * 0.095);
+    (events, bass_env)
+}
+
+// Compare low-frequency energy before and after each eighth note over whole bars.
+// In a two-step break, one kick lands on the downbeat, the other 2½ beats later.
+// Require both accents to stand out before using the bar to line up two tracks.
+fn break_downbeat(grid: BeatGrid, bass: &[f32], dt: f64) -> Option<u8> {
+    let period = 60.0 / grid.bpm as f64;
+    let mut accents = [0.0; 8];
+    let mut counts = [0usize; 8];
+    let window = |start: f64, end: f64| {
+        let bins = &bass[(start / dt).round() as usize..(end / dt).round() as usize];
+        bins.iter().sum::<f32>() as f64 / bins.len() as f64
+    };
+    for (i, t) in (0..).map(|i| (i, grid.offset_secs as f64 + i as f64 * period * 0.5)) {
+        if t + 0.090 >= bass.len() as f64 * dt {
+            break;
+        }
+        if t < 0.080 {
+            continue;
+        }
+        let before = window(t - 0.018, t + 0.018);
+        let after = window(t + 0.040, t + 0.085);
+        accents[i % 8] += (after - before) / (after + before + 0.02);
+        counts[i % 8] += 1;
+    }
+    if counts.iter().any(|&count| count < 6) {
+        return None;
+    }
+    for (v, n) in accents.iter_mut().zip(counts) {
+        *v /= n as f64;
+    }
+    for first in (0..8).step_by(2) {
+        let other = (first + 5) % 8;
+        let rest = (0..8)
+            .filter(|&i| i != first && i != other)
+            .map(|i| accents[i])
+            .fold(0.0, f64::max);
+        if accents[first].min(accents[other]) > (rest + 0.04).max(0.08) {
+            return Some((first / 2) as u8);
+        }
+    }
+    None
+}
+
+// Compare half-time, straight and syncopated pulses on the same set of
+// percussive events. A fast pulse needs real attacks on both alternating beats.
+fn percussion_grid(samples: &[f32], rate: u32, bass_period: f64) -> Option<BeatGrid> {
+    let (hits, bass) = percussion(samples, rate);
+    if hits.len() < 12 {
+        return None;
+    }
+    let dt = (rate as f64 / 500.0).round() / rate as f64;
+    let high_period = estimate_period(&hits)?;
+    let total = hits.iter().map(|h| h.weight).sum::<f64>();
+    let mut best = None;
+    let mut best_score = 0.0;
+    let mut tried: Vec<f64> = Vec::new();
+    for seed in [high_period, bass_period] {
+        for multiplier in [1.0, 2.0, 0.5, 1.5, 2.0 / 3.0] {
+            let period = seed / multiplier;
+            if !((60.0 / MAX_ESTIMATED_BPM as f64 - 0.001)
+                ..=(60.0 / MIN_ESTIMATED_BPM as f64 + 0.002))
+                .contains(&period)
+                || tried.iter().any(|&p| (p - period).abs() < 0.0005)
+            {
+                continue;
+            }
+            tried.push(period);
+            let Some(mut grid) = fit(&hits, refine(&hits, period)) else {
+                continue;
+            };
+            let p = 60.0 / grid.bpm as f64;
+            let mut weight = [0.0; 2];
+            for hit in &hits {
+                let beat = (hit.time - grid.offset_secs as f64) / p;
+                let err = (beat - beat.round()).abs() * p;
+                if err < 0.014 {
+                    weight[(beat.round() as i64 & 1) as usize] += hit.weight;
+                }
+            }
+            let support = (weight[0] + weight[1]) / total;
+            let balance = weight[0].min(weight[1]) / weight[0].max(weight[1]);
+            if support < 0.34 || balance < 0.18 {
+                continue;
+            }
+            grid.downbeat = break_downbeat(grid, &bass, dt);
+            let score =
+                support * (0.6 + 0.4 * balance) + if grid.downbeat.is_some() { 0.25 } else { 0.0 };
+            if score > best_score {
+                best = Some(grid);
+                best_score = score;
+            }
+        }
+    }
+    best
+}
+
+pub fn analyze_beats(samples: &[f32], sample_rate: u32) -> Option<BeatGrid> {
+    if sample_rate < 4000 || samples.len() < sample_rate as usize * 6 {
+        return None;
+    }
+    let hits = onsets(samples, sample_rate);
+    if hits.len() < 4 {
+        return None;
+    }
+    let period = estimate_period(&hits)?;
+    let basic = fit(&hits, period);
+    if let Some(grid) = percussion_grid(samples, sample_rate, period)
+        && (basic.is_none() || grid.downbeat.is_some())
+    {
+        return Some(grid);
+    }
+    basic
+}
+
+fn fit(hits: &[Onset], mut period: f64) -> Option<BeatGrid> {
+    let mut offset = estimate_phase(hits, period);
+    let mut aligned = 0.0;
+    let mut count = 0;
+    // Robust weighted regression on the actual beat times rejects offbeats,
+    // missed kicks, fills and isolated transients without shifting beat indices.
+    for tolerance in [0.040, 0.022, 0.014] {
+        aligned = 0.0;
+        count = 0;
+        let (mut sum, mut x, mut y, mut xx, mut xy) = (0.0, 0.0, 0.0, 0.0, 0.0);
+        for hit in hits {
+            let n = ((hit.time - offset) / period).round();
+            let residual = hit.time - (offset + n * period);
+            if residual.abs() >= tolerance {
+                continue;
+            }
+            let w = hit.weight * (1.0 - (residual / tolerance).powi(2)).powi(2);
+            aligned += hit.weight;
+            count += 1;
+            sum += w;
+            x += w * n;
+            y += w * hit.time;
+            xx += w * n * n;
+            xy += w * n * hit.time;
+        }
+        let det = sum * xx - x * x;
+        if count < 4 || det <= 0.0 {
+            return None;
+        }
+        period = (sum * xy - x * y) / det;
+        offset = (y - period * x) / sum;
+    }
+    let total = hits.iter().map(|h| h.weight).sum::<f64>();
+    let span = hits.last()?.time - hits.first()?.time;
+    if aligned < 0.21 * total || (count as f64) < 0.25 * span / period {
+        return None;
+    }
+    let bpm = (60.0 / period) as f32;
+    if !(MIN_ESTIMATED_BPM - 0.1..=MAX_ESTIMATED_BPM + 0.1).contains(&bpm) {
+        return None;
+    }
+    BeatGrid::new(bpm, offset)
+}
+
+pub fn estimate_bpm(samples: &[f32], sample_rate: u32) -> Option<f32> {
+    analyze_beats(samples, sample_rate).map(|grid| grid.bpm)
 }
 
 #[cfg(test)]
@@ -303,6 +529,187 @@ mod tests {
             beat_idx += 1;
         }
         samples
+    }
+
+    #[test]
+    fn grid_tracks_fractional_tempo_across_intro_break_and_offbeats() {
+        for (rate, tempo) in [
+            (48_000u32, 126.73f64),
+            (44_100, 91.25),
+            (48_000, 174.0),
+            (48_000, 77.0),
+        ] {
+            let sr = rate as f64;
+            let mut pcm = vec![0.0; 2 * rate as usize * 36];
+            let intro = 2.183;
+            let beat = 60.0 / tempo;
+            let mut seed = 1985u32;
+            for (i, pair) in pcm.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                let t = i as f64 / sr - intro;
+                if t < 0.0 || (13.0..17.0).contains(&t) {
+                    continue;
+                }
+                let n = (t / beat).floor() as i32;
+                let x = t.rem_euclid(beat);
+                let kick = if n % 11 != 7 {
+                    (std::f64::consts::TAU * x * (55.0 + 92.0 * (-x * 35.0).exp())).sin()
+                        * (-x * 28.0).exp()
+                        * if n % 4 == 0 { 0.91 } else { 0.74 }
+                } else {
+                    0.0
+                };
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let noise = seed as i32 as f64 / i32::MAX as f64;
+                let hat = noise * 0.26 * (-x.rem_euclid(beat * 0.5) * 85.0).exp();
+                let snare = if n % 2 == 1 {
+                    noise * 0.43 * (-x * 28.0).exp()
+                } else {
+                    0.0
+                };
+                let bass = 0.16 * (t * std::f64::consts::TAU * 82.4).sin();
+                let synth = 0.09 * (t * std::f64::consts::TAU * 329.63).sin();
+                pair[0] = (kick + hat + bass + synth + snare) as f32;
+                pair[1] = (kick - hat + bass - synth + snare) as f32;
+            }
+            let grid =
+                super::analyze_beats(&pcm, rate).unwrap_or_else(|| panic!("no grid at {tempo}"));
+            let inferred = 60.0 / grid.bpm as f64;
+            let phase_error = |time: f64| {
+                let cycle = (time - grid.offset_secs as f64) / inferred;
+                (cycle - cycle.round()).abs() * inferred
+            };
+            let last = intro + ((35.9 - intro) / beat).floor() * beat;
+            eprintln!(
+                "target={tempo}, grid={grid:?}, first/last error (ms) {:.3}/{:.3}",
+                phase_error(intro) * 1000.0,
+                phase_error(last) * 1000.0
+            );
+            assert!((grid.bpm as f64 - tempo).abs() < 0.025);
+            assert!(phase_error(intro) < 0.004 && phase_error(last) < 0.004);
+        }
+    }
+
+    #[test]
+    fn syncopated_kicks_follow_the_pulse_instead_of_the_loudest_interval() {
+        // Eight eighth notes per bar. The first pattern used to produce 116 BPM
+        // because the gap between two kicks can span one and a half beats.
+        for (tempo, kicks) in [
+            (174.0f64, &[0usize, 5][..]),
+            (135.0, &[0, 3, 4, 5]),
+            (94.0, &[0, 3, 4]),
+        ] {
+            let mut pcm = vec![0.0; 48_000 * 2 * 36];
+            let mut seed = 56u32;
+            for (i, frame) in pcm.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                let t = i as f64 / 48000.0 - 0.18;
+                if t < 0.0 {
+                    continue;
+                }
+                let eighth = t * tempo / 30.0;
+                let n = eighth.floor() as usize % 8;
+                let x = eighth.fract() * 30.0 / tempo;
+                let kick = if kicks.contains(&n) {
+                    0.8 * ((360.0 + 200.0 * (-x * 22.0).exp()) * x).sin() * (-x * 24.0).exp()
+                } else {
+                    0.0
+                };
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let noise = seed as i32 as f64 / i32::MAX as f64;
+                let snare = if [2, 6].contains(&n) {
+                    (0.57 * noise + 0.38 * (1200.0 * x).sin()) * (-x * 24.0).exp()
+                } else {
+                    0.0
+                };
+                let hat = if n % 2 == 1 {
+                    0.38 * noise * (-x * 70.0).exp()
+                } else {
+                    0.0
+                };
+                let tone = |hz: f64| (std::f64::consts::TAU * hz * t).sin();
+                let bed = 0.11 * tone(82.41) + 0.09 * tone(329.63) + 0.065 * tone(440.0);
+                frame.fill((bed + kick + snare + hat) as f32);
+            }
+            let grid =
+                super::analyze_beats(&pcm, 48000).unwrap_or_else(|| panic!("no grid at {tempo}"));
+            assert!(
+                (grid.bpm as f64 - tempo).abs() < 0.025,
+                "{tempo} -> {grid:?}"
+            );
+            assert!(
+                (grid.offset_secs - 0.18).abs() < 0.004,
+                "{tempo} -> {grid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn phase_survives_silent_intro_stereo_cancellation_and_sparse_clicks() {
+        for bpm in [60.0, 87.6, 112.4, 129.89, 180.0, 200.0] {
+            let mut pcm = vec![0.0; 2 * 48_000 * 16];
+            let mut t = 0.237;
+            while t < 15.9 {
+                let i = (t * 48000.0_f64).round() as usize;
+                pcm[2 * i] = 0.5;
+                pcm[2 * i + 1] = -0.5;
+                t += 60.0 / bpm;
+            }
+            let grid =
+                super::analyze_beats(&pcm, 48000).unwrap_or_else(|| panic!("no grid at {bpm}"));
+            assert!((grid.bpm as f64 - bpm).abs() < 0.025, "{bpm} -> {grid:?}");
+            assert!((grid.offset_secs - 0.237).abs() < 0.003, "{grid:?}");
+        }
+    }
+
+    #[test]
+    fn sustained_tones_do_not_invent_a_grid() {
+        for freq in [55.0, 220.0, 440.0, 1000.0] {
+            let mut pcm = Vec::new();
+            for i in 0..48000 * 7 {
+                let v = (std::f64::consts::TAU * freq * i as f64 / 48000.0).sin() as f32;
+                pcm.extend([v, v]);
+            }
+            assert_eq!(super::analyze_beats(&pcm, 48000), None, "{freq}Hz");
+        }
+    }
+
+    #[test]
+    fn compressed_two_step_break_recovers_full_tempo_and_bar_phase() {
+        for (tempo, intro) in [(172.67, 0.587), (176.0, 1.05)] {
+            let mut pcm = vec![0.0; 48_000 * 2 * 42];
+            let mut seed = 92u32;
+            for (i, pair) in pcm.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                let t = i as f64 / 48000.0;
+                let b = (t - intro) * tempo / 60.0;
+                let step = (2.0 * b).floor().rem_euclid(8.0) as usize;
+                let x = (2.0 * b).rem_euclid(1.0) * 30.0 / tempo;
+                let synth = 0.16 * (t * std::f64::consts::TAU * 82.41).sin()
+                    + 0.19 * (t * std::f64::consts::TAU * 333.33).sin();
+                let mut drum = 0.0;
+                if b >= 0.0 && !(15.0..20.0).contains(&t) {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let noise = seed as i32 as f64 / i32::MAX as f64;
+                    let accent = if [2, 6].contains(&step) {
+                        1.0
+                    } else if step.is_multiple_of(2) {
+                        0.6
+                    } else {
+                        0.4
+                    };
+                    drum += noise * accent * (-x * 110.0).exp();
+                    if [0, 5].contains(&step) {
+                        let time = (x - 0.017).max(0.0);
+                        drum += 0.95 * (time * 381.0).sin() * (-time * 20.0).exp();
+                    }
+                }
+                pair[0] = (3.8 * (drum + synth)).tanh() as f32;
+                pair[1] = (3.8 * (drum - synth)).tanh() as f32;
+            }
+            let grid = super::analyze_beats(&pcm, 48000).unwrap();
+            assert!((grid.bpm as f64 - tempo).abs() < 0.015, "{tempo} {grid:?}");
+            let first =
+                grid.offset_secs as f64 + grid.downbeat.unwrap() as f64 * 60.0 / grid.bpm as f64;
+            assert!((first - intro).abs() < 0.004, "{tempo} {grid:?}");
+        }
     }
 
     #[test]

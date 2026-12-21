@@ -93,6 +93,23 @@ To route soundboard audio into Discord, games, or voice chat apps alongside your
 
 ---
 
+## DJ mode
+
+1. Load a track on each deck and wait for the BPM readouts. WaweFX estimates a steady tempo from 60 to 200 BPM and marks beats below the waveform.
+2. Enable **Key Lock** on each deck where you want to keep the original musical pitch as the tempo changes.
+3. Start the reference deck. Press **SYNC** on the deck you want to follow. If it is already playing, it aligns to the nearest matching beat. If it is paused, press Play to launch from your cue in time with the reference.
+4. Move the reference tempo fader to change both decks together. Press the lit **SYNC** button again or move the following deck's tempo fader to unlink them.
+
+For a track with a pickup or an ambiguous pulse, use **÷2**, **×2** or **TAP**. On desktop, right-click the BPM readout and choose **Set beat at playhead** to align the grid to a known beat. **Analyze BPM and beats again** replaces the stored tempo and beat position on a successful analysis. On the phone, tap the BPM readout to run that analysis.
+
+Press **PFL** to preview a deck in your headphones at its pre-fader level. That deck stays off the virtual cable until you press **PFL** again. The other deck and the microphone keep their normal routing. Choose separate devices for **Headphones Output** and **Virtual Mic Output** in Settings.
+
+When both tracks have a clear two-step drum pattern, SYNC lines up the kicks and snares by matching positions in the four-beat bar. The taller waveform ticks mark bar starts. A synchronized launch can wait up to one bar. Other rhythms use beat alignment. You choose the musical phrase. The grid uses one tempo per track, so live recordings with changing tempo can drift.
+
+Older library entries are checked on load. A strong two-step pattern can correct a cached half-tempo estimate. Manual edits made in this version stay in place until you request a fresh analysis.
+
+---
+
 ## Mobile Remote Pairing
 
 1. Ensure your PC/Mac and phone are connected to the **same local Wi-Fi network**.
