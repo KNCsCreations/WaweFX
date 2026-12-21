@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::Bytes;
@@ -1201,27 +1201,64 @@ async fn ws_handler(
     ws.on_upgrade(move |socket| handle_ws_client(socket, shared))
 }
 
+#[derive(Debug, Default)]
+struct ClientHoldState {
+    held_nudge: [bool; 2],
+    held_roll: [bool; 2],
+}
+
+impl ClientHoldState {
+    fn has_active_holds(&self) -> bool {
+        self.held_nudge[0] || self.held_nudge[1] || self.held_roll[0] || self.held_roll[1]
+    }
+}
+
 struct ClientGuard {
     shared: Arc<SyncShared>,
+    holds: ClientHoldState,
 }
 
 impl ClientGuard {
     fn enter(shared: Arc<SyncShared>) -> Self {
         shared.connected_clients.fetch_add(1, Ordering::AcqRel);
         shared.request_desktop_repaint();
-        Self { shared }
+        Self {
+            shared,
+            holds: ClientHoldState::default(),
+        }
+    }
+
+    fn has_active_holds(&self) -> bool {
+        self.holds.has_active_holds()
     }
 }
 
 impl Drop for ClientGuard {
     fn drop(&mut self) {
+        let mut released_any = false;
+        for deck in [DeckId::A, DeckId::B] {
+            let idx = deck.index();
+            if self.holds.held_nudge[idx] {
+                self.shared.audio.deck_set_nudge_multiplier(deck, 1.0);
+                self.holds.held_nudge[idx] = false;
+                released_any = true;
+            }
+            if self.holds.held_roll[idx] {
+                self.shared.audio.deck_set_loop_roll(deck, None);
+                self.holds.held_roll[idx] = false;
+                released_any = true;
+            }
+        }
+        if released_any {
+            self.shared.broadcast_dj_state();
+        }
         self.shared.connected_clients.fetch_sub(1, Ordering::AcqRel);
         self.shared.request_desktop_repaint();
     }
 }
 
 async fn handle_ws_client(mut socket: WebSocket, shared: Arc<SyncShared>) {
-    let _guard = ClientGuard::enter(Arc::clone(&shared));
+    let mut guard = ClientGuard::enter(Arc::clone(&shared));
     let mut rx = shared.broadcast_tx.subscribe();
 
     if let Ok(initial_json) = shared.latest_event_json()
@@ -1262,16 +1299,36 @@ async fn handle_ws_client(mut socket: WebSocket, shared: Arc<SyncShared>) {
         }
     }
 
+    let mut last_rx = Instant::now();
+    let mut heartbeat = tokio::time::interval(Duration::from_secs(2));
+    heartbeat.tick().await;
+
     loop {
         tokio::select! {
             incoming = socket.recv() => {
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
-                        handle_ws_command(&shared, text.as_str());
+                        last_rx = Instant::now();
+                        handle_ws_command_with_holds(&shared, text.as_str(), Some(&mut guard.holds));
+                    }
+                    Some(Ok(Message::Binary(_)))
+                    | Some(Ok(Message::Ping(_)))
+                    | Some(Ok(Message::Pong(_))) => {
+                        last_rx = Instant::now();
                     }
                     Some(Ok(Message::Close(_))) | None => break,
                     Some(Err(_)) => break,
-                    _ => {}
+                }
+            }
+            _ = heartbeat.tick() => {
+                if guard.has_active_holds() {
+                    if last_rx.elapsed() >= Duration::from_secs(4) {
+                        tracing::warn!("Dropping unresponsive remote client with active holds");
+                        break;
+                    }
+                    if socket.send(Message::Ping(Bytes::new())).await.is_err() {
+                        break;
+                    }
                 }
             }
             broadcast_msg = rx.recv() => {
@@ -1354,7 +1411,16 @@ fn apply_remote_deck_bpm(shared: &SyncShared, deck: DeckId, bpm_val: f32) {
     }
 }
 
+#[cfg(test)]
 fn handle_ws_command(shared: &Arc<SyncShared>, raw_json: &str) {
+    handle_ws_command_with_holds(shared, raw_json, None);
+}
+
+fn handle_ws_command_with_holds(
+    shared: &Arc<SyncShared>,
+    raw_json: &str,
+    holds: Option<&mut ClientHoldState>,
+) {
     let cmd: RemoteCommand = match parse_ws_command(raw_json) {
         Ok(c) => c,
         Err(err) => {
@@ -1456,11 +1522,21 @@ fn handle_ws_command(shared: &Arc<SyncShared>, raw_json: &str) {
                         .spawn(move || {
                             let detected =
                                 bpm::estimate_bpm(&samples, crate::config::TARGET_SAMPLE_RATE);
-                            if bg_shared.audio.deck_snapshot(deck_id).sound_id.as_deref()
-                                == Some(sid.as_str())
-                            {
+                            let snap = bg_shared.audio.deck_snapshot(deck_id);
+                            if snap.sound_id.as_deref() == Some(sid.as_str()) {
                                 bg_shared.audio.deck_set_bpm_analyzing(deck_id, false);
-                                if let Some(b) = detected {
+                                let cfg_has_bpm = bg_shared
+                                    .sounds
+                                    .read()
+                                    .ok()
+                                    .and_then(|list| {
+                                        list.iter().find(|s| s.id == sid).and_then(|s| s.bpm)
+                                    })
+                                    .is_some();
+                                if let Some(b) = detected
+                                    && snap.base_bpm.is_none()
+                                    && !cfg_has_bpm
+                                {
                                     apply_remote_deck_bpm(&bg_shared, deck_id, b);
                                 }
                             }
@@ -1535,6 +1611,9 @@ fn handle_ws_command(shared: &Arc<SyncShared>, raw_json: &str) {
                 } else {
                     1.0
                 };
+                if let Some(h) = holds {
+                    h.held_nudge[deck_id.index()] = dir != 0;
+                }
                 shared.audio.deck_set_nudge_multiplier(deck_id, mult);
                 shared.broadcast_dj_state();
                 shared.request_desktop_repaint();
@@ -1651,6 +1730,9 @@ fn handle_ws_command(shared: &Arc<SyncShared>, raw_json: &str) {
         }
         RemoteCommand::DjLoopRoll { deck, beats } => {
             if let Some(deck_id) = parse_deck(&deck) {
+                if let Some(h) = holds {
+                    h.held_roll[deck_id.index()] = beats.is_some();
+                }
                 shared.audio.deck_set_loop_roll(deck_id, beats);
                 shared.broadcast_dj_state();
                 shared.request_desktop_repaint();
@@ -2069,5 +2151,39 @@ mod tests {
         let notices = shared.desktop_notices.lock().unwrap();
         assert!(notices.iter().any(|n| matches!(n, DesktopSyncNotice::SetHotCue { slot: 0, .. })));
         assert!(notices.iter().any(|n| matches!(n, DesktopSyncNotice::ClearHotCue { slot: 0, .. })));
+    }
+
+    #[test]
+    fn client_guard_drop_releases_only_its_own_held_nudge_and_loop_roll() {
+        let cfg = AppConfig::default();
+        let audio = AudioEngine::new(&cfg.audio);
+        let shared = Arc::new(SyncShared::new(&cfg, audio));
+
+        // Simulate Deck B having an independent hold from desktop or another client.
+        shared.audio.deck_set_nudge_multiplier(DeckId::B, DECK_NUDGE_UP_MULTIPLIER);
+        shared.audio.deck_set_loop_roll(DeckId::B, Some(0.5));
+
+        {
+            let mut guard = ClientGuard::enter(Arc::clone(&shared));
+            handle_ws_command_with_holds(
+                &shared,
+                r#"{"cmd":"dj_nudge","deck":"A","dir":1}"#,
+                Some(&mut guard.holds),
+            );
+            handle_ws_command_with_holds(
+                &shared,
+                r#"{"cmd":"dj_loop_roll","deck":"A","beats":0.25}"#,
+                Some(&mut guard.holds),
+            );
+            assert!(guard.has_active_holds());
+            assert!(shared.audio.deck_snapshot(DeckId::A).nudge_multiplier > 1.01);
+            assert_eq!(shared.audio.deck_snapshot(DeckId::A).loop_roll_beats, Some(0.25));
+        }
+
+        // Dropping the disconnected client releases Deck A holds, leaving Deck B untouched.
+        assert!((shared.audio.deck_snapshot(DeckId::A).nudge_multiplier - 1.0).abs() < 1e-4);
+        assert_eq!(shared.audio.deck_snapshot(DeckId::A).loop_roll_beats, None);
+        assert!(shared.audio.deck_snapshot(DeckId::B).nudge_multiplier > 1.01);
+        assert_eq!(shared.audio.deck_snapshot(DeckId::B).loop_roll_beats, Some(0.5));
     }
 }

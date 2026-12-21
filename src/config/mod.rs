@@ -1044,18 +1044,59 @@ impl AppConfig {
         if let Err(err) = Self::ensure_data_dirs_in(&data_dir) {
             tracing::warn!("Failed to ensure WaweFX data folders: {err:#}");
         }
-
         let path = Self::config_path();
+        Self::load_or_default_in(&data_dir, &path)
+    }
+
+    fn load_or_default_in(data_dir: &Path, path: &Path) -> Self {
         if !path.exists() {
             return Self::default();
         }
-        let mut cfg = Self::load_from_path(&path).unwrap_or_else(|err| {
-            tracing::warn!("Failed to load config from {}: {err:#}. Using defaults.", path.display());
-            Self::default()
-        });
+        let mut cfg = match Self::load_from_path(path) {
+            Ok(loaded) => loaded,
+            Err(err) => {
+                tracing::warn!(
+                    "Failed to load config from {}: {err:#}. Preserving original file.",
+                    path.display()
+                );
+                if let Some(corrupt_backup) = backup_corrupted_config(path) {
+                    tracing::warn!(
+                        "Backed up unreadable config file to {}",
+                        corrupt_backup.display()
+                    );
+                }
+                let bak_path = backup_path_for(path);
+                if bak_path.exists() {
+                    match Self::load_from_path(&bak_path) {
+                        Ok(recovered) => {
+                            tracing::warn!(
+                                "Recovered configuration from backup {}",
+                                bak_path.display()
+                            );
+                            if let Err(save_err) = recovered.save_to_path(path) {
+                                tracing::warn!(
+                                    "Failed to restore recovered config to {}: {save_err:#}",
+                                    path.display()
+                                );
+                            }
+                            recovered
+                        }
+                        Err(bak_err) => {
+                            tracing::warn!(
+                                "Backup config {} is also unreadable: {bak_err:#}. Using defaults.",
+                                bak_path.display()
+                            );
+                            Self::default()
+                        }
+                    }
+                } else {
+                    Self::default()
+                }
+            }
+        };
 
-        if cfg.migrate_external_assets_in(&data_dir)
-            && let Err(err) = cfg.save_to_path(&path)
+        if cfg.migrate_external_assets_in(data_dir)
+            && let Err(err) = cfg.save_to_path(path)
         {
             tracing::warn!("Failed to save migrated config to {}: {err:#}", path.display());
         }
@@ -1078,29 +1119,78 @@ impl AppConfig {
         self.save_to_path(&path)
     }
 
-    /// Serializes and writes configuration to the provided file path, creating parent directories if needed.
+    /// Atomically serializes and writes configuration to `path`, maintaining a `.bak` backup
+    /// of the previous valid file and leaving no partial file on disk if writing fails.
     pub fn save_to_path(&self, path: &Path) -> anyhow::Result<()> {
         let mut sanitized = self.clone();
         sanitized.sanitize();
 
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-            && let Err(io_err) = fs::create_dir_all(parent)
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+        if let Some(dir) = parent
+            && let Err(io_err) = fs::create_dir_all(dir)
         {
             tracing::warn!(
                 "Failed to create config directory {}: {io_err}",
-                parent.display()
+                dir.display()
             );
             return Err(anyhow::Error::new(io_err)
-                .context(format!("failed to create config parent directory {}", parent.display())));
+                .context(format!("failed to create config parent directory {}", dir.display())));
         }
 
         let json = serde_json::to_string_pretty(&sanitized)
             .context("failed to serialize AppConfig to JSON")?;
-        if let Err(io_err) = fs::write(path, json) {
-            tracing::warn!("Failed to write config file {}: {io_err}", path.display());
-            return Err(anyhow::Error::new(io_err)
-                .context(format!("failed to write config file {}", path.display())));
+
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(CONFIG_FILE_NAME);
+        let tmp_name = format!("{file_name}.tmp.{}", Uuid::new_v4().simple());
+        let tmp_path = match parent {
+            Some(dir) => dir.join(tmp_name),
+            None => PathBuf::from(tmp_name),
+        };
+
+        let write_result = (|| -> anyhow::Result<()> {
+            use std::io::Write;
+            let mut file = fs::File::create(&tmp_path).with_context(|| {
+                format!("failed to create temporary config file {}", tmp_path.display())
+            })?;
+            file.write_all(json.as_bytes()).with_context(|| {
+                format!("failed to write temporary config file {}", tmp_path.display())
+            })?;
+            file.sync_all().with_context(|| {
+                format!("failed to flush temporary config file {}", tmp_path.display())
+            })?;
+            drop(file);
+
+            if path.is_file()
+                && fs::metadata(path).is_ok_and(|m| m.len() > 0)
+            {
+                let bak_path = backup_path_for(path);
+                if let Err(bak_err) = fs::copy(path, &bak_path) {
+                    tracing::warn!(
+                        "Failed to update config backup {}: {bak_err}",
+                        bak_path.display()
+                    );
+                }
+            }
+
+            if let Err(rename_err) = fs::rename(&tmp_path, path) {
+                fs::copy(&tmp_path, path).with_context(|| {
+                    format!(
+                        "failed to replace config file {} (rename failed: {rename_err})",
+                        path.display()
+                    )
+                })?;
+                let _ = fs::remove_file(&tmp_path);
+            }
+            Ok(())
+        })();
+
+        if let Err(err) = write_result {
+            let _ = fs::remove_file(&tmp_path);
+            tracing::warn!("Failed to write config file {}: {err:#}", path.display());
+            return Err(err);
         }
         Ok(())
     }
@@ -1906,6 +1996,151 @@ mod tests {
             Some(&MidiTarget::DeckPlayPause(MidiDeck::A))
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_save_creates_backup_and_leaves_no_temp_files() {
+        let dir = std::env::temp_dir().join(format!("wawefx_atomic_cfg_{}", Uuid::new_v4()));
+        let path = dir.join("wawefx_config.json");
+        let bak_path = backup_path_for(&path);
+
+        let mut first = AppConfig::default();
+        first.sounds.push(SoundItem::new(
+            "First Sound",
+            PathBuf::from("sounds/first.wav"),
+            None,
+            1.5,
+        ));
+        first.save_to_path(&path).expect("first save");
+        assert!(path.is_file());
+        assert!(!bak_path.exists());
+
+        let mut second = first.clone();
+        second.sounds.push(SoundItem::new(
+            "Second Sound",
+            PathBuf::from("sounds/second.wav"),
+            None,
+            2.5,
+        ));
+        second.save_to_path(&path).expect("second save");
+        assert!(bak_path.is_file());
+
+        let loaded_cur = AppConfig::load_from_path(&path).expect("load current");
+        let loaded_bak = AppConfig::load_from_path(&bak_path).expect("load backup");
+        assert_eq!(loaded_cur.sounds.len(), 2);
+        assert_eq!(loaded_bak.sounds.len(), 1);
+        assert_eq!(loaded_bak.sounds[0].title, "First Sound");
+
+        let leftover_tmps: Vec<_> = fs::read_dir(&dir)
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftover_tmps.is_empty(), "temp files should be cleaned up");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupted_config_is_backed_up_and_recovers_from_backup_or_preserves_original() {
+        // Case 1: Valid backup exists -> corrupt original is preserved and backup is recovered.
+        let dir1 = std::env::temp_dir().join(format!("wawefx_corrupt_rec_{}", Uuid::new_v4()));
+        let path1 = dir1.join("wawefx_config.json");
+        let data1 = dir1.join("data");
+        let mut cfg = AppConfig::default();
+        cfg.sounds.push(SoundItem::new(
+            "Saved Sound",
+            PathBuf::from("sounds/saved.wav"),
+            None,
+            3.0,
+        ));
+        cfg.save_to_path(&path1).expect("save v1");
+        cfg.save_to_path(&path1).expect("save v2 creates .bak");
+        fs::write(&path1, "{ broken json !!!").expect("corrupt config");
+
+        let recovered = AppConfig::load_or_default_in(&data1, &path1);
+        assert_eq!(recovered.sounds.len(), 1);
+        assert_eq!(recovered.sounds[0].title, "Saved Sound");
+        let corrupt_files_1: Vec<_> = fs::read_dir(&dir1)
+            .expect("read dir1")
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".corrupt."))
+            .collect();
+        assert_eq!(corrupt_files_1.len(), 1);
+        assert_eq!(
+            fs::read_to_string(corrupt_files_1[0].path()).expect("read corrupt backup"),
+            "{ broken json !!!"
+        );
+        let _ = fs::remove_dir_all(&dir1);
+
+        // Case 2: No backup exists -> corrupt original is preserved untouched and defaults returned.
+        let dir2 = std::env::temp_dir().join(format!("wawefx_corrupt_nobak_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir2).expect("create dir2");
+        let path2 = dir2.join("wawefx_config.json");
+        let data2 = dir2.join("data");
+        fs::write(&path2, "not valid json").expect("write corrupt file");
+
+        let fallback = AppConfig::load_or_default_in(&data2, &path2);
+        assert!(fallback.sounds.is_empty());
+        assert_eq!(
+            fs::read_to_string(&path2).expect("original still present"),
+            "not valid json"
+        );
+        let corrupt_files_2: Vec<_> = fs::read_dir(&dir2)
+            .expect("read dir2")
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".corrupt."))
+            .collect();
+        assert_eq!(corrupt_files_2.len(), 1);
+        let _ = fs::remove_dir_all(&dir2);
+    }
+}
+
+fn backup_path_for(path: &Path) -> PathBuf {
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(CONFIG_FILE_NAME);
+    let bak_name = format!("{file_name}.bak");
+    match path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        Some(dir) => dir.join(bak_name),
+        None => PathBuf::from(bak_name),
+    }
+}
+
+fn backup_corrupted_config(path: &Path) -> Option<PathBuf> {
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(CONFIG_FILE_NAME);
+    let unix_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    let candidate_name = format!("{file_name}.corrupt.{unix_secs}.bak");
+    let mut backup_path = match parent {
+        Some(dir) => dir.join(&candidate_name),
+        None => PathBuf::from(&candidate_name),
+    };
+    if backup_path.exists() {
+        let short_id = &Uuid::new_v4().simple().to_string()[..8];
+        let fallback_name = format!("{file_name}.corrupt.{unix_secs}.{short_id}.bak");
+        backup_path = match parent {
+            Some(dir) => dir.join(fallback_name),
+            None => PathBuf::from(fallback_name),
+        };
+    }
+    match fs::copy(path, &backup_path) {
+        Ok(_) => Some(backup_path),
+        Err(err) => {
+            tracing::warn!(
+                "Failed to copy corrupt config '{}' to '{}': {err}",
+                path.display(),
+                backup_path.display()
+            );
+            None
+        }
     }
 }
 

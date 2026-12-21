@@ -642,6 +642,7 @@ struct SharedMixerState {
     seek_epoch: AtomicU64,
     seek_target_frames_bits: AtomicU64,
     leader_stream: AtomicU8,
+    stream_rebuild_count: AtomicU64,
     pending_tracks: Mutex<Vec<QueuedTrack>>,
     active_sound_id: RwLock<Option<String>>,
     crossfader_bits: AtomicU32,
@@ -653,6 +654,7 @@ struct SharedMixerState {
 struct SharedDeckState {
     loaded_sound: RwLock<Option<ActiveSound>>,
     load_epoch: AtomicU64,
+    load_seek_epoch: AtomicU64,
     seek_epoch: AtomicU64,
     seek_target_frame_bits: AtomicU64,
     pos_frames_bits: AtomicU64,
@@ -688,6 +690,7 @@ impl SharedDeckState {
         Self {
             loaded_sound: RwLock::new(None),
             load_epoch: AtomicU64::new(0),
+            load_seek_epoch: AtomicU64::new(0),
             seek_epoch: AtomicU64::new(0),
             seek_target_frame_bits: AtomicU64::new(0.0f64.to_bits()),
             pos_frames_bits: AtomicU64::new(0.0f64.to_bits()),
@@ -925,7 +928,7 @@ impl StreamDeckState {
             self.fade_out_was_sola = false;
             self.last_raw_sample = (0.0, 0.0);
             self.local_load_epoch = le;
-            self.local_seek_epoch = shared_deck.seek_epoch.load(Ordering::Acquire);
+            self.local_seek_epoch = shared_deck.load_seek_epoch.load(Ordering::Acquire);
             self.local_roll_epoch = shared_deck.roll_epoch.load(Ordering::Acquire);
         }
 
@@ -949,9 +952,14 @@ impl StreamDeckState {
             self.pos_frames = target;
             self.slip_pos_frames = self.pos_frames;
             if self.roll_active && self.roll_end_frame > self.roll_start_frame {
-                self.roll_start_frame =
+                let slice_len = (self.roll_end_frame - self.roll_start_frame).max(1);
+                let new_start =
                     (self.pos_frames.floor() as usize).min(self.total_frames.saturating_sub(1));
-                self.roll_play_pos = self.roll_start_frame as f64;
+                self.roll_start_frame = new_start;
+                self.roll_end_frame = (new_start + slice_len)
+                    .min(self.total_frames)
+                    .max(new_start + 1);
+                self.roll_play_pos = new_start as f64;
             }
             self.sola.reset();
             self.reached_end = false;
@@ -1318,6 +1326,7 @@ impl StreamDeckState {
 #[derive(Clone)]
 struct QueuedTrack {
     instance_id: u64,
+    seek_epoch_at_play: u64,
     sound: ActiveSound,
 }
 
@@ -1372,6 +1381,18 @@ impl StreamTrackState {
         }
     }
 
+    fn new_synced(out_rate: f64, shared: &SharedMixerState) -> Self {
+        let mut state = Self::new(out_rate);
+        state.local_stop_epoch = shared.stop_epoch.load(Ordering::Acquire);
+        state.local_play_epoch = shared.play_epoch.load(Ordering::Acquire);
+        state.local_seek_epoch = shared.seek_epoch.load(Ordering::Acquire);
+        state.local_last_instance_id = shared
+            .next_instance_id
+            .load(Ordering::Acquire)
+            .saturating_sub(1);
+        state
+    }
+
     fn push_fade_out(&mut self, mut track: LocalMixerTrack) {
         if track.finished || track.env_gain <= 1e-5 {
             return;
@@ -1396,6 +1417,7 @@ impl StreamTrackState {
         if pe != self.local_play_epoch
             && let Ok(guard) = shared.pending_tracks.try_lock()
         {
+            let mut last_play_seek_epoch: Option<u64> = None;
             for entry in guard.iter() {
                 if entry.instance_id > self.local_last_instance_id {
                     let (start_frame, end_frame) = entry.sound.effective_frame_bounds();
@@ -1426,10 +1448,12 @@ impl StreamTrackState {
                         xfade,
                     });
                     self.local_last_instance_id = entry.instance_id;
+                    last_play_seek_epoch = Some(entry.seek_epoch_at_play);
                 }
             }
             self.local_play_epoch = pe;
-            self.local_seek_epoch = shared.seek_epoch.load(Ordering::Acquire);
+            self.local_seek_epoch =
+                last_play_seek_epoch.unwrap_or_else(|| shared.seek_epoch.load(Ordering::Acquire));
         }
 
         let se = shared.seek_epoch.load(Ordering::Acquire);
@@ -1605,6 +1629,7 @@ impl SharedMixerState {
             seek_epoch: AtomicU64::new(0),
             seek_target_frames_bits: AtomicU64::new(0.0f64.to_bits()),
             leader_stream: AtomicU8::new(LEADER_FALLBACK),
+            stream_rebuild_count: AtomicU64::new(0),
             pending_tracks: Mutex::new(Vec::new()),
             active_sound_id: RwLock::new(None),
             crossfader_bits: AtomicU32::new(0.0f32.to_bits()),
@@ -1734,8 +1759,10 @@ impl AudioBackend for SoftwareMixerBackend {
         let sound_id = sound.id.clone();
         let frame_count = sound.trimmed_frame_count();
         let allow_overlap = self.shared.allow_overlap.load(Ordering::Acquire);
+        let was_idle = !self.shared.is_playing.load(Ordering::Acquire);
+        let seek_epoch_at_play = self.shared.seek_epoch.load(Ordering::Acquire);
         if let Ok(mut guard) = self.shared.pending_tracks.lock() {
-            if !allow_overlap {
+            if !allow_overlap || was_idle {
                 guard.clear();
                 self.shared.stop_epoch.fetch_add(1, Ordering::AcqRel);
             } else {
@@ -1746,7 +1773,11 @@ impl AudioBackend for SoftwareMixerBackend {
                 }
             }
             let instance_id = self.shared.next_instance_id.fetch_add(1, Ordering::AcqRel);
-            guard.push(QueuedTrack { instance_id, sound });
+            guard.push(QueuedTrack {
+                instance_id,
+                seek_epoch_at_play,
+                sound,
+            });
         }
         if let Ok(mut id_guard) = self.shared.active_sound_id.write() {
             *id_guard = Some(sound_id);
@@ -1983,6 +2014,9 @@ impl AudioBackend for SoftwareMixerBackend {
         if let Ok(mut guard) = state.loaded_sound.write() {
             *guard = Some(sound);
         }
+        state
+            .load_seek_epoch
+            .store(state.seek_epoch.load(Ordering::Acquire), Ordering::Release);
         state.load_epoch.fetch_add(1, Ordering::AcqRel);
     }
 
@@ -2410,19 +2444,15 @@ fn audio_manager_loop(
 
         match rx.recv_timeout(timeout) {
             Ok(MixerCommand::ApplyConfig(next_cfg)) => {
-                let device_changed = current_cfg.physical_mic_device != next_cfg.physical_mic_device
-                    || current_cfg.virtual_mic_output_device != next_cfg.virtual_mic_output_device
-                    || current_cfg.headphones_output_device != next_cfg.headphones_output_device
-                    || current_cfg.mic_passthrough_enabled != next_cfg.mic_passthrough_enabled;
                 current_cfg = next_cfg;
-                if device_changed {
-                    // Drop old streams before opening replacements so WASAPI releases handles.
-                    drop(streams);
-                    streams = rebuild_streams(&shared, &current_cfg);
-                    prev_in_frames = shared.mic_in_frames_total.load(Ordering::Relaxed);
-                    prev_out_frames = shared.vmic_out_frames_total.load(Ordering::Relaxed);
-                    last_fps_tick = Instant::now();
-                }
+                // Always rebuild streams on explicit ApplyConfig so "Apply & Restart Streams"
+                // recovers dead/stale streams even when device names are unchanged.
+                // Drop old streams before opening replacements so WASAPI releases handles.
+                drop(streams);
+                streams = rebuild_streams(&shared, &current_cfg);
+                prev_in_frames = shared.mic_in_frames_total.load(Ordering::Relaxed);
+                prev_out_frames = shared.vmic_out_frames_total.load(Ordering::Relaxed);
+                last_fps_tick = Instant::now();
             }
             Ok(MixerCommand::Shutdown) | Err(RecvTimeoutError::Disconnected) => {
                 drop(streams);
@@ -2607,6 +2637,7 @@ fn find_output_device(
 }
 
 fn rebuild_streams(shared: &Arc<SharedMixerState>, cfg: &AudioRoutingConfig) -> ActiveStreams {
+    shared.stream_rebuild_count.fetch_add(1, Ordering::AcqRel);
     shared.mic_ring.clear();
     shared.mic_in_frames_total.store(0, Ordering::Relaxed);
     shared.vmic_out_frames_total.store(0, Ordering::Relaxed);
@@ -2893,7 +2924,7 @@ where
     let base_rate_step = TARGET_SAMPLE_RATE as f64 / out_rate;
     let role_leader_id = role.leader_id();
 
-    let mut track_state = StreamTrackState::new(out_rate);
+    let mut track_state = StreamTrackState::new_synced(out_rate, &shared);
     let mut deck_states = [
         StreamDeckState::new(out_rate),
         StreamDeckState::new(out_rate),
@@ -4027,6 +4058,177 @@ mod tests {
         deck_a.sync_from_shared(&shared.decks[DeckId::A.index()]);
         assert!(!deck_a.roll_active);
         assert!((deck_a.pos_frames - 11_000.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn stream_rebuild_with_overlap_does_not_replay_finished_tracks() {
+        let backend = SoftwareMixerBackend::new_headless(&AudioRoutingConfig::default());
+        backend.set_allow_overlap(true);
+        let shared = &backend.shared;
+
+        let make_sound = |id: &str, frames: usize, amp: f32| -> ActiveSound {
+            Arc::new(ActiveSoundData {
+                id: id.to_string(),
+                title: id.to_string(),
+                samples: Arc::new(vec![amp; frames * 2]),
+                frame_count: frames,
+                trim_start_frame: 0,
+                trim_end_frame: frames,
+                volume_trim: 1.0,
+            })
+        };
+
+        // Play sound 1 and let stream 1 finish it.
+        backend.play_sound(make_sound("old", 1_000, 0.5));
+        let mut s1 = StreamTrackState::new_synced(TARGET_SAMPLE_RATE as f64, shared);
+        // Simulate stream created before play so it consumes "old" and finishes it.
+        s1.local_play_epoch = 0;
+        s1.local_last_instance_id = 0;
+        s1.sync_from_shared(shared);
+        assert_eq!(s1.local_tracks.len(), 1);
+        for _ in 0..1_200 {
+            let _ = s1.mix_next_frame(1.0, 1.0, true);
+        }
+        s1.cleanup_finished_and_update_leader(shared, true, true, Some(1));
+        assert!(!backend.is_playing());
+
+        // Rebuild output stream (device change). It must NOT replay "old".
+        let mut s2 = StreamTrackState::new_synced(TARGET_SAMPLE_RATE as f64, shared);
+        s2.sync_from_shared(shared);
+        assert!(s2.local_tracks.is_empty());
+
+        // Now play "new" with overlap enabled; stale "old" must not reappear.
+        backend.play_sound(make_sound("new", 2_000, 0.4));
+        s2.sync_from_shared(shared);
+        assert_eq!(s2.local_tracks.len(), 1);
+        assert_eq!(s2.local_tracks[0].sound.id, "new");
+    }
+
+    #[test]
+    fn seeking_during_active_loop_roll_preserves_slice_length_and_looping() {
+        let backend = SoftwareMixerBackend::new_headless(&AudioRoutingConfig::default());
+        let shared = &backend.shared;
+        let total_frames = TARGET_SAMPLE_RATE as usize * 10;
+        let sound = Arc::new(ActiveSoundData {
+            id: "roll_seek".to_string(),
+            title: "Roll Seek".to_string(),
+            samples: Arc::new(vec![0.5; total_frames * 2]),
+            frame_count: total_frames,
+            trim_start_frame: 0,
+            trim_end_frame: total_frames,
+            volume_trim: 1.0,
+        });
+
+        backend.deck_load(DeckId::A, sound);
+        backend.deck_set_base_bpm(DeckId::A, Some(120.0));
+        backend.deck_play(DeckId::A);
+
+        let mut deck_a = StreamDeckState::new(TARGET_SAMPLE_RATE as f64);
+        deck_a.sync_from_shared(&shared.decks[DeckId::A.index()]);
+        let dsp_flat = DeckDspParams::default();
+
+        // Start a 1/4-beat loop roll at frame 1,000 (slice_len = 6,000 frames).
+        for _ in 0..1_000 {
+            let _ = deck_a.process_frame(1.0, true, false, false, 1.0, 1.0, &dsp_flat);
+        }
+        deck_a.publish_leader_state(&shared.decks[DeckId::A.index()], 0.0, true);
+        backend.deck_set_loop_roll(DeckId::A, Some(0.25));
+        deck_a.sync_from_shared(&shared.decks[DeckId::A.index()]);
+        assert_eq!(deck_a.roll_end_frame - deck_a.roll_start_frame, 6_000);
+
+        // Seek far past the original roll_end_frame (to 2.0s = frame 96,000) while roll is held.
+        backend.deck_seek(DeckId::A, 2.0);
+        deck_a.sync_from_shared(&shared.decks[DeckId::A.index()]);
+        assert!(deck_a.roll_active);
+        assert_eq!(deck_a.roll_start_frame, 96_000);
+        assert_eq!(deck_a.roll_end_frame, 102_000);
+        assert_eq!(deck_a.roll_play_pos, 96_000.0);
+
+        // Verify playback continues looping inside the shifted slice.
+        for _ in 0..8_000 {
+            let _ = deck_a.process_frame(1.0, true, false, false, 1.0, 1.0, &dsp_flat);
+        }
+        assert!(deck_a.roll_play_pos >= 96_000.0 && deck_a.roll_play_pos < 102_000.0);
+    }
+
+    #[test]
+    fn immediate_seek_after_play_starts_at_seek_position() {
+        let backend = SoftwareMixerBackend::new_headless(&AudioRoutingConfig::default());
+        let shared = &backend.shared;
+        let frames = 20_000usize;
+        let sound = Arc::new(ActiveSoundData {
+            id: "seek_imm".to_string(),
+            title: "Seek Immediately".to_string(),
+            samples: Arc::new(vec![0.5; frames * 2]),
+            frame_count: frames,
+            trim_start_frame: 0,
+            trim_end_frame: frames,
+            volume_trim: 1.0,
+        });
+
+        let mut stream = StreamTrackState::new_synced(TARGET_SAMPLE_RATE as f64, shared);
+        // Play followed immediately by seek BEFORE the audio thread calls sync_from_shared().
+        backend.play_sound(sound);
+        backend.seek_to_progress(0.5);
+
+        stream.sync_from_shared(shared);
+        assert_eq!(stream.local_tracks.len(), 1);
+        let expected_mid = (frames - 1) as f64 * 0.5;
+        assert!(
+            (stream.local_tracks[0].pos_frames - expected_mid).abs() < 2.0,
+            "expected pos near {expected_mid}, got {}",
+            stream.local_tracks[0].pos_frames
+        );
+
+        // Same check for DJ deck: load followed immediately by seek BEFORE sync_from_shared().
+        let deck_sound = Arc::new(ActiveSoundData {
+            id: "deck_seek_imm".to_string(),
+            title: "Deck Seek".to_string(),
+            samples: Arc::new(vec![0.5; TARGET_SAMPLE_RATE as usize * 4 * 2]),
+            frame_count: TARGET_SAMPLE_RATE as usize * 4,
+            trim_start_frame: 0,
+            trim_end_frame: TARGET_SAMPLE_RATE as usize * 4,
+            volume_trim: 1.0,
+        });
+        let mut deck_a = StreamDeckState::new(TARGET_SAMPLE_RATE as f64);
+        backend.deck_load(DeckId::A, deck_sound);
+        backend.deck_seek(DeckId::A, 2.0);
+        deck_a.sync_from_shared(&shared.decks[DeckId::A.index()]);
+        assert!(
+            (deck_a.pos_frames - (TARGET_SAMPLE_RATE as f64 * 2.0)).abs() < 2.0,
+            "expected deck pos near 2.0s, got {}",
+            deck_a.pos_frames
+        );
+    }
+
+    #[test]
+    fn apply_config_restarts_streams_even_when_devices_are_unchanged() {
+        let cfg = AudioRoutingConfig {
+            physical_mic_device: Some("__wawefx_nonexistent_mic__".to_string()),
+            virtual_mic_output_device: Some("__wawefx_nonexistent_vmic__".to_string()),
+            headphones_output_device: Some("__wawefx_nonexistent_hp__".to_string()),
+            mic_passthrough_enabled: false,
+            ..AudioRoutingConfig::default()
+        };
+        let backend = SoftwareMixerBackend::new(&cfg);
+        let wait_for_rebuilds = |target: u64| {
+            let start = Instant::now();
+            while backend.shared.stream_rebuild_count.load(Ordering::Acquire) < target
+                && start.elapsed() < Duration::from_secs(2)
+            {
+                thread::sleep(Duration::from_millis(10));
+            }
+            backend.shared.stream_rebuild_count.load(Ordering::Acquire)
+        };
+
+        assert!(wait_for_rebuilds(1) >= 1, "initial stream build should run");
+        let before = backend.shared.stream_rebuild_count.load(Ordering::Acquire);
+        backend.apply_routing_config(&cfg);
+        let after = wait_for_rebuilds(before + 1);
+        assert!(
+            after > before,
+            "ApplyConfig must rebuild streams even when device names are unchanged"
+        );
     }
 }
 

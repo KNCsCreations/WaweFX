@@ -310,7 +310,13 @@ impl AudioEngine {
     /// Initializes the default real-time software mixer backend with the persisted routing config.
     pub fn new(config: &AudioRoutingConfig) -> Self {
         let backend: Arc<dyn AudioBackend> = Arc::new(mixer::SoftwareMixerBackend::new(config));
-        Self::with_backend(backend, config)
+        Self {
+            backend,
+            decoded_cache: Arc::new(RwLock::new(HashMap::new())),
+            waveform_cache: Arc::new(RwLock::new(HashMap::new())),
+            last_preview_buffer: Arc::new(Mutex::new(None)),
+            delay_play_timers: Arc::new(Mutex::new([None, None])),
+        }
     }
 
     /// Wraps a specific [`AudioBackend`] implementation and applies the initial routing config.

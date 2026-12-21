@@ -531,30 +531,9 @@ impl WaweFxApp {
         for rx in jobs {
             match rx.try_recv() {
                 Ok(res) => {
-                    sync_dirty = true;
-                    if self.audio.deck_snapshot(res.deck).sound_id.as_deref()
-                        == Some(res.sound_id.as_str())
-                    {
-                        self.audio.deck_set_base_bpm(res.deck, res.bpm);
-                        self.audio.deck_set_bpm_analyzing(res.deck, false);
-                    }
-                    if let Some(detected) = res.bpm {
-                        if let Some(item) =
-                            self.config.sounds.iter_mut().find(|s| s.id == res.sound_id)
-                            && item.bpm.is_none()
-                        {
-                            item.bpm = Some(detected);
-                            config_dirty = true;
-                        }
-                        let other = res.deck.other();
-                        if self.audio.deck_snapshot(other).sound_id.as_deref()
-                            == Some(res.sound_id.as_str())
-                            && self.audio.deck_snapshot(other).base_bpm.is_none()
-                        {
-                            self.audio.deck_set_base_bpm(other, Some(detected));
-                            self.audio.deck_set_bpm_analyzing(other, false);
-                        }
-                    }
+                    let (d_cfg, d_sync) = self.apply_bpm_analysis_result(res);
+                    config_dirty |= d_cfg;
+                    sync_dirty |= d_sync;
                 }
                 Err(TryRecvError::Empty) => remaining.push(rx),
                 Err(TryRecvError::Disconnected) => {}
@@ -563,6 +542,10 @@ impl WaweFxApp {
 
         self.pending_bpm_jobs = remaining;
         (config_dirty, sync_dirty)
+    }
+
+    fn apply_bpm_analysis_result(&mut self, res: BpmAnalysisResult) -> (bool, bool) {
+        apply_bpm_analysis_result_to_state(&mut self.config, &self.audio, res)
     }
 
     fn capture_window_geometry(&mut self, ctx: &egui::Context) -> bool {
@@ -716,15 +699,15 @@ impl WaweFxApp {
                 return;
             }
         };
-        let image_path = match draft.image_path {
+        let imported_image: Option<Option<PathBuf>> = match draft.image_path {
             Some(ref selected_img) => match AppConfig::import_cover_file(selected_img) {
-                Ok(rel) => Some(rel),
+                Ok(rel) => Some(Some(rel)),
                 Err(err) => {
                     self.last_error = Some(format!("Failed to copy cover image into WaweFX data folder: {err:#}"));
                     None
                 }
             },
-            None => None,
+            None => Some(None),
         };
 
         let title = if draft.title.trim().is_empty() {
@@ -753,14 +736,16 @@ impl WaweFxApp {
             let mut old_paths: Option<(PathBuf, Option<PathBuf>)> = None;
             if let Some(existing) = self.config.sounds.iter_mut().find(|s| s.id == edit_id) {
                 let audio_changed = existing.audio_path != audio_path;
-                let image_changed = existing.image_path != image_path;
+                let (next_image, removed_image) =
+                    resolve_edited_image_path(&existing.image_path, imported_image);
+                let image_changed = existing.image_path != next_image;
                 old_paths = Some((
                     if audio_changed { existing.audio_path.clone() } else { PathBuf::new() },
-                    if image_changed { existing.image_path.clone() } else { None },
+                    removed_image,
                 ));
                 existing.title = title;
                 existing.audio_path = audio_path;
-                existing.image_path = image_path;
+                existing.image_path = next_image;
                 existing.duration_secs = draft.duration_secs;
                 existing.volume_trim = draft.volume_trim;
                 existing.trim_start = trim_start;
@@ -792,7 +777,7 @@ impl WaweFxApp {
                 id: new_id.clone(),
                 title,
                 audio_path,
-                image_path,
+                image_path: imported_image.flatten(),
                 duration_secs: draft.duration_secs,
                 volume_trim: draft.volume_trim,
                 trim_start,
@@ -805,6 +790,61 @@ impl WaweFxApp {
             self.config.selected_sound_id = Some(new_id);
         }
     }
+}
+
+fn apply_bpm_analysis_result_to_state(
+    config: &mut AppConfig,
+    audio: &AudioEngine,
+    res: BpmAnalysisResult,
+) -> (bool, bool) {
+    let mut config_dirty = false;
+    let existing_cfg_bpm = config
+        .sounds
+        .iter()
+        .find(|s| s.id == res.sound_id)
+        .and_then(|s| s.bpm);
+
+    let snap = audio.deck_snapshot(res.deck);
+    if snap.sound_id.as_deref() == Some(res.sound_id.as_str()) {
+        if snap.base_bpm.is_none() {
+            audio.deck_set_base_bpm(res.deck, existing_cfg_bpm.or(res.bpm));
+        }
+        audio.deck_set_bpm_analyzing(res.deck, false);
+    }
+
+    if let Some(detected) = res.bpm
+        && existing_cfg_bpm.is_none()
+    {
+        if let Some(item) = config.sounds.iter_mut().find(|s| s.id == res.sound_id)
+            && item.bpm.is_none()
+        {
+            item.bpm = Some(detected);
+            config_dirty = true;
+        }
+        let other = res.deck.other();
+        let other_snap = audio.deck_snapshot(other);
+        if other_snap.sound_id.as_deref() == Some(res.sound_id.as_str())
+            && other_snap.base_bpm.is_none()
+        {
+            audio.deck_set_base_bpm(other, Some(detected));
+            audio.deck_set_bpm_analyzing(other, false);
+        }
+    }
+
+    (config_dirty, true)
+}
+
+fn resolve_edited_image_path(
+    existing: &Option<PathBuf>,
+    imported: Option<Option<PathBuf>>,
+) -> (Option<PathBuf>, Option<PathBuf>) {
+    let next_image = imported.unwrap_or_else(|| existing.clone());
+    let removed_image = if *existing != next_image {
+        existing.clone()
+    } else {
+        None
+    };
+    (next_image, removed_image)
 }
 
 fn duplicate_sound_in_config(config: &mut AppConfig, sound_id: &str) -> bool {
@@ -3038,5 +3078,94 @@ mod tests {
         assert_eq!(dup.trim_end, 0.85);
         assert_eq!(cfg.selected_sound_id.as_deref(), Some(dup.id.as_str()));
         assert_eq!(cfg.sounds[2].id, "other-2");
+    }
+
+    #[test]
+    fn manual_bpm_is_not_overwritten_by_late_auto_analysis() {
+        use std::path::PathBuf;
+
+        use super::{BpmAnalysisResult, apply_bpm_analysis_result_to_state};
+        use crate::audio::{AudioEngine, DeckId};
+        use crate::config::{AppConfig, SoundItem};
+
+        let mut cfg = AppConfig::default();
+        let mut item = SoundItem::new("Track", PathBuf::from("sounds/t.wav"), None, 2.0);
+        let id = item.id.clone();
+
+        let dir = std::env::temp_dir().join(format!("wawefx_bpm_race_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav_path = dir.join("t.wav");
+        let frames = 48_000u32;
+        let data_bytes = frames * 4;
+        let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&48_000u32.to_le_bytes());
+        wav.extend_from_slice(&(48_000u32 * 4).to_le_bytes());
+        wav.extend_from_slice(&4u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_bytes.to_le_bytes());
+        wav.resize(44 + data_bytes as usize, 0);
+        std::fs::write(&wav_path, &wav).unwrap();
+        item.audio_path = wav_path;
+        cfg.sounds.push(item.clone());
+
+        let audio = AudioEngine::new(&cfg.audio);
+        audio.load_deck_track(DeckId::A, &item).unwrap();
+        audio.deck_set_bpm_analyzing(DeckId::A, true);
+
+        // User manually taps 135.0 BPM while background analysis is still running.
+        audio.deck_set_base_bpm(DeckId::A, Some(135.0));
+        cfg.sounds[0].bpm = Some(135.0);
+
+        // Late auto-analysis finishes with 92.4 BPM -> must NOT overwrite 135.0.
+        let (cfg_dirty, sync_dirty) = apply_bpm_analysis_result_to_state(
+            &mut cfg,
+            &audio,
+            BpmAnalysisResult {
+                deck: DeckId::A,
+                sound_id: id,
+                bpm: Some(92.4),
+            },
+        );
+        assert!(!cfg_dirty);
+        assert!(sync_dirty);
+        assert_eq!(cfg.sounds[0].bpm, Some(135.0));
+        let snap = audio.deck_snapshot(DeckId::A);
+        assert_eq!(snap.base_bpm, Some(135.0));
+        assert!(!snap.bpm_analyzing);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_cover_import_preserves_existing_image_without_cleanup() {
+        use std::path::PathBuf;
+
+        use super::resolve_edited_image_path;
+
+        let existing = Some(PathBuf::from("covers/old.png"));
+
+        // Import failed -> preserve existing cover and do not remove it.
+        let (next, removed) = resolve_edited_image_path(&existing, None);
+        assert_eq!(next, existing);
+        assert_eq!(removed, None);
+
+        // User explicitly cleared cover -> clear image and clean up old file.
+        let (next, removed) = resolve_edited_image_path(&existing, Some(None));
+        assert_eq!(next, None);
+        assert_eq!(removed, existing);
+
+        // New cover imported -> replace image and clean up old file.
+        let new_img = Some(PathBuf::from("covers/new.png"));
+        let (next, removed) = resolve_edited_image_path(&existing, Some(new_img.clone()));
+        assert_eq!(next, new_img);
+        assert_eq!(removed, existing);
     }
 }
