@@ -1288,7 +1288,9 @@
   const padMap = new Map();
   const waveformCache = new Map();
   const waveformFetching = new Set();
-  const deckZoom = { A: 12, B: 12 };
+  const WF_DEFAULT_ZOOM_SECS = 8.0;
+  const WF_MIN_ZOOM_SECS = 3.0;
+  const deckZoom = { A: WF_DEFAULT_ZOOM_SECS, B: WF_DEFAULT_ZOOM_SECS };
   const hotCueClearMode = { A: false, B: false };
   const activeDragGuards = new Map();
 
@@ -1778,7 +1780,7 @@
               <canvas class="wf-canvas touch-ctrl" data-el="wfCanvas"></canvas>
               <div class="wf-zoom-ctrls">
                 <button class="wf-zbtn touch-ctrl" data-act="zoom-out" type="button">&minus;</button>
-                <button class="wf-zbtn wf-zval touch-ctrl" data-act="zoom-fit" type="button">12s</button>
+                <button class="wf-zbtn wf-zval touch-ctrl" data-act="zoom-fit" type="button">8.0s</button>
                 <button class="wf-zbtn touch-ctrl" data-act="zoom-in" type="button">+</button>
               </div>
             </div>
@@ -1943,14 +1945,14 @@
       const dur = getDeckDur();
       if (deckZoom[deck] === null) return;
       const next = deckZoom[deck] * 1.35;
-      deckZoom[deck] = (dur > 0 && (next >= dur * 0.95 || dur <= 4.2)) ? null : Math.max(4, next);
+      deckZoom[deck] = (dur > 0 && (next >= dur * 0.95 || dur <= WF_MIN_ZOOM_SECS + 0.2)) ? null : Math.max(WF_MIN_ZOOM_SECS, next);
       drawDeckWaveform(deck);
     });
     refs.zoomFitBtn.addEventListener('click', (ev) => {
       ev.stopPropagation();
       const dur = getDeckDur();
       if (deckZoom[deck] === null) {
-        deckZoom[deck] = (dur > 0 && dur <= 4.2) ? null : Math.min(12, dur || 12);
+        deckZoom[deck] = (dur > 0 && dur <= WF_MIN_ZOOM_SECS + 0.2) ? null : Math.min(WF_DEFAULT_ZOOM_SECS, dur || WF_DEFAULT_ZOOM_SECS);
       } else {
         deckZoom[deck] = null;
       }
@@ -1959,11 +1961,11 @@
     refs.zoomInBtn.addEventListener('click', (ev) => {
       ev.stopPropagation();
       const dur = getDeckDur();
-      if (dur > 0 && dur <= 4.2) { deckZoom[deck] = null; drawDeckWaveform(deck); return; }
+      if (dur > 0 && dur <= WF_MIN_ZOOM_SECS + 0.2) { deckZoom[deck] = null; drawDeckWaveform(deck); return; }
       if (deckZoom[deck] === null) {
-        deckZoom[deck] = Math.min(24, Math.max(4, (dur || 24) * 0.45));
+        deckZoom[deck] = Math.min(24, Math.max(WF_MIN_ZOOM_SECS, (dur || 24) * 0.45));
       } else {
-        deckZoom[deck] = Math.max(4, deckZoom[deck] / 1.35);
+        deckZoom[deck] = Math.max(WF_MIN_ZOOM_SECS, deckZoom[deck] / 1.35);
       }
       drawDeckWaveform(deck);
     });
@@ -2008,7 +2010,7 @@
     const activePtrs = new Map();
     let zLastSend = 0, zSeekPos = 0;
     let dragStartX = 0, dragStartPos = 0, dragMoved = false;
-    let pinchStartDist = 0, pinchStartWin = 12;
+    let pinchStartDist = 0, pinchStartWin = WF_DEFAULT_ZOOM_SECS;
 
     function pointerDist() {
       const vals = Array.from(activePtrs.values());
@@ -2018,18 +2020,18 @@
 
     function effectiveWin(dur) {
       const z = deckZoom[deck];
-      if (z === null || dur <= 4.2 || z >= dur * 0.98) return null;
-      return Math.min(dur, Math.max(4, z));
+      if (z === null || dur <= WF_MIN_ZOOM_SECS + 0.2 || z >= dur * 0.98) return null;
+      return Math.min(dur, Math.max(WF_MIN_ZOOM_SECS, z));
     }
 
     refs.wfZoomWrap.addEventListener('wheel', (ev) => {
       const dur = getDeckDur();
-      if (dur <= 4.2) return;
+      if (dur <= WF_MIN_ZOOM_SECS + 0.2) return;
       ev.preventDefault();
       const cur = effectiveWin(dur) ?? dur;
       const factor = ev.deltaY < 0 ? 0.85 : 1.18;
       const next = cur * factor;
-      deckZoom[deck] = next >= dur * 0.98 ? null : Math.max(4, Math.min(dur, next));
+      deckZoom[deck] = next >= dur * 0.98 ? null : Math.max(WF_MIN_ZOOM_SECS, Math.min(dur, next));
       drawDeckWaveform(deck);
     }, { passive: false });
 
@@ -2071,9 +2073,9 @@
       if (activePtrs.size >= 2) {
         const curDist = Math.max(10, pointerDist());
         const next = pinchStartWin * (pinchStartDist / curDist);
-        deckZoom[deck] = (ds.duration_sec <= 4.2 || next >= ds.duration_sec * 0.98)
+        deckZoom[deck] = (ds.duration_sec <= WF_MIN_ZOOM_SECS + 0.2 || next >= ds.duration_sec * 0.98)
           ? null
-          : Math.max(4, Math.min(ds.duration_sec, next));
+          : Math.max(WF_MIN_ZOOM_SECS, Math.min(ds.duration_sec, next));
         drawDeckWaveform(deck);
         return;
       }
@@ -2265,59 +2267,126 @@
     }
   }
 
-  function rgbForBand(lByte, mByte, hByte, played) {
+  function rgbTupleForBand(lByte, mByte, hByte) {
     const rawL = Math.min(1, Math.max(0, (lByte || 0) / 255));
     const rawM = Math.min(1, Math.max(0, (mByte || 0) / 255));
     const rawH = Math.min(1, Math.max(0, (hByte || 0) / 255));
-    const floor = Math.min(rawL, rawM, rawH) * 0.35;
-    const wl = Math.pow(Math.max(0, rawL - floor), 2.1);
-    const wm = Math.pow(Math.max(0, rawM - floor), 2.1);
-    const wh = Math.pow(Math.max(0, rawH - floor), 2.1);
+    const floor = Math.min(rawL, rawM, rawH) * 0.20;
+    const wl = Math.pow(Math.max(0, rawL - floor), 1.60);
+    const wm = Math.pow(Math.max(0, rawM - floor), 1.60);
+    const wh = Math.pow(Math.max(0, rawH - floor), 1.60);
     const sum = wl + wm + wh;
-    let r = 140, g = 155, b = 175;
-    if (sum > 1e-5) {
-      r = (wl * 255 + wm * 116 + wh * 36) / sum;
-      g = (wl * 62 + wm * 232 + wh * 198) / sum;
-      b = (wl * 34 + wm * 62 + wh * 255) / sum;
-    }
-    if (played) {
-      return `rgba(${Math.round(r * 0.55)},${Math.round(g * 0.55)},${Math.round(b * 0.55)},0.76)`;
-    }
-    return `rgb(${Math.round(r)},${Math.round(g)},${Math.round(b)})`;
+    if (sum <= 1e-5) return [132, 146, 164];
+    const r = (wl * 232 + wm * 82 + wh * 108) / sum;
+    const g = (wl * 108 + wm * 200 + wh * 172) / sum;
+    const b = (wl * 72 + wm * 126 + wh * 232) / sum;
+    return [Math.round(r), Math.round(g), Math.round(b)];
   }
 
-  function samplePackedRgb(wf, t0, t1, dur) {
+  function cssForWaveRgb(r, g, b, played) {
+    if (played) {
+      return `rgba(${Math.round(r * 0.50)},${Math.round(g * 0.50)},${Math.round(b * 0.50)},0.80)`;
+    }
+    return `rgba(${r},${g},${b},0.93)`;
+  }
+
+  function drawContinuousRgbWave(ctx, w, h, wf, dur, viewStart, viewEnd, playPos, maxHalf, cy) {
     const n = wf.count;
     const bytes = wf.bytes;
-    if (n <= 0 || dur <= 0) return [0, 0, 0, 0];
-    const f0 = Math.min(n - 1, Math.max(0, (t0 / dur) * n));
-    const f1 = Math.min(n, Math.max(0, (t1 / dur) * n));
-    if (f1 - f0 <= 1) {
-      const mf = Math.min(n - 1, Math.max(0, (f0 + f1) * 0.5));
-      const idx = Math.floor(mf);
-      const frac = mf - idx;
-      const idx2 = Math.min(n - 1, idx + 1);
-      const o1 = idx * 4, o2 = idx2 * 4;
-      return [
-        bytes[o1] + (bytes[o2] - bytes[o1]) * frac,
-        bytes[o1 + 1] + (bytes[o2 + 1] - bytes[o1 + 1]) * frac,
-        bytes[o1 + 2] + (bytes[o2 + 2] - bytes[o1 + 2]) * frac,
-        bytes[o1 + 3] + (bytes[o2 + 3] - bytes[o1 + 3]) * frac,
-      ];
+    if (n < 2 || dur <= 0) return;
+    const viewSpan = Math.max(0.001, viewEnd - viewStart);
+    const binsPerPx = ((viewSpan / dur) * n) / Math.max(1, w);
+
+    let stride = 1;
+    while (stride < binsPerPx * 0.75 && stride * 2 < n) stride *= 2;
+
+    const numChunks = Math.ceil(n / stride);
+    const firstRaw = Math.floor(((viewStart / dur) * n) / stride);
+    const lastRaw = Math.ceil(((viewEnd / dur) * n) / stride);
+    const firstChunk = Math.max(0, Math.min(numChunks - 1, firstRaw - 1));
+    const lastChunk = Math.max(0, Math.min(numChunks - 1, lastRaw + 1));
+    if (lastChunk <= firstChunk) return;
+
+    const pts = [];
+    for (let c = firstChunk; c <= lastChunk; c++) {
+      const k0 = c * stride;
+      const k1 = Math.min(n, k0 + stride);
+      let pk = 0, lv = 0, mv = 0, hv = 0;
+      if (stride === 1) {
+        const o = k0 * 4;
+        pk = bytes[o] / 255;
+        lv = bytes[o + 1];
+        mv = bytes[o + 2];
+        hv = bytes[o + 3];
+      } else {
+        let sumL = 0, sumM = 0, sumH = 0, sumT = 0, maxP = 0;
+        for (let k = k0; k < k1; k++) {
+          const o = k * 4;
+          const p = bytes[o];
+          if (p > maxP) maxP = p;
+          sumT += p;
+          const l = bytes[o + 1], m = bytes[o + 2], hi = bytes[o + 3];
+          sumL += l * l;
+          sumM += m * m;
+          sumH += hi * hi;
+        }
+        const inv = 1 / Math.max(1, k1 - k0);
+        pk = (maxP * 0.65 + sumT * inv * 0.35) / 255;
+        lv = Math.sqrt(sumL * inv);
+        mv = Math.sqrt(sumM * inv);
+        hv = Math.sqrt(sumH * inv);
+      }
+      const t = (((k0 + k1) * 0.5) / n) * dur;
+      const x = ((t - viewStart) / viewSpan) * w;
+      const hh = Math.max(1, Math.min(1, Math.max(0.025, pk)) * maxHalf);
+      const [r, g, b] = rgbTupleForBand(lv, mv, hv);
+      pts.push({ t, x, hh, r, g, b });
     }
-    const start = Math.floor(f0);
-    const end = Math.min(n, Math.max(start + 1, Math.ceil(f1)));
-    let sumL = 0, sumM = 0, sumH = 0, peak = 0;
-    for (let k = start; k < end; k++) {
-      const o = k * 4;
-      if (bytes[o] > peak) peak = bytes[o];
-      const lv = bytes[o + 1], mv = bytes[o + 2], hv = bytes[o + 3];
-      sumL += lv * lv;
-      sumM += mv * mv;
-      sumH += hv * hv;
+    if (pts.length < 2) return;
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(pts[0].x, cy - pts[0].hh);
+    for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, cy - pts[i].hh);
+    for (let i = pts.length - 1; i >= 0; i--) ctx.lineTo(pts[i].x, cy + pts[i].hh);
+    ctx.closePath();
+    ctx.clip();
+
+    const fillSpan = (x0, x1, c0, c1, useGrad) => {
+      const left = x0 - 0.4;
+      const width = (x1 - x0) + 0.8;
+      if (useGrad && width > 3) {
+        const grad = ctx.createLinearGradient(x0, 0, x1, 0);
+        grad.addColorStop(0, c0);
+        grad.addColorStop(1, c1);
+        ctx.fillStyle = grad;
+      } else {
+        ctx.fillStyle = c0;
+      }
+      ctx.fillRect(left, 0, width, h);
+    };
+
+    for (let i = 0; i < pts.length - 1; i++) {
+      const p0 = pts[i], p1 = pts[i + 1];
+      if (p0.t < playPos && p1.t > playPos) {
+        const frac = Math.min(1, Math.max(0, (playPos - p0.t) / Math.max(1e-6, p1.t - p0.t)));
+        const mx = p0.x + (p1.x - p0.x) * frac;
+        const mr = Math.round(p0.r + (p1.r - p0.r) * frac);
+        const mg = Math.round(p0.g + (p1.g - p0.g) * frac);
+        const mb = Math.round(p0.b + (p1.b - p0.b) * frac);
+        fillSpan(p0.x, mx, cssForWaveRgb(p0.r, p0.g, p0.b, true), cssForWaveRgb(mr, mg, mb, true), true);
+        fillSpan(mx, p1.x, cssForWaveRgb(mr, mg, mb, false), cssForWaveRgb(p1.r, p1.g, p1.b, false), true);
+      } else {
+        const played = p0.t < playPos;
+        const segW = p1.x - p0.x;
+        const c0 = segW > 3
+          ? cssForWaveRgb(p0.r, p0.g, p0.b, played)
+          : cssForWaveRgb(Math.round((p0.r + p1.r) * 0.5), Math.round((p0.g + p1.g) * 0.5), Math.round((p0.b + p1.b) * 0.5), played);
+        const c1 = cssForWaveRgb(p1.r, p1.g, p1.b, played);
+        fillSpan(p0.x, p1.x, c0, c1, segW > 3);
+      }
     }
-    const inv = 1 / Math.max(1, end - start);
-    return [peak, Math.sqrt(sumL * inv), Math.sqrt(sumM * inv), Math.sqrt(sumH * inv)];
+    ctx.restore();
   }
 
   function ensureWaveformFetched(trackId) {
@@ -2382,7 +2451,9 @@
     const wf = waveformCache.get(ds.track_id);
 
     const zRaw = deckZoom[deck];
-    const winSecs = (zRaw === null || dur <= 4.2 || zRaw >= dur * 0.98) ? null : Math.min(dur, Math.max(4, zRaw));
+    const winSecs = (zRaw === null || dur <= WF_MIN_ZOOM_SECS + 0.2 || zRaw >= dur * 0.98)
+      ? null
+      : Math.min(dur, Math.max(WF_MIN_ZOOM_SECS, zRaw));
     const isFit = winSecs === null;
     refs.zoomFitBtn.textContent = isFit ? 'Fit' : `${winSecs.toFixed(winSecs < 10 ? 1 : 0)}s`;
 
@@ -2393,32 +2464,19 @@
     // 1. Overview Bar
     if (ov) {
       const { ctx, w, h } = ov;
-      const cy = h / 2, maxHalf = Math.max(3, (h - 4) / 2);
-      ctx.strokeStyle = 'rgba(255,255,255,0.10)'; ctx.lineWidth = 1;
+      const cy = h / 2, maxHalf = Math.max(3, h * 0.42);
+      ctx.strokeStyle = 'rgba(255,255,255,0.08)'; ctx.lineWidth = 1;
       ctx.beginPath(); ctx.moveTo(2, cy); ctx.lineTo(w - 2, cy); ctx.stroke();
 
       if (wf && wf.count > 0) {
-        const usableW = Math.max(1, w - 4);
-        const barCount = Math.max(48, Math.min(wf.count, Math.floor(usableW)));
-        const stepX = usableW / barCount;
-        const barW = Math.max(1, Math.min(2.5, stepX * 0.9));
-        for (let i = 0; i < barCount; i++) {
-          const t0 = (i / barCount) * dur;
-          const t1 = ((i + 1) / barCount) * dur;
-          const [pk, lv, mv, hv] = samplePackedRgb(wf, t0, t1, dur);
-          const hh = Math.min(1, Math.max(0.06, pk / 255)) * maxHalf;
-          const frac = (i + 0.5) / barCount;
-          ctx.fillStyle = rgbForBand(lv, mv, hv, frac <= playFrac);
-          ctx.fillRect(2 + i * stepX, cy - hh, barW, hh * 2);
-        }
+        drawContinuousRgbWave(ctx, w, h, wf, dur, 0, dur, pos, maxHalf, cy);
       } else {
-        const barCount = 72;
-        const stepX = Math.max(1, w - 4) / barCount;
-        for (let i = 0; i < barCount; i++) {
-          const frac = (i + 0.5) / barCount;
-          ctx.fillStyle = frac <= playFrac ? deckAccent : trackCol + '88';
-          ctx.fillRect(2 + i * stepX, cy - 0.22 * maxHalf, Math.max(1, stepX * 0.72), 0.44 * maxHalf);
-        }
+        const px = playFrac * w;
+        const hh = 0.2 * maxHalf;
+        ctx.fillStyle = deckAccent + '99';
+        ctx.fillRect(0, cy - hh, px, hh * 2);
+        ctx.fillStyle = trackCol + '66';
+        ctx.fillRect(px, cy - hh, Math.max(0, w - px), hh * 2);
       }
 
       if (!isFit) {
@@ -2442,50 +2500,32 @@
       });
 
       const px = Math.min(w - 1, Math.max(1, playFrac * w));
-      ctx.strokeStyle = '#FFFFFF'; ctx.lineWidth = 1.8;
+      ctx.strokeStyle = 'rgba(245,248,255,0.92)'; ctx.lineWidth = 1.75;
       ctx.beginPath(); ctx.moveTo(px, 0); ctx.lineTo(px, h); ctx.stroke();
     }
 
     // 2. Main Zoomed Scrolling Waveform
     if (!zm) return;
     const { ctx, w, h } = zm;
-    const cy = h / 2, maxHalf = Math.max(6, (h - 10) / 2);
+    const cy = h / 2, maxHalf = Math.max(6, h * 0.42);
     const timeToX = (t) => ((t - viewStart) / viewSpan) * w;
 
-    // Subtle horizontal center line (0.0) so quiet sections remain readable.
-    ctx.strokeStyle = 'rgba(255,255,255,0.12)';
+    // Subtle horizontal center line (0.0) so quiet sections remain readable without visual noise.
+    ctx.strokeStyle = 'rgba(255,255,255,0.08)';
     ctx.lineWidth = 1;
     ctx.beginPath(); ctx.moveTo(2, cy); ctx.lineTo(w - 2, cy); ctx.stroke();
 
     if (wf && wf.count > 0) {
-      const colStep = 1.75;
-      const numCols = Math.max(1, Math.ceil(w / colStep));
-      const barW = Math.max(1, Math.min(2.2, colStep * 0.86));
-      for (let i = 0; i < numCols; i++) {
-        const x0 = i * colStep;
-        const t0 = viewStart + (x0 / w) * viewSpan;
-        const t1 = viewStart + ((x0 + colStep) / w) * viewSpan;
-        if (t1 < 0 || t0 > dur) continue;
-        const ct0 = Math.max(0, Math.min(dur, t0));
-        const ct1 = Math.max(0, Math.min(dur, t1));
-        const tMid = (ct0 + ct1) * 0.5;
-        const [pk, lv, mv, hv] = samplePackedRgb(wf, ct0, ct1, dur);
-        const hh = Math.min(1, Math.max(0.035, pk / 255)) * maxHalf;
-        ctx.fillStyle = rgbForBand(lv, mv, hv, tMid < pos);
-        ctx.fillRect(x0, cy - hh, barW, hh * 2);
-      }
+      drawContinuousRgbWave(ctx, w, h, wf, dur, viewStart, viewEnd, pos, maxHalf, cy);
     } else {
-      const colStep = 3;
-      const numCols = Math.max(1, Math.ceil(w / colStep));
-      const barW = Math.max(1.2, Math.min(3.5, colStep * 0.68));
-      for (let i = 0; i < numCols; i++) {
-        const x0 = i * colStep;
-        const tMid = viewStart + ((x0 + colStep * 0.5) / w) * viewSpan;
-        if (tMid < 0 || tMid > dur) continue;
-        const hh = 0.2 * maxHalf;
-        ctx.fillStyle = tMid < pos ? deckAccent : trackCol + '88';
-        ctx.fillRect(x0, cy - hh, barW, hh * 2);
-      }
+      const x0 = Math.max(0, timeToX(0));
+      const x1 = Math.min(w, timeToX(dur));
+      const xp = Math.min(x1, Math.max(x0, timeToX(pos)));
+      const hh = 0.2 * maxHalf;
+      ctx.fillStyle = deckAccent + '99';
+      ctx.fillRect(x0, cy - hh, Math.max(0, xp - x0), hh * 2);
+      ctx.fillStyle = trackCol + '66';
+      ctx.fillRect(xp, cy - hh, Math.max(0, x1 - xp), hh * 2);
     }
 
     if (ds.base_bpm > 0) {
@@ -2543,15 +2583,13 @@
       ctx.fillText(String(idx + 1), hx + 5, 8);
     });
 
-    // Live Playhead with subtle halo glow (centered when zoomed)
-    const px = isFit ? Math.min(w - 2, Math.max(2, playFrac * w)) : w / 2;
-    ctx.strokeStyle = 'rgba(255,255,255,0.22)'; ctx.lineWidth = 6;
-    ctx.beginPath(); ctx.moveTo(px, 1); ctx.lineTo(px, h - 1); ctx.stroke();
-    ctx.strokeStyle = '#FFFFFF'; ctx.lineWidth = 2;
+    // Clean crisp playhead (centered when zoomed) without harsh thick white glow.
+    const px = isFit ? Math.min(w - 1.5, Math.max(1.5, playFrac * w)) : w / 2;
+    ctx.strokeStyle = 'rgba(245,248,255,0.92)'; ctx.lineWidth = 1.75;
     ctx.beginPath(); ctx.moveTo(px, 1); ctx.lineTo(px, h - 1); ctx.stroke();
     if (!isFit) {
-      ctx.fillStyle = '#FFFFFF';
-      ctx.beginPath(); ctx.moveTo(px - 4, 1); ctx.lineTo(px + 4, 1); ctx.lineTo(px, 6); ctx.closePath(); ctx.fill();
+      ctx.fillStyle = 'rgba(245,248,255,0.92)';
+      ctx.beginPath(); ctx.moveTo(px - 3.5, 1); ctx.lineTo(px + 3.5, 1); ctx.lineTo(px, 5.5); ctx.closePath(); ctx.fill();
     }
   }
 

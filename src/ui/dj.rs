@@ -611,6 +611,9 @@ fn render_deck_bpm_bar(
     });
 }
 
+const WF_DEFAULT_ZOOM_SECS: f32 = 8.0;
+const WF_MIN_ZOOM_SECS: f32 = 3.0;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum WaveformZoom {
     Fit,
@@ -621,7 +624,7 @@ fn format_zoom_label(zoom: WaveformZoom, dur: f32) -> String {
     match zoom {
         WaveformZoom::Fit => "Fit".to_string(),
         WaveformZoom::Seconds(secs) => {
-            let w = secs.clamp(4.0, dur.max(4.0));
+            let w = secs.clamp(WF_MIN_ZOOM_SECS, dur.max(WF_MIN_ZOOM_SECS));
             if w < 10.0 {
                 format!("{w:.1}s")
             } else {
@@ -631,51 +634,314 @@ fn format_zoom_label(zoom: WaveformZoom, dur: f32) -> String {
     }
 }
 
-fn sample_rgb_bin_slice(bins: &[RgbWaveformBin], t0: f32, t1: f32, dur: f32) -> RgbWaveformBin {
-    let n = bins.len();
-    if n == 0 || dur <= 0.0 {
-        return RgbWaveformBin {
-            low: 0.0,
-            mid: 0.0,
-            high: 0.0,
-            total: 0.0,
-        };
+#[inline]
+fn push_aa_wave_segment(
+    mesh: &mut egui::Mesh,
+    x0: f32,
+    h0: f32,
+    c0: Color32,
+    x1: f32,
+    h1: f32,
+    c1: Color32,
+    cy: f32,
+) {
+    const AA_FRINGE: f32 = 0.85;
+    let base = mesh.vertices.len() as u32;
+    let c0_zero = Color32::from_rgba_unmultiplied(c0.r(), c0.g(), c0.b(), 0);
+    let c1_zero = Color32::from_rgba_unmultiplied(c1.r(), c1.g(), c1.b(), 0);
+    let uv = Pos2::ZERO;
+
+    mesh.vertices.push(egui::epaint::Vertex {
+        pos: Pos2::new(x0, cy - h0 - AA_FRINGE),
+        uv,
+        color: c0_zero,
+    });
+    mesh.vertices.push(egui::epaint::Vertex {
+        pos: Pos2::new(x0, cy - h0),
+        uv,
+        color: c0,
+    });
+    mesh.vertices.push(egui::epaint::Vertex {
+        pos: Pos2::new(x0, cy + h0),
+        uv,
+        color: c0,
+    });
+    mesh.vertices.push(egui::epaint::Vertex {
+        pos: Pos2::new(x0, cy + h0 + AA_FRINGE),
+        uv,
+        color: c0_zero,
+    });
+    mesh.vertices.push(egui::epaint::Vertex {
+        pos: Pos2::new(x1, cy - h1 - AA_FRINGE),
+        uv,
+        color: c1_zero,
+    });
+    mesh.vertices.push(egui::epaint::Vertex {
+        pos: Pos2::new(x1, cy - h1),
+        uv,
+        color: c1,
+    });
+    mesh.vertices.push(egui::epaint::Vertex {
+        pos: Pos2::new(x1, cy + h1),
+        uv,
+        color: c1,
+    });
+    mesh.vertices.push(egui::epaint::Vertex {
+        pos: Pos2::new(x1, cy + h1 + AA_FRINGE),
+        uv,
+        color: c1_zero,
+    });
+
+    // Top AA fringe, solid body, bottom AA fringe.
+    mesh.indices.extend_from_slice(&[
+        base,
+        base + 4,
+        base + 5,
+        base,
+        base + 5,
+        base + 1,
+        base + 1,
+        base + 5,
+        base + 6,
+        base + 1,
+        base + 6,
+        base + 2,
+        base + 2,
+        base + 6,
+        base + 7,
+        base + 2,
+        base + 7,
+        base + 3,
+    ]);
+}
+
+#[inline]
+fn wave_color_from_rgb(rgb: [u8; 3], played: bool) -> Color32 {
+    if played {
+        Color32::from_rgba_unmultiplied(
+            (rgb[0] as f32 * 0.50).round() as u8,
+            (rgb[1] as f32 * 0.50).round() as u8,
+            (rgb[2] as f32 * 0.50).round() as u8,
+            205,
+        )
+    } else {
+        Color32::from_rgba_unmultiplied(rgb[0], rgb[1], rgb[2], 238)
     }
-    let f0 = ((t0 / dur) * n as f32).clamp(0.0, (n - 1) as f32);
-    let f1 = ((t1 / dur) * n as f32).clamp(0.0, n as f32);
-    if f1 - f0 <= 1.0 {
-        let mid_f = ((f0 + f1) * 0.5).clamp(0.0, (n - 1) as f32);
-        let idx = mid_f.floor() as usize;
-        let frac = mid_f - idx as f32;
-        let a = bins[idx];
-        let b = bins[(idx + 1).min(n - 1)];
-        return RgbWaveformBin {
-            low: a.low + (b.low - a.low) * frac,
-            mid: a.mid + (b.mid - a.mid) * frac,
-            high: a.high + (b.high - a.high) * frac,
-            total: a.total + (b.total - a.total) * frac,
-        };
+}
+
+/// Renders a continuous, gap-free, track-time-locked RGB waveform as an anti-aliased `egui::Mesh`.
+#[allow(clippy::too_many_arguments)]
+fn render_continuous_rgb_mesh(
+    painter: &egui::Painter,
+    rect: Rect,
+    bins: &[RgbWaveformBin],
+    dur: f32,
+    view_start: f32,
+    view_end: f32,
+    play_pos: f32,
+    max_half_h: f32,
+    cy: f32,
+) {
+    let n = bins.len();
+    if n < 2 || dur <= 0.0 {
+        return;
+    }
+    let view_span = (view_end - view_start).max(1e-4);
+    let w = rect.width().max(1.0);
+    let bins_per_px = ((view_span / dur) * n as f32) / w;
+
+    // Power-of-two track-aligned stride stays constant during playback so heights/colors never boil.
+    let mut stride: usize = 1;
+    while (stride as f32) < bins_per_px * 0.75 && stride * 2 < n {
+        stride *= 2;
     }
 
-    let start = f0.floor() as usize;
-    let end = (f1.ceil() as usize).max(start + 1).min(n);
-    let mut sum_l = 0.0f32;
-    let mut sum_m = 0.0f32;
-    let mut sum_h = 0.0f32;
-    let mut peak = 0.0f32;
-    for b in &bins[start..end] {
-        sum_l += b.low * b.low;
-        sum_m += b.mid * b.mid;
-        sum_h += b.high * b.high;
-        peak = peak.max(b.total);
+    let num_chunks = n.div_ceil(stride);
+    let first_raw = ((view_start / dur) * n as f32 / stride as f32).floor() as isize;
+    let last_raw = ((view_end / dur) * n as f32 / stride as f32).ceil() as isize;
+    let first_chunk = (first_raw - 1).clamp(0, num_chunks.saturating_sub(1) as isize) as usize;
+    let last_chunk = (last_raw + 1).clamp(0, num_chunks.saturating_sub(1) as isize) as usize;
+    if last_chunk <= first_chunk {
+        return;
     }
-    let inv = 1.0 / (end - start).max(1) as f32;
-    RgbWaveformBin {
-        low: (sum_l * inv).sqrt(),
-        mid: (sum_m * inv).sqrt(),
-        high: (sum_h * inv).sqrt(),
-        total: peak,
+
+    #[derive(Clone, Copy)]
+    struct WavePt {
+        t: f32,
+        x: f32,
+        h: f32,
+        rgb: [u8; 3],
     }
+
+    let mut pts = Vec::with_capacity(last_chunk - first_chunk + 1);
+    for c in first_chunk..=last_chunk {
+        let k0 = c * stride;
+        let k1 = (k0 + stride).min(n);
+        let agg = if stride == 1 {
+            bins[k0]
+        } else {
+            let mut sum_l = 0.0f32;
+            let mut sum_m = 0.0f32;
+            let mut sum_h = 0.0f32;
+            let mut sum_t = 0.0f32;
+            let mut peak = 0.0f32;
+            for b in &bins[k0..k1] {
+                sum_l += b.low * b.low;
+                sum_m += b.mid * b.mid;
+                sum_h += b.high * b.high;
+                sum_t += b.total;
+                peak = peak.max(b.total);
+            }
+            let inv = 1.0 / (k1 - k0).max(1) as f32;
+            let avg_t = sum_t * inv;
+            RgbWaveformBin {
+                low: (sum_l * inv).sqrt(),
+                mid: (sum_m * inv).sqrt(),
+                high: (sum_h * inv).sqrt(),
+                total: peak * 0.65 + avg_t * 0.35,
+            }
+        };
+        let t = (((k0 + k1) as f32 * 0.5) / n as f32) * dur;
+        let x = rect.min.x + ((t - view_start) / view_span) * w;
+        let h = (agg.total.clamp(0.025, 1.0) * max_half_h).max(1.0);
+        let rgb = waveform::rgb_for_bin(agg);
+        pts.push(WavePt { t, x, h, rgb });
+    }
+
+    if pts.len() < 2 {
+        return;
+    }
+
+    let mut mesh = egui::Mesh::default();
+    let segs = pts.len() - 1;
+    mesh.vertices.reserve(segs * 8 + 8);
+    mesh.indices.reserve(segs * 18 + 18);
+
+    for pair in pts.windows(2) {
+        let p0 = pair[0];
+        let p1 = pair[1];
+        if p0.t < play_pos && p1.t > play_pos {
+            let dt = (p1.t - p0.t).max(1e-6);
+            let frac = ((play_pos - p0.t) / dt).clamp(0.0, 1.0);
+            let mx = p0.x + (p1.x - p0.x) * frac;
+            let mh = p0.h + (p1.h - p0.h) * frac;
+            let mrgb = [
+                (p0.rgb[0] as f32 + (p1.rgb[0] as f32 - p0.rgb[0] as f32) * frac).round() as u8,
+                (p0.rgb[1] as f32 + (p1.rgb[1] as f32 - p0.rgb[1] as f32) * frac).round() as u8,
+                (p0.rgb[2] as f32 + (p1.rgb[2] as f32 - p0.rgb[2] as f32) * frac).round() as u8,
+            ];
+            push_aa_wave_segment(
+                &mut mesh,
+                p0.x,
+                p0.h,
+                wave_color_from_rgb(p0.rgb, true),
+                mx,
+                mh,
+                wave_color_from_rgb(mrgb, true),
+                cy,
+            );
+            push_aa_wave_segment(
+                &mut mesh,
+                mx,
+                mh,
+                wave_color_from_rgb(mrgb, false),
+                p1.x,
+                p1.h,
+                wave_color_from_rgb(p1.rgb, false),
+                cy,
+            );
+        } else {
+            let c0 = wave_color_from_rgb(p0.rgb, p0.t < play_pos);
+            let c1 = wave_color_from_rgb(p1.rgb, p1.t < play_pos);
+            push_aa_wave_segment(&mut mesh, p0.x, p0.h, c0, p1.x, p1.h, c1, cy);
+        }
+    }
+
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+/// Renders fallback peak slices (before RGB analysis finishes) as a continuous anti-aliased mesh.
+#[allow(clippy::too_many_arguments)]
+fn render_continuous_peaks_mesh(
+    painter: &egui::Painter,
+    rect: Rect,
+    peaks: &[f32],
+    dur: f32,
+    view_start: f32,
+    view_end: f32,
+    play_pos: f32,
+    max_half_h: f32,
+    cy: f32,
+    played_col: Color32,
+    unplayed_col: Color32,
+) {
+    let view_span = (view_end - view_start).max(1e-4);
+    let w = rect.width().max(1.0);
+    if peaks.len() < 2 || dur <= 0.0 {
+        let h = (0.18 * max_half_h).max(1.5);
+        let x0 = rect.min.x + ((0.0 - view_start) / view_span) * w;
+        let x1 = rect.min.x + ((dur - view_start) / view_span) * w;
+        let xp = rect.min.x + ((play_pos - view_start) / view_span) * w;
+        let mut mesh = egui::Mesh::default();
+        if xp > x0 {
+            push_aa_wave_segment(&mut mesh, x0, h, played_col, xp.min(x1), h, played_col, cy);
+        }
+        if x1 > xp {
+            push_aa_wave_segment(&mut mesh, xp.max(x0), h, unplayed_col, x1, h, unplayed_col, cy);
+        }
+        painter.add(egui::Shape::mesh(mesh));
+        return;
+    }
+
+    let n = peaks.len();
+    let bins_per_px = ((view_span / dur) * n as f32) / w;
+    let mut stride: usize = 1;
+    while (stride as f32) < bins_per_px * 0.75 && stride * 2 < n {
+        stride *= 2;
+    }
+    let num_chunks = n.div_ceil(stride);
+    let first_raw = ((view_start / dur) * n as f32 / stride as f32).floor() as isize;
+    let last_raw = ((view_end / dur) * n as f32 / stride as f32).ceil() as isize;
+    let first_chunk = (first_raw - 1).clamp(0, num_chunks.saturating_sub(1) as isize) as usize;
+    let last_chunk = (last_raw + 1).clamp(0, num_chunks.saturating_sub(1) as isize) as usize;
+    if last_chunk <= first_chunk {
+        return;
+    }
+
+    let mut pts = Vec::with_capacity(last_chunk - first_chunk + 1);
+    for c in first_chunk..=last_chunk {
+        let k0 = c * stride;
+        let k1 = (k0 + stride).min(n);
+        let mut sum = 0.0f32;
+        let mut peak = 0.0f32;
+        for &p in &peaks[k0..k1] {
+            sum += p;
+            peak = peak.max(p);
+        }
+        let avg = sum / (k1 - k0).max(1) as f32;
+        let amp = (peak * 0.65 + avg * 0.35).clamp(0.03, 1.0);
+        let t = (((k0 + k1) as f32 * 0.5) / n as f32) * dur;
+        let x = rect.min.x + ((t - view_start) / view_span) * w;
+        let h = (amp * max_half_h).max(1.0);
+        pts.push((t, x, h));
+    }
+
+    let mut mesh = egui::Mesh::default();
+    for pair in pts.windows(2) {
+        let (t0, x0, h0) = pair[0];
+        let (t1, x1, h1) = pair[1];
+        if t0 < play_pos && t1 > play_pos {
+            let frac = ((play_pos - t0) / (t1 - t0).max(1e-6)).clamp(0.0, 1.0);
+            let mx = x0 + (x1 - x0) * frac;
+            let mh = h0 + (h1 - h0) * frac;
+            push_aa_wave_segment(&mut mesh, x0, h0, played_col, mx, mh, played_col, cy);
+            push_aa_wave_segment(&mut mesh, mx, mh, unplayed_col, x1, h1, unplayed_col, cy);
+        } else {
+            let c = if t0 < play_pos { played_col } else { unplayed_col };
+            push_aa_wave_segment(&mut mesh, x0, h0, c, x1, h1, c, cy);
+        }
+    }
+    painter.add(egui::Shape::mesh(mesh));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -755,11 +1021,11 @@ fn render_waveform_scrubber(
         rect.max,
     );
 
-    // Persistent per-deck zoom state (default 12s scrolling window when track is long enough).
+    // Persistent per-deck zoom state (default 8.0s scrolling window when track is long enough).
     let zoom_id = egui::Id::new(("dj_wf_zoom", deck.index()));
     let mut zoom = ui
         .ctx()
-        .data_mut(|d| *d.get_temp_mut_or(zoom_id, WaveformZoom::Seconds(12.0)));
+        .data_mut(|d| *d.get_temp_mut_or(zoom_id, WaveformZoom::Seconds(WF_DEFAULT_ZOOM_SECS)));
 
     // Register compact zoom overlay pill buttons BEFORE interacting with zoom_rect.
     let pill_w = 86.0;
@@ -804,20 +1070,20 @@ fn render_waveform_scrubber(
             WaveformZoom::Fit => WaveformZoom::Fit,
             WaveformZoom::Seconds(secs) => {
                 let next = secs * 1.35;
-                if next >= dur * 0.95 || dur <= 4.2 {
+                if next >= dur * 0.95 || dur <= WF_MIN_ZOOM_SECS + 0.2 {
                     WaveformZoom::Fit
                 } else {
-                    WaveformZoom::Seconds(next.clamp(4.0, dur))
+                    WaveformZoom::Seconds(next.clamp(WF_MIN_ZOOM_SECS, dur))
                 }
             }
         };
     } else if z_label_resp.clicked() {
         zoom = match zoom {
             WaveformZoom::Fit => {
-                if dur <= 4.2 {
+                if dur <= WF_MIN_ZOOM_SECS + 0.2 {
                     WaveformZoom::Fit
                 } else {
-                    WaveformZoom::Seconds(12.0_f32.min(dur))
+                    WaveformZoom::Seconds(WF_DEFAULT_ZOOM_SECS.min(dur))
                 }
             }
             WaveformZoom::Seconds(_) => WaveformZoom::Fit,
@@ -825,14 +1091,14 @@ fn render_waveform_scrubber(
     } else if z_plus_resp.clicked() {
         zoom = match zoom {
             WaveformZoom::Fit => {
-                if dur <= 4.2 {
+                if dur <= WF_MIN_ZOOM_SECS + 0.2 {
                     WaveformZoom::Fit
                 } else {
-                    WaveformZoom::Seconds((dur * 0.45).clamp(4.0, 24.0))
+                    WaveformZoom::Seconds((dur * 0.45).clamp(WF_MIN_ZOOM_SECS, 24.0))
                 }
             }
             WaveformZoom::Seconds(secs) => {
-                WaveformZoom::Seconds((secs / 1.35).clamp(4.0, dur))
+                WaveformZoom::Seconds((secs / 1.35).clamp(WF_MIN_ZOOM_SECS, dur))
             }
         };
     }
@@ -866,16 +1132,16 @@ fn render_waveform_scrubber(
         } else {
             None
         };
-        if let Some(factor) = scale_factor && dur > 4.2 {
+        if let Some(factor) = scale_factor && dur > WF_MIN_ZOOM_SECS + 0.2 {
             let cur = match zoom {
                 WaveformZoom::Fit => dur,
-                WaveformZoom::Seconds(s) => s.clamp(4.0, dur),
+                WaveformZoom::Seconds(s) => s.clamp(WF_MIN_ZOOM_SECS, dur),
             };
             let next = cur * factor;
             zoom = if next >= dur * 0.98 {
                 WaveformZoom::Fit
             } else {
-                WaveformZoom::Seconds(next.clamp(4.0, dur))
+                WaveformZoom::Seconds(next.clamp(WF_MIN_ZOOM_SECS, dur))
             };
             ui.ctx().request_repaint();
         }
@@ -885,8 +1151,8 @@ fn render_waveform_scrubber(
     let effective_window_secs = match zoom {
         WaveformZoom::Fit => None,
         WaveformZoom::Seconds(secs) => {
-            let clamped = secs.clamp(4.0, dur);
-            if dur <= 4.2 || clamped >= dur * 0.98 {
+            let clamped = secs.clamp(WF_MIN_ZOOM_SECS, dur);
+            if dur <= WF_MIN_ZOOM_SECS + 0.2 || clamped >= dur * 0.98 {
                 None
             } else {
                 Some(clamped)
@@ -940,77 +1206,44 @@ fn render_waveform_scrubber(
     }
 
     let ov_cy = overview_rect.center().y;
-    let ov_max_half_h = ((overview_rect.height() - 4.0) * 0.5).max(3.0);
+    let ov_max_half_h = (overview_rect.height() * 0.42).max(3.0);
     ov_p.line_segment(
         [
             Pos2::new(overview_rect.min.x + 2.0, ov_cy),
             Pos2::new(overview_rect.max.x - 2.0, ov_cy),
         ],
-        Stroke::new(1.0_f32, Color32::from_white_alpha(26)),
+        Stroke::new(1.0_f32, Color32::from_white_alpha(18)),
     );
 
     if let Some(bins) = rgb_bins
         && !bins.is_empty()
     {
-        let usable_w = (overview_rect.width() - 4.0).max(1.0);
-        let target_bars = (usable_w.floor() as usize).clamp(48, bins.len());
-        let step_x = usable_w / target_bars as f32;
-        let bar_w = (step_x * 0.9).clamp(1.0, 2.5);
-        for i in 0..target_bars {
-            let t0 = (i as f32 / target_bars as f32) * dur;
-            let t1 = ((i + 1) as f32 / target_bars as f32) * dur;
-            let agg = sample_rgb_bin_slice(bins, t0, t1, dur);
-            let frac = (i as f32 + 0.5) / target_bars as f32;
-            let half_h = agg.total.clamp(0.06, 1.0) * ov_max_half_h;
-            let bx = overview_rect.min.x + 2.0 + i as f32 * step_x;
-            let [r, g, b] = waveform::rgb_for_bin(agg);
-            let col = if frac <= play_frac {
-                Color32::from_rgba_unmultiplied(
-                    (r as f32 * 0.52) as u8,
-                    (g as f32 * 0.52) as u8,
-                    (b as f32 * 0.52) as u8,
-                    185,
-                )
-            } else {
-                Color32::from_rgb(r, g, b)
-            };
-            ov_p.rect_filled(
-                Rect::from_center_size(
-                    Pos2::new(bx + bar_w * 0.5, ov_cy),
-                    Vec2::new(bar_w, half_h * 2.0),
-                ),
-                CornerRadius::ZERO,
-                col,
-            );
-        }
+        render_continuous_rgb_mesh(
+            &ov_p,
+            overview_rect,
+            bins,
+            dur,
+            0.0,
+            dur,
+            play_pos,
+            ov_max_half_h,
+            ov_cy,
+        );
     } else {
         let bars: &[f32] = peaks.unwrap_or(&[]);
-        let bar_count = bars.len().max(48);
-        let step_x = (overview_rect.width() - 4.0).max(1.0) / bar_count as f32;
-        let bar_w = (step_x * 0.72).clamp(1.0, 3.0);
-        for i in 0..bar_count {
-            let frac = (i as f32 + 0.5) / bar_count as f32;
-            let amp = if !bars.is_empty() {
-                bars[i * bars.len() / bar_count].clamp(0.08, 1.0)
-            } else {
-                0.22
-            };
-            let half_h = amp * ov_max_half_h;
-            let bx = overview_rect.min.x + 2.0 + i as f32 * step_x;
-            let col = if frac <= play_frac {
-                deck_accent
-            } else {
-                dim_color(track_col, 0.5)
-            };
-            ov_p.rect_filled(
-                Rect::from_center_size(
-                    Pos2::new(bx + bar_w * 0.5, ov_cy),
-                    Vec2::new(bar_w, half_h * 2.0),
-                ),
-                CornerRadius::ZERO,
-                col,
-            );
-        }
+        render_continuous_peaks_mesh(
+            &ov_p,
+            overview_rect,
+            bars,
+            dur,
+            0.0,
+            dur,
+            play_pos,
+            ov_max_half_h,
+            ov_cy,
+            dim_color(deck_accent, 0.72),
+            dim_color(track_col, 0.48),
+        );
     }
 
     // Highlighted viewport bracket on overview when zoomed.
@@ -1094,92 +1327,47 @@ fn render_waveform_scrubber(
         );
     }
 
-    let pad_y = 5.0;
-    let max_half_h = ((zoom_rect.height() - pad_y * 2.0) * 0.5).max(6.0);
+    let max_half_h = (zoom_rect.height() * 0.42).max(6.0);
     let cy = zoom_rect.center().y;
 
-    // Subtle horizontal center line (0.0) so quiet sections remain readable.
+    // Subtle horizontal center line (0.0) so quiet sections remain readable without visual noise.
     zp.line_segment(
         [
             Pos2::new(zoom_rect.min.x + 2.0, cy),
             Pos2::new(zoom_rect.max.x - 2.0, cy),
         ],
-        Stroke::new(1.0_f32, Color32::from_white_alpha(30)),
+        Stroke::new(1.0_f32, Color32::from_white_alpha(18)),
     );
 
     if let Some(bins) = rgb_bins
         && !bins.is_empty()
     {
-        let col_step = 1.75_f32;
-        let num_cols = (zoom_rect.width() / col_step).ceil().max(1.0) as usize;
-        let bar_w = (col_step * 0.86).clamp(1.0, 2.2);
-        for i in 0..num_cols {
-            let x0 = zoom_rect.min.x + i as f32 * col_step;
-            let t0 = view_start + (x0 - zoom_rect.min.x) / zoom_rect.width().max(1.0) * view_span;
-            let t1 =
-                view_start + (x0 + col_step - zoom_rect.min.x) / zoom_rect.width().max(1.0) * view_span;
-            if t1 < 0.0 || t0 > dur {
-                continue;
-            }
-            let ct0 = t0.clamp(0.0, dur);
-            let ct1 = t1.clamp(0.0, dur);
-            let t_mid = (ct0 + ct1) * 0.5;
-            let agg = sample_rgb_bin_slice(bins, ct0, ct1, dur);
-            let half_h = agg.total.clamp(0.035, 1.0) * max_half_h;
-            let [r, g, b] = waveform::rgb_for_bin(agg);
-            let col = if t_mid < play_pos {
-                Color32::from_rgba_unmultiplied(
-                    (r as f32 * 0.55) as u8,
-                    (g as f32 * 0.55) as u8,
-                    (b as f32 * 0.55) as u8,
-                    195,
-                )
-            } else {
-                Color32::from_rgb(r, g, b)
-            };
-            zp.rect_filled(
-                Rect::from_center_size(
-                    Pos2::new(x0 + bar_w * 0.5, cy),
-                    Vec2::new(bar_w, half_h * 2.0),
-                ),
-                CornerRadius::ZERO,
-                col,
-            );
-        }
+        render_continuous_rgb_mesh(
+            &zp,
+            zoom_rect,
+            bins,
+            dur,
+            view_start,
+            view_end,
+            play_pos,
+            max_half_h,
+            cy,
+        );
     } else {
         let bars: &[f32] = peaks.unwrap_or(&[]);
-        let col_step = 3.0_f32;
-        let num_cols = (zoom_rect.width() / col_step).ceil().max(1.0) as usize;
-        let bar_w = (col_step * 0.68).clamp(1.5, 4.0);
-        for i in 0..num_cols {
-            let x0 = zoom_rect.min.x + i as f32 * col_step;
-            let t_mid = view_start
-                + (x0 + col_step * 0.5 - zoom_rect.min.x) / zoom_rect.width().max(1.0) * view_span;
-            if !(0.0..=dur).contains(&t_mid) {
-                continue;
-            }
-            let frac = (t_mid / dur).clamp(0.0, 1.0);
-            let amp = if !bars.is_empty() {
-                let idx = ((frac * bars.len() as f32).floor() as usize).min(bars.len() - 1);
-                bars[idx].clamp(0.06, 1.0)
-            } else {
-                0.18
-            };
-            let half_h = amp * max_half_h;
-            let col = if t_mid < play_pos {
-                deck_accent
-            } else {
-                dim_color(track_col, 0.52)
-            };
-            zp.rect_filled(
-                Rect::from_center_size(
-                    Pos2::new(x0 + bar_w * 0.5, cy),
-                    Vec2::new(bar_w, half_h * 2.0),
-                ),
-                CornerRadius::same(1),
-                col,
-            );
-        }
+        render_continuous_peaks_mesh(
+            &zp,
+            zoom_rect,
+            bars,
+            dur,
+            view_start,
+            view_end,
+            play_pos,
+            max_half_h,
+            cy,
+            dim_color(deck_accent, 0.72),
+            dim_color(track_col, 0.48),
+        );
     }
 
     // BeatGrid ticks strictly from existing snap.grid(), accented on downbeats.
@@ -1287,30 +1475,24 @@ fn render_waveform_scrubber(
         }
     }
 
-    // Live playhead with subtle halo glow (centered when zoomed).
-    let clamped_play_x = play_x.clamp(zoom_rect.min.x + 2.0, zoom_rect.max.x - 2.0);
+    // Clean crisp playhead (centered when zoomed) without harsh thick white glow.
+    let clamped_play_x = play_x.clamp(zoom_rect.min.x + 1.5, zoom_rect.max.x - 1.5);
+    let playhead_col = Color32::from_rgba_unmultiplied(245, 248, 255, 235);
     zp.line_segment(
         [
             Pos2::new(clamped_play_x, zoom_rect.min.y + 1.0),
             Pos2::new(clamped_play_x, zoom_rect.max.y - 1.0),
         ],
-        Stroke::new(6.0_f32, Color32::from_white_alpha(48)),
-    );
-    zp.line_segment(
-        [
-            Pos2::new(clamped_play_x, zoom_rect.min.y + 1.0),
-            Pos2::new(clamped_play_x, zoom_rect.max.y - 1.0),
-        ],
-        Stroke::new(2.0_f32, Color32::WHITE),
+        Stroke::new(1.75_f32, playhead_col),
     );
     if !is_fit {
         zp.add(egui::Shape::convex_polygon(
             vec![
-                Pos2::new(clamped_play_x - 4.0, zoom_rect.min.y + 1.0),
-                Pos2::new(clamped_play_x + 4.0, zoom_rect.min.y + 1.0),
-                Pos2::new(clamped_play_x, zoom_rect.min.y + 6.0),
+                Pos2::new(clamped_play_x - 3.5, zoom_rect.min.y + 1.0),
+                Pos2::new(clamped_play_x + 3.5, zoom_rect.min.y + 1.0),
+                Pos2::new(clamped_play_x, zoom_rect.min.y + 5.5),
             ],
-            Color32::WHITE,
+            playhead_col,
             Stroke::NONE,
         ));
     }

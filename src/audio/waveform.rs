@@ -309,7 +309,42 @@ pub fn compute_rgb_waveform(
         });
     }
 
+    smooth_rgb_bands(&mut bins);
     bins
+}
+
+/// Applies a light 3-tap `[0.25, 0.50, 0.25]` horizontal smoothing pass over `(low, mid, high)`
+/// across adjacent bins while keeping `total` peaks untouched so transients stay crisp.
+fn smooth_rgb_bands(bins: &mut [RgbWaveformBin]) {
+    if bins.len() < 3 {
+        return;
+    }
+    let src: Vec<RgbWaveformBin> = bins.to_vec();
+    let last = src.len() - 1;
+    for i in 0..src.len() {
+        let prev = src[i.saturating_sub(1)];
+        let cur = src[i];
+        let next = src[(i + 1).min(last)];
+        let l = 0.25 * prev.low + 0.50 * cur.low + 0.25 * next.low;
+        let m = 0.25 * prev.mid + 0.50 * cur.mid + 0.25 * next.mid;
+        let h = 0.25 * prev.high + 0.50 * cur.high + 0.25 * next.high;
+        let band_max = l.max(m).max(h);
+        let (low, mid, high) = if band_max > 1e-6 {
+            (
+                (l / band_max).clamp(0.0, 1.0),
+                (m / band_max).clamp(0.0, 1.0),
+                (h / band_max).clamp(0.0, 1.0),
+            )
+        } else {
+            (0.0, 0.0, 0.0)
+        };
+        bins[i] = RgbWaveformBin {
+            low,
+            mid,
+            high,
+            total: cur.total,
+        };
+    }
 }
 
 /// Resamples precomputed RGB waveform bins to `target_bars` (max-pooling peaks and
@@ -363,24 +398,24 @@ pub fn resample_rgb_waveform(bins: &[RgbWaveformBin], target_bars: usize) -> Vec
     out
 }
 
-/// Maps a normalized 3-band bin to a vivid Rekordbox/Serato-style RGB color:
-/// Low = Red/Orange, Mid = Green/Yellow-Lime, High = Blue/Cyan.
+/// Maps a normalized 3-band bin to a calm, pro-audio dark-UI RGB palette:
+/// Low = warm coral/amber, Mid = soft emerald/teal, High = cool steel-blue.
 pub fn rgb_for_bin(bin: RgbWaveformBin) -> [u8; 3] {
     let raw_l = bin.low.clamp(0.0, 1.0);
     let raw_m = bin.mid.clamp(0.0, 1.0);
     let raw_h = bin.high.clamp(0.0, 1.0);
-    let floor = raw_l.min(raw_m).min(raw_h) * 0.35;
-    let wl = (raw_l - floor).max(0.0).powf(2.1);
-    let wm = (raw_m - floor).max(0.0).powf(2.1);
-    let wh = (raw_h - floor).max(0.0).powf(2.1);
+    let floor = raw_l.min(raw_m).min(raw_h) * 0.20;
+    let wl = (raw_l - floor).max(0.0).powf(1.60);
+    let wm = (raw_m - floor).max(0.0).powf(1.60);
+    let wh = (raw_h - floor).max(0.0).powf(1.60);
     let sum = wl + wm + wh;
     if sum <= 1e-5 {
-        return [140, 155, 175];
+        return [132, 146, 164];
     }
 
-    let r = (wl * 255.0 + wm * 116.0 + wh * 36.0) / sum;
-    let g = (wl * 62.0 + wm * 232.0 + wh * 198.0) / sum;
-    let b = (wl * 34.0 + wm * 62.0 + wh * 255.0) / sum;
+    let r = (wl * 232.0 + wm * 82.0 + wh * 108.0) / sum;
+    let g = (wl * 108.0 + wm * 200.0 + wh * 172.0) / sum;
+    let b = (wl * 72.0 + wm * 126.0 + wh * 232.0) / sum;
     [
         r.clamp(0.0, 255.0).round() as u8,
         g.clamp(0.0, 255.0).round() as u8,
@@ -510,5 +545,36 @@ mod tests {
             assert_eq!(decode_base64(&enc).as_deref(), Some(raw.as_slice()));
         }
         assert!(decode_base64("abc").is_none());
+    }
+
+    #[test]
+    fn horizontal_color_smoothing_blends_adjacent_band_transition() {
+        let mut bins = Vec::new();
+        for _ in 0..6 {
+            bins.push(RgbWaveformBin {
+                low: 1.0,
+                mid: 0.0,
+                high: 0.0,
+                total: 0.8,
+            });
+        }
+        for _ in 0..6 {
+            bins.push(RgbWaveformBin {
+                low: 0.0,
+                mid: 0.0,
+                high: 1.0,
+                total: 0.4,
+            });
+        }
+        smooth_rgb_bands(&mut bins);
+        // Far from boundary remains pure low / high.
+        assert!((bins[0].low - 1.0).abs() < 1e-5 && bins[0].high.abs() < 1e-5);
+        assert!((bins[11].high - 1.0).abs() < 1e-5 && bins[11].low.abs() < 1e-5);
+        // Boundary bins blend smoothly between low and high.
+        assert!(bins[5].low > bins[5].high && bins[5].high > 0.2);
+        assert!(bins[6].high > bins[6].low && bins[6].low > 0.2);
+        // Amplitude totals are left untouched for crisp transients.
+        assert!((bins[5].total - 0.8).abs() < 1e-5);
+        assert!((bins[6].total - 0.4).abs() < 1e-5);
     }
 }
