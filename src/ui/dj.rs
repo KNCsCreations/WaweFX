@@ -7,6 +7,7 @@ use eframe::egui::{
 
 use crate::audio::bpm::{self, TapTempo};
 use crate::audio::dsp::{EQ_MAX_DB, EQ_MIN_DB};
+use crate::audio::waveform::{self, RgbWaveformBin};
 use crate::audio::{
     AudioEngine, DECK_MAX_GAIN, DECK_MIN_GAIN, DECK_NUDGE_DOWN_MULTIPLIER,
     DECK_NUDGE_UP_MULTIPLIER, DeckId, DeckSnapshot, EqBand,
@@ -349,12 +350,20 @@ fn render_deck_panel(
     );
 
     let peaks = audio_path.and_then(|p| audio.cached_waveform_peaks(p));
+    let rgb_bins = audio_path.and_then(|p| audio.cached_rgb_waveform(p));
+    if rgb_bins.is_none()
+        && let (Some(sid), Some(p)) = (snap.sound_id.as_deref(), audio_path)
+    {
+        let repaint_ctx = ui.ctx().clone();
+        audio.ensure_rgb_waveform_async(sid, p, move || repaint_ctx.request_repaint());
+    }
     render_waveform_scrubber(
         ui,
         deck,
         waveform_rect,
         snap,
         hot_cues,
+        rgb_bins.as_deref().map(|v| v.as_slice()),
         peaks.as_deref().map(|v| v.as_slice()),
         audio,
         deck_accent,
@@ -602,6 +611,73 @@ fn render_deck_bpm_bar(
     });
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum WaveformZoom {
+    Fit,
+    Seconds(f32),
+}
+
+fn format_zoom_label(zoom: WaveformZoom, dur: f32) -> String {
+    match zoom {
+        WaveformZoom::Fit => "Fit".to_string(),
+        WaveformZoom::Seconds(secs) => {
+            let w = secs.clamp(4.0, dur.max(4.0));
+            if w < 10.0 {
+                format!("{w:.1}s")
+            } else {
+                format!("{w:.0}s")
+            }
+        }
+    }
+}
+
+fn sample_rgb_bin_slice(bins: &[RgbWaveformBin], t0: f32, t1: f32, dur: f32) -> RgbWaveformBin {
+    let n = bins.len();
+    if n == 0 || dur <= 0.0 {
+        return RgbWaveformBin {
+            low: 0.0,
+            mid: 0.0,
+            high: 0.0,
+            total: 0.0,
+        };
+    }
+    let f0 = ((t0 / dur) * n as f32).clamp(0.0, (n - 1) as f32);
+    let f1 = ((t1 / dur) * n as f32).clamp(0.0, n as f32);
+    if f1 - f0 <= 1.0 {
+        let mid_f = ((f0 + f1) * 0.5).clamp(0.0, (n - 1) as f32);
+        let idx = mid_f.floor() as usize;
+        let frac = mid_f - idx as f32;
+        let a = bins[idx];
+        let b = bins[(idx + 1).min(n - 1)];
+        return RgbWaveformBin {
+            low: a.low + (b.low - a.low) * frac,
+            mid: a.mid + (b.mid - a.mid) * frac,
+            high: a.high + (b.high - a.high) * frac,
+            total: a.total + (b.total - a.total) * frac,
+        };
+    }
+
+    let start = f0.floor() as usize;
+    let end = (f1.ceil() as usize).max(start + 1).min(n);
+    let mut sum_l = 0.0f32;
+    let mut sum_m = 0.0f32;
+    let mut sum_h = 0.0f32;
+    let mut peak = 0.0f32;
+    for b in &bins[start..end] {
+        sum_l += b.low * b.low;
+        sum_m += b.mid * b.mid;
+        sum_h += b.high * b.high;
+        peak = peak.max(b.total);
+    }
+    let inv = 1.0 / (end - start).max(1) as f32;
+    RgbWaveformBin {
+        low: (sum_l * inv).sqrt(),
+        mid: (sum_m * inv).sqrt(),
+        high: (sum_h * inv).sqrt(),
+        total: peak,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_waveform_scrubber(
     ui: &mut egui::Ui,
@@ -609,6 +685,7 @@ fn render_waveform_scrubber(
     rect: Rect,
     snap: &DeckSnapshot,
     hot_cues: [Option<f32>; 4],
+    rgb_bins: Option<&[RgbWaveformBin]>,
     peaks: Option<&[f32]>,
     audio: &AudioEngine,
     deck_accent: Color32,
@@ -618,15 +695,6 @@ fn render_waveform_scrubber(
     drop_hover: bool,
 ) {
     let has_track = snap.sound_id.is_some() && snap.duration_secs > 0.0;
-    let resp = ui.interact(
-        rect,
-        ui.id().with(("dj_waveform", deck.index())),
-        if has_track {
-            Sense::click_and_drag()
-        } else {
-            Sense::hover()
-        },
-    );
 
     let wf_bg = Color32::from_rgba_unmultiplied(
         (surface.r() as u16 * 3 / 4) as u8,
@@ -635,9 +703,9 @@ fn render_waveform_scrubber(
         255,
     );
     let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(7), wf_bg);
 
     if drop_hover {
+        painter.rect_filled(rect, CornerRadius::same(7), wf_bg);
         painter.rect_filled(
             rect,
             CornerRadius::same(7),
@@ -654,6 +722,7 @@ fn render_waveform_scrubber(
     }
 
     if !has_track {
+        painter.rect_filled(rect, CornerRadius::same(7), wf_bg);
         painter.line_segment(
             [
                 Pos2::new(rect.min.x + 10.0, rect.center().y),
@@ -672,111 +741,543 @@ fn render_waveform_scrubber(
     }
 
     let dur = snap.duration_secs.max(1e-4);
+    let play_pos = snap.position_secs.clamp(0.0, dur);
+    let play_frac = (play_pos / dur).clamp(0.0, 1.0);
+    let cue_pos = snap.cue_secs.clamp(0.0, dur);
+    let cue_frac = (cue_pos / dur).clamp(0.0, 1.0);
+
+    // Split waveform region into thin top Overview Bar + main Zoomed Scrolling Waveform.
+    let overview_h = (rect.height() * 0.26).clamp(18.0, 24.0);
+    let gap = 3.0;
+    let overview_rect = Rect::from_min_size(rect.min, Vec2::new(rect.width(), overview_h));
+    let zoom_rect = Rect::from_min_max(
+        Pos2::new(rect.min.x, (overview_rect.max.y + gap).min(rect.max.y - 1.0)),
+        rect.max,
+    );
+
+    // Persistent per-deck zoom state (default 12s scrolling window when track is long enough).
+    let zoom_id = egui::Id::new(("dj_wf_zoom", deck.index()));
+    let mut zoom = ui
+        .ctx()
+        .data_mut(|d| *d.get_temp_mut_or(zoom_id, WaveformZoom::Seconds(12.0)));
+
+    // Register compact zoom overlay pill buttons BEFORE interacting with zoom_rect.
+    let pill_w = 86.0;
+    let pill_h = 18.0;
+    let pill_rect = Rect::from_min_size(
+        Pos2::new(zoom_rect.max.x - pill_w - 4.0, zoom_rect.min.y + 4.0),
+        Vec2::new(pill_w, pill_h),
+    );
+    let z_minus_rect = Rect::from_min_size(pill_rect.min, Vec2::new(22.0, pill_h));
+    let z_label_rect = Rect::from_min_size(
+        Pos2::new(z_minus_rect.max.x, pill_rect.min.y),
+        Vec2::new(42.0, pill_h),
+    );
+    let z_plus_rect = Rect::from_min_size(
+        Pos2::new(z_label_rect.max.x, pill_rect.min.y),
+        Vec2::new(22.0, pill_h),
+    );
+    let z_minus_resp = ui.interact(
+        z_minus_rect,
+        ui.id().with(("dj_wf_zminus", deck.index())),
+        Sense::click(),
+    );
+    let z_label_resp = ui.interact(
+        z_label_rect,
+        ui.id().with(("dj_wf_zfit", deck.index())),
+        Sense::click(),
+    );
+    let z_plus_resp = ui.interact(
+        z_plus_rect,
+        ui.id().with(("dj_wf_zplus", deck.index())),
+        Sense::click(),
+    );
+    let pill_interacted = z_minus_resp.clicked()
+        || z_label_resp.clicked()
+        || z_plus_resp.clicked()
+        || z_minus_resp.hovered()
+        || z_label_resp.hovered()
+        || z_plus_resp.hovered();
+
+    if z_minus_resp.clicked() {
+        zoom = match zoom {
+            WaveformZoom::Fit => WaveformZoom::Fit,
+            WaveformZoom::Seconds(secs) => {
+                let next = secs * 1.35;
+                if next >= dur * 0.95 || dur <= 4.2 {
+                    WaveformZoom::Fit
+                } else {
+                    WaveformZoom::Seconds(next.clamp(4.0, dur))
+                }
+            }
+        };
+    } else if z_label_resp.clicked() {
+        zoom = match zoom {
+            WaveformZoom::Fit => {
+                if dur <= 4.2 {
+                    WaveformZoom::Fit
+                } else {
+                    WaveformZoom::Seconds(12.0_f32.min(dur))
+                }
+            }
+            WaveformZoom::Seconds(_) => WaveformZoom::Fit,
+        };
+    } else if z_plus_resp.clicked() {
+        zoom = match zoom {
+            WaveformZoom::Fit => {
+                if dur <= 4.2 {
+                    WaveformZoom::Fit
+                } else {
+                    WaveformZoom::Seconds((dur * 0.45).clamp(4.0, 24.0))
+                }
+            }
+            WaveformZoom::Seconds(secs) => {
+                WaveformZoom::Seconds((secs / 1.35).clamp(4.0, dur))
+            }
+        };
+    }
+
+    let overview_resp = ui.interact(
+        overview_rect,
+        ui.id().with(("dj_wf_overview", deck.index())),
+        Sense::click_and_drag(),
+    );
+    let zoom_resp = ui.interact(
+        zoom_rect,
+        ui.id().with(("dj_waveform", deck.index())),
+        Sense::click_and_drag(),
+    );
+
+    // Smooth mouse wheel / trackpad zoom when hovering zoomed waveform.
+    let pointer_in_zoom = ui.rect_contains_pointer(zoom_rect);
+    if pointer_in_zoom {
+        let (pinch, scroll_y) = ui.input(|i| {
+            let sy = if i.smooth_scroll_delta.y.abs() > 0.01 {
+                i.smooth_scroll_delta.y
+            } else {
+                i.raw_scroll_delta.y
+            };
+            (i.zoom_delta(), sy)
+        });
+        let scale_factor = if (pinch - 1.0).abs() > 0.01 {
+            Some(1.0 / pinch)
+        } else if scroll_y.abs() > 0.5 {
+            Some(if scroll_y > 0.0 { 0.85 } else { 1.18 })
+        } else {
+            None
+        };
+        if let Some(factor) = scale_factor && dur > 4.2 {
+            let cur = match zoom {
+                WaveformZoom::Fit => dur,
+                WaveformZoom::Seconds(s) => s.clamp(4.0, dur),
+            };
+            let next = cur * factor;
+            zoom = if next >= dur * 0.98 {
+                WaveformZoom::Fit
+            } else {
+                WaveformZoom::Seconds(next.clamp(4.0, dur))
+            };
+            ui.ctx().request_repaint();
+        }
+    }
+
+    // Normalize effective zoom state (treat as Fit when track is very short or window covers track).
+    let effective_window_secs = match zoom {
+        WaveformZoom::Fit => None,
+        WaveformZoom::Seconds(secs) => {
+            let clamped = secs.clamp(4.0, dur);
+            if dur <= 4.2 || clamped >= dur * 0.98 {
+                None
+            } else {
+                Some(clamped)
+            }
+        }
+    };
+    let is_fit = effective_window_secs.is_none();
+    ui.ctx().data_mut(|d| d.insert_temp(zoom_id, zoom));
+
+    let (view_start, view_end, window_secs, play_x) = match effective_window_secs {
+        None => (
+            0.0,
+            dur,
+            dur,
+            zoom_rect.min.x + play_frac * zoom_rect.width(),
+        ),
+        Some(win) => (
+            play_pos - win * 0.5,
+            play_pos + win * 0.5,
+            win,
+            zoom_rect.center().x,
+        ),
+    };
+    let view_span = (view_end - view_start).max(1e-4);
+
+    // ---- 1. Top Overview Bar (full track) ----
+    let ov_p = painter.with_clip_rect(overview_rect);
+    ov_p.rect_filled(overview_rect, CornerRadius::same(5), wf_bg);
+
     let trim_s_frac = (snap.trim_start_secs / dur).clamp(0.0, 1.0);
     let trim_e_frac = (snap.trim_end_secs / dur).clamp(0.0, 1.0);
-    let trim_x0 = rect.min.x + trim_s_frac * rect.width();
-    let trim_x1 = rect.min.x + trim_e_frac * rect.width();
-    if trim_x1 > trim_x0 + 1.0 && (trim_s_frac > 0.005 || trim_e_frac < 0.995 || snap.loop_enabled) {
-        let loop_alpha = if snap.loop_enabled { 36 } else { 14 };
-        painter.rect_filled(
-            Rect::from_min_max(Pos2::new(trim_x0, rect.min.y), Pos2::new(trim_x1, rect.max.y)),
+    let ov_trim_x0 = overview_rect.min.x + trim_s_frac * overview_rect.width();
+    let ov_trim_x1 = overview_rect.min.x + trim_e_frac * overview_rect.width();
+    if ov_trim_x1 > ov_trim_x0 + 1.0
+        && (trim_s_frac > 0.005 || trim_e_frac < 0.995 || snap.loop_enabled)
+    {
+        let loop_alpha = if snap.loop_enabled { 42 } else { 16 };
+        ov_p.rect_filled(
+            Rect::from_min_max(
+                Pos2::new(ov_trim_x0, overview_rect.min.y),
+                Pos2::new(ov_trim_x1, overview_rect.max.y),
+            ),
             CornerRadius::ZERO,
-            Color32::from_rgba_unmultiplied(deck_accent.r(), deck_accent.g(), deck_accent.b(), loop_alpha),
+            Color32::from_rgba_unmultiplied(
+                deck_accent.r(),
+                deck_accent.g(),
+                deck_accent.b(),
+                loop_alpha,
+            ),
         );
     }
 
-    let play_frac = (snap.position_secs / dur).clamp(0.0, 1.0);
-    let cue_frac = (snap.cue_secs / dur).clamp(0.0, 1.0);
-    let pad_y = 6.0;
-    let max_half_h = ((rect.height() - pad_y * 2.0) * 0.5).max(6.0);
-    let cy = rect.center().y;
+    let ov_cy = overview_rect.center().y;
+    let ov_max_half_h = ((overview_rect.height() - 4.0) * 0.5).max(3.0);
+    ov_p.line_segment(
+        [
+            Pos2::new(overview_rect.min.x + 2.0, ov_cy),
+            Pos2::new(overview_rect.max.x - 2.0, ov_cy),
+        ],
+        Stroke::new(1.0_f32, Color32::from_white_alpha(26)),
+    );
 
-    let bars: &[f32] = peaks.unwrap_or(&[]);
-    let bar_count = bars.len().max(60);
-    let step_x = (rect.width() - 8.0).max(1.0) / bar_count as f32;
-    let bar_w = (step_x * 0.68).clamp(1.5, 4.5);
+    if let Some(bins) = rgb_bins
+        && !bins.is_empty()
+    {
+        let usable_w = (overview_rect.width() - 4.0).max(1.0);
+        let target_bars = (usable_w.floor() as usize).clamp(48, bins.len());
+        let step_x = usable_w / target_bars as f32;
+        let bar_w = (step_x * 0.9).clamp(1.0, 2.5);
+        for i in 0..target_bars {
+            let t0 = (i as f32 / target_bars as f32) * dur;
+            let t1 = ((i + 1) as f32 / target_bars as f32) * dur;
+            let agg = sample_rgb_bin_slice(bins, t0, t1, dur);
+            let frac = (i as f32 + 0.5) / target_bars as f32;
+            let half_h = agg.total.clamp(0.06, 1.0) * ov_max_half_h;
+            let bx = overview_rect.min.x + 2.0 + i as f32 * step_x;
+            let [r, g, b] = waveform::rgb_for_bin(agg);
+            let col = if frac <= play_frac {
+                Color32::from_rgba_unmultiplied(
+                    (r as f32 * 0.52) as u8,
+                    (g as f32 * 0.52) as u8,
+                    (b as f32 * 0.52) as u8,
+                    185,
+                )
+            } else {
+                Color32::from_rgb(r, g, b)
+            };
+            ov_p.rect_filled(
+                Rect::from_center_size(
+                    Pos2::new(bx + bar_w * 0.5, ov_cy),
+                    Vec2::new(bar_w, half_h * 2.0),
+                ),
+                CornerRadius::ZERO,
+                col,
+            );
+        }
+    } else {
+        let bars: &[f32] = peaks.unwrap_or(&[]);
+        let bar_count = bars.len().max(48);
+        let step_x = (overview_rect.width() - 4.0).max(1.0) / bar_count as f32;
+        let bar_w = (step_x * 0.72).clamp(1.0, 3.0);
+        for i in 0..bar_count {
+            let frac = (i as f32 + 0.5) / bar_count as f32;
+            let amp = if !bars.is_empty() {
+                bars[i * bars.len() / bar_count].clamp(0.08, 1.0)
+            } else {
+                0.22
+            };
+            let half_h = amp * ov_max_half_h;
+            let bx = overview_rect.min.x + 2.0 + i as f32 * step_x;
+            let col = if frac <= play_frac {
+                deck_accent
+            } else {
+                dim_color(track_col, 0.5)
+            };
+            ov_p.rect_filled(
+                Rect::from_center_size(
+                    Pos2::new(bx + bar_w * 0.5, ov_cy),
+                    Vec2::new(bar_w, half_h * 2.0),
+                ),
+                CornerRadius::ZERO,
+                col,
+            );
+        }
+    }
 
-    for i in 0..bar_count {
-        let frac = (i as f32 + 0.5) / bar_count as f32;
-        let amp = if !bars.is_empty() {
-            bars[i * bars.len() / bar_count].clamp(0.06, 1.0)
-        } else {
-            0.18
-        };
-        let half_h = amp * max_half_h;
-        let bx = rect.min.x + 4.0 + i as f32 * step_x;
-        let col = if frac <= play_frac {
-            deck_accent
-        } else {
-            dim_color(track_col, 0.52)
-        };
-        painter.rect_filled(
-            Rect::from_center_size(Pos2::new(bx + bar_w * 0.5, cy), Vec2::new(bar_w, half_h * 2.0)),
-            CornerRadius::same(1),
-            col,
+    // Highlighted viewport bracket on overview when zoomed.
+    if !is_fit {
+        let win_x0 = overview_rect.min.x + (view_start.clamp(0.0, dur) / dur) * overview_rect.width();
+        let win_x1 = overview_rect.min.x + (view_end.clamp(0.0, dur) / dur) * overview_rect.width();
+        let win_rect = Rect::from_min_max(
+            Pos2::new(win_x0, overview_rect.min.y + 0.5),
+            Pos2::new(win_x1.max(win_x0 + 2.0), overview_rect.max.y - 0.5),
+        );
+        ov_p.rect_filled(
+            win_rect,
+            CornerRadius::same(2),
+            Color32::from_white_alpha(28),
+        );
+        ov_p.rect_stroke(
+            win_rect,
+            CornerRadius::same(2),
+            Stroke::new(1.0_f32, Color32::from_white_alpha(170)),
+            egui::StrokeKind::Inside,
         );
     }
 
+    // Overview Cue & Hot Cue ticks.
+    let cue_col = Color32::from_rgb(251, 191, 36);
+    let ov_cue_x = (overview_rect.min.x + cue_frac * overview_rect.width())
+        .clamp(overview_rect.min.x + 1.0, overview_rect.max.x - 1.0);
+    ov_p.line_segment(
+        [
+            Pos2::new(ov_cue_x, overview_rect.min.y + 1.0),
+            Pos2::new(ov_cue_x, overview_rect.max.y - 1.0),
+        ],
+        Stroke::new(1.5_f32, cue_col),
+    );
+    for (slot_idx, cue_opt) in hot_cues.iter().enumerate() {
+        if let Some(t) = cue_opt {
+            let hx = (overview_rect.min.x + (*t / dur).clamp(0.0, 1.0) * overview_rect.width())
+                .clamp(overview_rect.min.x + 1.0, overview_rect.max.x - 1.0);
+            ov_p.line_segment(
+                [
+                    Pos2::new(hx, overview_rect.min.y + 1.0),
+                    Pos2::new(hx, overview_rect.max.y - 1.0),
+                ],
+                Stroke::new(1.5_f32, HOT_CUE_COLORS[slot_idx]),
+            );
+        }
+    }
+    let ov_play_x = (overview_rect.min.x + play_frac * overview_rect.width())
+        .clamp(overview_rect.min.x + 1.0, overview_rect.max.x - 1.0);
+    ov_p.line_segment(
+        [
+            Pos2::new(ov_play_x, overview_rect.min.y),
+            Pos2::new(ov_play_x, overview_rect.max.y),
+        ],
+        Stroke::new(1.8_f32, Color32::WHITE),
+    );
+
+    // ---- 2. Main Zoomed Scrolling Waveform ----
+    let zp = painter.with_clip_rect(zoom_rect);
+    zp.rect_filled(zoom_rect, CornerRadius::same(7), wf_bg);
+
+    let time_to_x = |t: f32| zoom_rect.min.x + ((t - view_start) / view_span) * zoom_rect.width();
+
+    let trim_x0 = time_to_x(snap.trim_start_secs.clamp(0.0, dur));
+    let trim_x1 = time_to_x(snap.trim_end_secs.clamp(0.0, dur));
+    if trim_x1 > trim_x0 + 1.0 && (trim_s_frac > 0.005 || trim_e_frac < 0.995 || snap.loop_enabled)
+    {
+        let loop_alpha = if snap.loop_enabled { 36 } else { 14 };
+        zp.rect_filled(
+            Rect::from_min_max(
+                Pos2::new(trim_x0.max(zoom_rect.min.x), zoom_rect.min.y),
+                Pos2::new(trim_x1.min(zoom_rect.max.x), zoom_rect.max.y),
+            ),
+            CornerRadius::ZERO,
+            Color32::from_rgba_unmultiplied(
+                deck_accent.r(),
+                deck_accent.g(),
+                deck_accent.b(),
+                loop_alpha,
+            ),
+        );
+    }
+
+    let pad_y = 5.0;
+    let max_half_h = ((zoom_rect.height() - pad_y * 2.0) * 0.5).max(6.0);
+    let cy = zoom_rect.center().y;
+
+    // Subtle horizontal center line (0.0) so quiet sections remain readable.
+    zp.line_segment(
+        [
+            Pos2::new(zoom_rect.min.x + 2.0, cy),
+            Pos2::new(zoom_rect.max.x - 2.0, cy),
+        ],
+        Stroke::new(1.0_f32, Color32::from_white_alpha(30)),
+    );
+
+    if let Some(bins) = rgb_bins
+        && !bins.is_empty()
+    {
+        let col_step = 1.75_f32;
+        let num_cols = (zoom_rect.width() / col_step).ceil().max(1.0) as usize;
+        let bar_w = (col_step * 0.86).clamp(1.0, 2.2);
+        for i in 0..num_cols {
+            let x0 = zoom_rect.min.x + i as f32 * col_step;
+            let t0 = view_start + (x0 - zoom_rect.min.x) / zoom_rect.width().max(1.0) * view_span;
+            let t1 =
+                view_start + (x0 + col_step - zoom_rect.min.x) / zoom_rect.width().max(1.0) * view_span;
+            if t1 < 0.0 || t0 > dur {
+                continue;
+            }
+            let ct0 = t0.clamp(0.0, dur);
+            let ct1 = t1.clamp(0.0, dur);
+            let t_mid = (ct0 + ct1) * 0.5;
+            let agg = sample_rgb_bin_slice(bins, ct0, ct1, dur);
+            let half_h = agg.total.clamp(0.035, 1.0) * max_half_h;
+            let [r, g, b] = waveform::rgb_for_bin(agg);
+            let col = if t_mid < play_pos {
+                Color32::from_rgba_unmultiplied(
+                    (r as f32 * 0.55) as u8,
+                    (g as f32 * 0.55) as u8,
+                    (b as f32 * 0.55) as u8,
+                    195,
+                )
+            } else {
+                Color32::from_rgb(r, g, b)
+            };
+            zp.rect_filled(
+                Rect::from_center_size(
+                    Pos2::new(x0 + bar_w * 0.5, cy),
+                    Vec2::new(bar_w, half_h * 2.0),
+                ),
+                CornerRadius::ZERO,
+                col,
+            );
+        }
+    } else {
+        let bars: &[f32] = peaks.unwrap_or(&[]);
+        let col_step = 3.0_f32;
+        let num_cols = (zoom_rect.width() / col_step).ceil().max(1.0) as usize;
+        let bar_w = (col_step * 0.68).clamp(1.5, 4.0);
+        for i in 0..num_cols {
+            let x0 = zoom_rect.min.x + i as f32 * col_step;
+            let t_mid = view_start
+                + (x0 + col_step * 0.5 - zoom_rect.min.x) / zoom_rect.width().max(1.0) * view_span;
+            if !(0.0..=dur).contains(&t_mid) {
+                continue;
+            }
+            let frac = (t_mid / dur).clamp(0.0, 1.0);
+            let amp = if !bars.is_empty() {
+                let idx = ((frac * bars.len() as f32).floor() as usize).min(bars.len() - 1);
+                bars[idx].clamp(0.06, 1.0)
+            } else {
+                0.18
+            };
+            let half_h = amp * max_half_h;
+            let col = if t_mid < play_pos {
+                deck_accent
+            } else {
+                dim_color(track_col, 0.52)
+            };
+            zp.rect_filled(
+                Rect::from_center_size(
+                    Pos2::new(x0 + bar_w * 0.5, cy),
+                    Vec2::new(bar_w, half_h * 2.0),
+                ),
+                CornerRadius::same(1),
+                col,
+            );
+        }
+    }
+
+    // BeatGrid ticks strictly from existing snap.grid(), accented on downbeats.
     if let Some(grid) = snap.grid() {
         let beat = 60.0 / grid.bpm;
-        let spacing = rect.width() * beat / dur;
-        let step = (6.0 / spacing).ceil().max(1.0) as usize;
+        let spacing = zoom_rect.width() * beat / view_span;
+        let step = (6.0 / spacing.max(1e-4)).ceil().max(1.0) as usize;
+        let vis_s = view_start.max(0.0);
+        let vis_e = view_end.min(dur);
+        let i_start = (((vis_s - grid.offset_secs) / beat).floor().max(0.0)) as usize;
+        let i_end = (((vis_e - grid.offset_secs) / beat).ceil().max(0.0)) as usize;
         let (first, stride) = match grid.downbeat {
-            Some(accent) if step > 1 => (accent as usize, step.div_ceil(4).saturating_mul(4)),
-            _ => (0, step),
+            Some(accent) if step > 1 => {
+                let st = step.div_ceil(4).saturating_mul(4);
+                let rem = (i_start as isize - accent as isize).rem_euclid(4) as usize;
+                let adj = if rem == 0 { i_start } else { i_start + (4 - rem) };
+                (adj, st)
+            }
+            _ => {
+                let rem = i_start % step;
+                let adj = if rem == 0 { i_start } else { i_start + (step - rem) };
+                (adj, step)
+            }
         };
-        let beats = ((dur - grid.offset_secs) / beat).ceil().max(0.0) as usize;
-        for i in (first..beats).step_by(stride) {
-            let x = rect.min.x + (grid.offset_secs + i as f32 * beat) * rect.width() / dur;
+        let draw_guides = spacing >= 12.0;
+        for i in (first..=i_end).step_by(stride) {
+            let t = grid.offset_secs + i as f32 * beat;
+            if t < 0.0 || t > dur {
+                continue;
+            }
+            let x = time_to_x(t);
             let bar = grid.downbeat == Some((i % 4) as u8);
-            let height = if bar { 10.0 } else { 6.0 };
-            painter.line_segment(
+            if draw_guides {
+                zp.line_segment(
+                    [
+                        Pos2::new(x, zoom_rect.min.y + 1.0),
+                        Pos2::new(x, zoom_rect.max.y - 1.0),
+                    ],
+                    Stroke::new(
+                        if bar { 1.2_f32 } else { 1.0_f32 },
+                        Color32::from_white_alpha(if bar { 80 } else { 30 }),
+                    ),
+                );
+            }
+            let height = if bar { 12.0 } else { 7.0 };
+            zp.line_segment(
                 [
-                    Pos2::new(x, rect.max.y - height),
-                    Pos2::new(x, rect.max.y - 1.0),
+                    Pos2::new(x, zoom_rect.max.y - height),
+                    Pos2::new(x, zoom_rect.max.y - 1.0),
                 ],
                 Stroke::new(
-                    1.0_f32,
-                    Color32::from_white_alpha(if bar { 220 } else { 150 }),
+                    if bar { 1.5_f32 } else { 1.0_f32 },
+                    Color32::from_white_alpha(if bar { 225 } else { 155 }),
                 ),
             );
         }
     }
 
-    // Cue marker (amber)
-    let cue_x = (rect.min.x + cue_frac * rect.width()).clamp(rect.min.x + 2.0, rect.max.x - 2.0);
-    let cue_col = Color32::from_rgb(251, 191, 36);
-    painter.line_segment(
-        [Pos2::new(cue_x, rect.min.y + 2.0), Pos2::new(cue_x, rect.max.y - 2.0)],
-        Stroke::new(1.5_f32, cue_col),
-    );
-    painter.add(egui::Shape::convex_polygon(
-        vec![
-            Pos2::new(cue_x - 4.0, rect.min.y + 2.0),
-            Pos2::new(cue_x + 4.0, rect.min.y + 2.0),
-            Pos2::new(cue_x, rect.min.y + 7.5),
-        ],
-        cue_col,
-        Stroke::NONE,
-    ));
+    // Cue marker (amber) if inside visible window.
+    if cue_pos >= view_start - 0.1 && cue_pos <= view_end + 0.1 {
+        let cue_x = time_to_x(cue_pos);
+        zp.line_segment(
+            [
+                Pos2::new(cue_x, zoom_rect.min.y + 2.0),
+                Pos2::new(cue_x, zoom_rect.max.y - 2.0),
+            ],
+            Stroke::new(1.5_f32, cue_col),
+        );
+        zp.add(egui::Shape::convex_polygon(
+            vec![
+                Pos2::new(cue_x - 4.0, zoom_rect.min.y + 2.0),
+                Pos2::new(cue_x + 4.0, zoom_rect.min.y + 2.0),
+                Pos2::new(cue_x, zoom_rect.min.y + 7.5),
+            ],
+            cue_col,
+            Stroke::NONE,
+        ));
+    }
 
-    // 4 Color-Coded Hot Cue flag markers
+    // 4 Color-Coded Hot Cue flag markers inside visible window.
     for (slot_idx, cue_opt) in hot_cues.iter().enumerate() {
-        if let Some(t) = cue_opt {
-            let hc_frac = (*t / dur).clamp(0.0, 1.0);
-            let hc_x =
-                (rect.min.x + hc_frac * rect.width()).clamp(rect.min.x + 2.0, rect.max.x - 2.0);
+        if let Some(t) = cue_opt
+            && *t >= view_start - 0.2
+            && *t <= view_end + 0.2
+        {
+            let hc_x = time_to_x(*t);
             let hc_col = HOT_CUE_COLORS[slot_idx];
-            painter.line_segment(
+            zp.line_segment(
                 [
-                    Pos2::new(hc_x, rect.min.y + 2.0),
-                    Pos2::new(hc_x, rect.max.y - 2.0),
+                    Pos2::new(hc_x, zoom_rect.min.y + 2.0),
+                    Pos2::new(hc_x, zoom_rect.max.y - 2.0),
                 ],
                 Stroke::new(1.5_f32, hc_col),
             );
-            let flag = Rect::from_min_size(Pos2::new(hc_x, rect.min.y + 2.0), Vec2::new(10.0, 11.0));
-            painter.rect_filled(flag, CornerRadius::same(2), hc_col);
-            painter.text(
+            let flag =
+                Rect::from_min_size(Pos2::new(hc_x, zoom_rect.min.y + 2.0), Vec2::new(10.0, 11.0));
+            zp.rect_filled(flag, CornerRadius::same(2), hc_col);
+            zp.text(
                 flag.center(),
                 egui::Align2::CENTER_CENTER,
                 format!("{}", slot_idx + 1),
@@ -786,22 +1287,166 @@ fn render_waveform_scrubber(
         }
     }
 
-    // Live playhead
-    let play_x = (rect.min.x + play_frac * rect.width()).clamp(rect.min.x + 2.0, rect.max.x - 2.0);
-    painter.line_segment(
-        [Pos2::new(play_x, rect.min.y + 1.0), Pos2::new(play_x, rect.max.y - 1.0)],
+    // Live playhead with subtle halo glow (centered when zoomed).
+    let clamped_play_x = play_x.clamp(zoom_rect.min.x + 2.0, zoom_rect.max.x - 2.0);
+    zp.line_segment(
+        [
+            Pos2::new(clamped_play_x, zoom_rect.min.y + 1.0),
+            Pos2::new(clamped_play_x, zoom_rect.max.y - 1.0),
+        ],
+        Stroke::new(6.0_f32, Color32::from_white_alpha(48)),
+    );
+    zp.line_segment(
+        [
+            Pos2::new(clamped_play_x, zoom_rect.min.y + 1.0),
+            Pos2::new(clamped_play_x, zoom_rect.max.y - 1.0),
+        ],
         Stroke::new(2.0_f32, Color32::WHITE),
     );
+    if !is_fit {
+        zp.add(egui::Shape::convex_polygon(
+            vec![
+                Pos2::new(clamped_play_x - 4.0, zoom_rect.min.y + 1.0),
+                Pos2::new(clamped_play_x + 4.0, zoom_rect.min.y + 1.0),
+                Pos2::new(clamped_play_x, zoom_rect.min.y + 6.0),
+            ],
+            Color32::WHITE,
+            Stroke::NONE,
+        ));
+    }
 
-    if (resp.clicked() || resp.dragged())
-        && let Some(pos) = resp.interact_pointer_pos()
+    // ---- 3. Compact translucent zoom pill overlay ----
+    let pill_bg = Color32::from_rgba_unmultiplied(12, 16, 24, 200);
+    let pill_border = Color32::from_white_alpha(48);
+    let pill_hover = Color32::from_white_alpha(38);
+    painter.rect_filled(pill_rect, CornerRadius::same(5), pill_bg);
+    if z_minus_resp.hovered() {
+        painter.rect_filled(z_minus_rect, CornerRadius::same(5), pill_hover);
+    }
+    if z_label_resp.hovered() {
+        painter.rect_filled(z_label_rect, CornerRadius::same(2), pill_hover);
+    }
+    if z_plus_resp.hovered() {
+        painter.rect_filled(z_plus_rect, CornerRadius::same(5), pill_hover);
+    }
+    painter.rect_stroke(
+        pill_rect,
+        CornerRadius::same(5),
+        Stroke::new(1.0_f32, pill_border),
+        egui::StrokeKind::Inside,
+    );
+    painter.line_segment(
+        [
+            Pos2::new(z_minus_rect.max.x, pill_rect.min.y + 3.0),
+            Pos2::new(z_minus_rect.max.x, pill_rect.max.y - 3.0),
+        ],
+        Stroke::new(1.0_f32, Color32::from_white_alpha(32)),
+    );
+    painter.line_segment(
+        [
+            Pos2::new(z_label_rect.max.x, pill_rect.min.y + 3.0),
+            Pos2::new(z_label_rect.max.x, pill_rect.max.y - 3.0),
+        ],
+        Stroke::new(1.0_f32, Color32::from_white_alpha(32)),
+    );
+    painter.text(
+        z_minus_rect.center(),
+        egui::Align2::CENTER_CENTER,
+        "−",
+        egui::FontId::proportional(11.5),
+        Color32::WHITE,
+    );
+    let display_zoom = if is_fit {
+        WaveformZoom::Fit
+    } else {
+        WaveformZoom::Seconds(window_secs)
+    };
+    painter.text(
+        z_label_rect.center(),
+        egui::Align2::CENTER_CENTER,
+        format_zoom_label(display_zoom, dur),
+        egui::FontId::monospace(9.5),
+        Color32::WHITE,
+    );
+    painter.text(
+        z_plus_rect.center(),
+        egui::Align2::CENTER_CENTER,
+        "+",
+        egui::FontId::proportional(11.5),
+        Color32::WHITE,
+    );
+
+    // ---- 4. Pointer Scrub Interactions ----
+    if (overview_resp.clicked() || overview_resp.dragged())
+        && let Some(pos) = overview_resp.interact_pointer_pos()
     {
-        let target_frac = ((pos.x - rect.min.x) / rect.width().max(1.0)).clamp(0.0, 1.0);
+        let target_frac = ((pos.x - overview_rect.min.x) / overview_rect.width().max(1.0)).clamp(0.0, 1.0);
         audio.deck_seek(deck, target_frac * dur);
         ui.ctx().request_repaint();
     }
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text("Click or drag waveform to scrub");
+
+    let drag_id = egui::Id::new(("dj_wf_drag", deck.index()));
+    if !pill_interacted {
+        if is_fit {
+            if (zoom_resp.clicked() || zoom_resp.dragged())
+                && let Some(pos) = zoom_resp.interact_pointer_pos()
+            {
+                let target_frac =
+                    ((pos.x - zoom_rect.min.x) / zoom_rect.width().max(1.0)).clamp(0.0, 1.0);
+                audio.deck_seek(deck, target_frac * dur);
+                ui.ctx().request_repaint();
+            }
+        } else {
+            if zoom_resp.drag_started()
+                && let Some(pos) = zoom_resp.interact_pointer_pos()
+            {
+                ui.ctx().data_mut(|d| d.insert_temp(drag_id, (pos.x, play_pos)));
+            }
+            if zoom_resp.dragged()
+                && let Some(pos) = zoom_resp.interact_pointer_pos()
+                && let Some((start_x, start_pos)) =
+                    ui.ctx().data(|d| d.get_temp::<(f32, f32)>(drag_id))
+            {
+                let dx = pos.x - start_x;
+                let target = (start_pos - (dx / zoom_rect.width().max(1.0)) * window_secs)
+                    .clamp(0.0, dur);
+                audio.deck_seek(deck, target);
+                ui.ctx().request_repaint();
+            } else if zoom_resp.clicked()
+                && let Some(pos) = zoom_resp.interact_pointer_pos()
+            {
+                let target = (view_start
+                    + ((pos.x - zoom_rect.min.x) / zoom_rect.width().max(1.0)) * window_secs)
+                    .clamp(0.0, dur);
+                audio.deck_seek(deck, target);
+                ui.ctx().request_repaint();
+            }
+        }
+    }
+
+    overview_resp
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("Click or drag overview to jump");
+    z_minus_resp
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("Zoom out");
+    z_label_resp
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("Toggle Fit / Zoomed view");
+    z_plus_resp
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("Zoom in");
+    zoom_resp
+        .on_hover_cursor(if is_fit {
+            egui::CursorIcon::PointingHand
+        } else {
+            egui::CursorIcon::Grab
+        })
+        .on_hover_text(if is_fit {
+            "Click or drag to scrub • Scroll to zoom"
+        } else {
+            "Drag to scrub • Click to jump • Scroll to zoom"
+        });
 }
 
 #[allow(clippy::too_many_arguments)]

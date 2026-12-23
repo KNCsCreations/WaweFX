@@ -778,6 +778,10 @@ impl WaweFxApp {
                     existing.grid_source = crate::config::BeatGridSource::Legacy;
                     existing.hot_cues = [None; 4];
                     self.audio.invalidate_cached_sound(&edit_id);
+                    if let Some((ref old_audio, _)) = old_paths {
+                        self.audio.invalidate_rgb_waveform(old_audio);
+                    }
+                    self.audio.invalidate_rgb_waveform(&existing.audio_path);
                 }
                 if image_changed {
                     self.thumbnails.invalidate(&edit_id);
@@ -1273,6 +1277,12 @@ impl eframe::App for WaweFxApp {
                 Ok(()) => {
                     self.last_error = None;
                     self.start_deck_bpm_analysis(ctx, deck, &sound, false);
+                    let repaint_ctx = ctx.clone();
+                    self.audio.ensure_rgb_waveform_async(
+                        &sound.id,
+                        &sound.audio_path,
+                        move || repaint_ctx.request_repaint(),
+                    );
                     sync_dirty = true;
                 }
                 Err(err) => {

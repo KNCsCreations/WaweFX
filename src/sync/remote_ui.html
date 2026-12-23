@@ -501,8 +501,26 @@
   }
   .wf-wrap {
     flex: 1;
-    min-height: 58px;
-    border-radius: 8px;
+    min-height: 76px;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    background: transparent;
+    border: none;
+  }
+  .wf-overview-wrap {
+    height: 20px;
+    flex-shrink: 0;
+    border-radius: 6px;
+    background: color-mix(in srgb, var(--bg-toolbar) 82%, #000);
+    position: relative;
+    overflow: hidden;
+    border: 1px solid rgba(148, 163, 184, 0.14);
+  }
+  .wf-zoom-wrap {
+    flex: 1;
+    min-height: 52px;
+    border-radius: 7px;
     background: color-mix(in srgb, var(--bg-toolbar) 82%, #000);
     position: relative;
     overflow: hidden;
@@ -513,6 +531,34 @@
     height: 100%;
     display: block;
   }
+  .wf-zoom-ctrls {
+    position: absolute;
+    top: 4px;
+    right: 4px;
+    display: flex;
+    align-items: center;
+    background: rgba(12, 16, 24, 0.78);
+    border: 1px solid rgba(255, 255, 255, 0.2);
+    border-radius: 5px;
+    overflow: hidden;
+    z-index: 2;
+  }
+  .wf-zbtn {
+    border: none;
+    background: transparent;
+    color: #fff;
+    font-size: 0.68rem;
+    font-weight: 700;
+    height: 20px;
+    min-width: 22px;
+    padding: 0 4px;
+    line-height: 1;
+    cursor: pointer;
+    border-right: 1px solid rgba(255, 255, 255, 0.14);
+  }
+  .wf-zbtn:last-child { border-right: none; }
+  .wf-zbtn:active { background: rgba(255, 255, 255, 0.22); }
+  .wf-zval { min-width: 34px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.62rem; }
 
   .perf-row {
     display: flex;
@@ -1242,6 +1288,7 @@
   const padMap = new Map();
   const waveformCache = new Map();
   const waveformFetching = new Set();
+  const deckZoom = { A: 12, B: 12 };
   const hotCueClearMode = { A: false, B: false };
   const activeDragGuards = new Map();
 
@@ -1723,8 +1770,18 @@
       </div>
       <div class="deck-body">
         <div class="deck-main">
-          <div class="wf-wrap touch-ctrl" data-el="wfWrap">
-            <canvas class="wf-canvas touch-ctrl" data-el="wfCanvas"></canvas>
+          <div class="wf-wrap" data-el="wfWrap">
+            <div class="wf-overview-wrap touch-ctrl" data-el="wfOverviewWrap">
+              <canvas class="wf-canvas touch-ctrl" data-el="wfOverview"></canvas>
+            </div>
+            <div class="wf-zoom-wrap touch-ctrl" data-el="wfZoomWrap">
+              <canvas class="wf-canvas touch-ctrl" data-el="wfCanvas"></canvas>
+              <div class="wf-zoom-ctrls">
+                <button class="wf-zbtn touch-ctrl" data-act="zoom-out" type="button">&minus;</button>
+                <button class="wf-zbtn wf-zval touch-ctrl" data-act="zoom-fit" type="button">12s</button>
+                <button class="wf-zbtn touch-ctrl" data-act="zoom-in" type="button">+</button>
+              </div>
+            </div>
           </div>
           <div class="perf-row">
             <span class="perf-lbl">CUE</span>
@@ -1777,7 +1834,13 @@
       keyLockBtn: root.querySelector('[data-act="key-lock"]'),
       syncBtn: root.querySelector('[data-act="sync"]'),
       wfWrap: root.querySelector('[data-el="wfWrap"]'),
+      wfOverviewWrap: root.querySelector('[data-el="wfOverviewWrap"]'),
+      wfOverview: root.querySelector('[data-el="wfOverview"]'),
+      wfZoomWrap: root.querySelector('[data-el="wfZoomWrap"]'),
       wfCanvas: root.querySelector('[data-el="wfCanvas"]'),
+      zoomOutBtn: root.querySelector('[data-act="zoom-out"]'),
+      zoomFitBtn: root.querySelector('[data-act="zoom-fit"]'),
+      zoomInBtn: root.querySelector('[data-act="zoom-in"]'),
       hcBtns: Array.from(root.querySelectorAll('.hc-btn')),
       hcClearBtn: root.querySelector('[data-act="hc-clear"]'),
       rollBtns: Array.from(root.querySelectorAll('.roll-btn')),
@@ -1867,41 +1930,192 @@
       onCommit: (v) => sendCmd({ cmd: 'dj_set_pitch', deck, pitch: Number(v.toFixed(3)) }),
     });
 
-    // Interactive Waveform Scrubbing
-    let wfPtr = null, wfLastSend = 0, wfSeekPos = 0;
-    function seekFromEv(ev) {
+    // Zoom pill buttons (stop pointerdown propagation so they never trigger scrub)
+    [refs.zoomOutBtn, refs.zoomFitBtn, refs.zoomInBtn].forEach((btn) => {
+      btn.addEventListener('pointerdown', (ev) => ev.stopPropagation());
+    });
+    function getDeckDur() {
+      const ds = latestDjState && (deck === 'A' ? latestDjState.deck_a : latestDjState.deck_b);
+      return ds && ds.duration_sec > 0 ? ds.duration_sec : 0;
+    }
+    refs.zoomOutBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      const dur = getDeckDur();
+      if (deckZoom[deck] === null) return;
+      const next = deckZoom[deck] * 1.35;
+      deckZoom[deck] = (dur > 0 && (next >= dur * 0.95 || dur <= 4.2)) ? null : Math.max(4, next);
+      drawDeckWaveform(deck);
+    });
+    refs.zoomFitBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      const dur = getDeckDur();
+      if (deckZoom[deck] === null) {
+        deckZoom[deck] = (dur > 0 && dur <= 4.2) ? null : Math.min(12, dur || 12);
+      } else {
+        deckZoom[deck] = null;
+      }
+      drawDeckWaveform(deck);
+    });
+    refs.zoomInBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      const dur = getDeckDur();
+      if (dur > 0 && dur <= 4.2) { deckZoom[deck] = null; drawDeckWaveform(deck); return; }
+      if (deckZoom[deck] === null) {
+        deckZoom[deck] = Math.min(24, Math.max(4, (dur || 24) * 0.45));
+      } else {
+        deckZoom[deck] = Math.max(4, deckZoom[deck] / 1.35);
+      }
+      drawDeckWaveform(deck);
+    });
+
+    // Overview Bar: direct tap/drag seek
+    let ovPtr = null, ovLastSend = 0, ovSeekPos = 0;
+    function ovSeekFromEv(ev) {
       const ds = latestDjState && (deck === 'A' ? latestDjState.deck_a : latestDjState.deck_b);
       if (!ds || !ds.track_id || ds.duration_sec <= 0) return null;
-      const r = refs.wfWrap.getBoundingClientRect();
+      const r = refs.wfOverviewWrap.getBoundingClientRect();
       const frac = Math.min(1, Math.max(0, (ev.clientX - r.left) / Math.max(1, r.width)));
-      wfSeekPos = frac * ds.duration_sec;
-      drawDeckWaveform(deck, wfSeekPos);
-      return wfSeekPos;
+      ovSeekPos = frac * ds.duration_sec;
+      drawDeckWaveform(deck, ovSeekPos);
+      return ovSeekPos;
     }
-    refs.wfWrap.addEventListener('pointerdown', (ev) => {
-      if (wfPtr !== null) return;
+    refs.wfOverviewWrap.addEventListener('pointerdown', (ev) => {
+      if (ovPtr !== null) return;
       ev.preventDefault();
-      wfPtr = ev.pointerId;
-      refs.wfWrap.setPointerCapture(ev.pointerId);
-      setDragGuard('wf-' + deck, true);
-      const pos = seekFromEv(ev);
-      if (pos !== null) { sendCmd({ cmd: 'dj_seek', deck, position_sec: pos }); wfLastSend = Date.now(); }
+      ovPtr = ev.pointerId;
+      refs.wfOverviewWrap.setPointerCapture(ev.pointerId);
+      setDragGuard('wf-ov-' + deck, true);
+      const pos = ovSeekFromEv(ev);
+      if (pos !== null) { sendCmd({ cmd: 'dj_seek', deck, position_sec: pos }); ovLastSend = Date.now(); }
     });
-    refs.wfWrap.addEventListener('pointermove', (ev) => {
-      if (ev.pointerId !== wfPtr) return;
+    refs.wfOverviewWrap.addEventListener('pointermove', (ev) => {
+      if (ev.pointerId !== ovPtr) return;
       ev.preventDefault();
-      const pos = seekFromEv(ev);
+      const pos = ovSeekFromEv(ev);
       const now = Date.now();
-      if (pos !== null && now - wfLastSend >= 30) { wfLastSend = now; sendCmd({ cmd: 'dj_seek', deck, position_sec: pos }); }
+      if (pos !== null && now - ovLastSend >= 30) { ovLastSend = now; sendCmd({ cmd: 'dj_seek', deck, position_sec: pos }); }
     });
-    function finishWf(ev) {
-      if (ev.pointerId !== wfPtr) return;
-      wfPtr = null; setDragGuard('wf-' + deck, false);
+    function finishOv(ev) {
+      if (ev.pointerId !== ovPtr) return;
+      ovPtr = null; setDragGuard('wf-ov-' + deck, false);
       const ds = latestDjState && (deck === 'A' ? latestDjState.deck_a : latestDjState.deck_b);
-      if (ds && ds.track_id && ds.duration_sec > 0) sendCmd({ cmd: 'dj_seek', deck, position_sec: wfSeekPos });
+      if (ds && ds.track_id && ds.duration_sec > 0) sendCmd({ cmd: 'dj_seek', deck, position_sec: ovSeekPos });
     }
-    refs.wfWrap.addEventListener('pointerup', finishWf);
-    refs.wfWrap.addEventListener('pointercancel', finishWf);
+    refs.wfOverviewWrap.addEventListener('pointerup', finishOv);
+    refs.wfOverviewWrap.addEventListener('pointercancel', finishOv);
+
+    // Zoomed Waveform: 1-finger scrub / tap-to-jump, 2-finger pinch-to-zoom, wheel zoom
+    const activePtrs = new Map();
+    let zLastSend = 0, zSeekPos = 0;
+    let dragStartX = 0, dragStartPos = 0, dragMoved = false;
+    let pinchStartDist = 0, pinchStartWin = 12;
+
+    function pointerDist() {
+      const vals = Array.from(activePtrs.values());
+      if (vals.length < 2) return 0;
+      return Math.hypot(vals[1].x - vals[0].x, vals[1].y - vals[0].y);
+    }
+
+    function effectiveWin(dur) {
+      const z = deckZoom[deck];
+      if (z === null || dur <= 4.2 || z >= dur * 0.98) return null;
+      return Math.min(dur, Math.max(4, z));
+    }
+
+    refs.wfZoomWrap.addEventListener('wheel', (ev) => {
+      const dur = getDeckDur();
+      if (dur <= 4.2) return;
+      ev.preventDefault();
+      const cur = effectiveWin(dur) ?? dur;
+      const factor = ev.deltaY < 0 ? 0.85 : 1.18;
+      const next = cur * factor;
+      deckZoom[deck] = next >= dur * 0.98 ? null : Math.max(4, Math.min(dur, next));
+      drawDeckWaveform(deck);
+    }, { passive: false });
+
+    refs.wfZoomWrap.addEventListener('pointerdown', (ev) => {
+      const ds = latestDjState && (deck === 'A' ? latestDjState.deck_a : latestDjState.deck_b);
+      if (!ds || !ds.track_id || ds.duration_sec <= 0) return;
+      ev.preventDefault();
+      refs.wfZoomWrap.setPointerCapture(ev.pointerId);
+      activePtrs.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+      setDragGuard('wf-' + deck, true);
+
+      if (activePtrs.size === 1) {
+        dragStartX = ev.clientX;
+        dragStartPos = ds.position_sec;
+        dragMoved = false;
+        zSeekPos = ds.position_sec;
+        const win = effectiveWin(ds.duration_sec);
+        if (win === null) {
+          const r = refs.wfZoomWrap.getBoundingClientRect();
+          const frac = Math.min(1, Math.max(0, (ev.clientX - r.left) / Math.max(1, r.width)));
+          zSeekPos = frac * ds.duration_sec;
+          drawDeckWaveform(deck, zSeekPos);
+          sendCmd({ cmd: 'dj_seek', deck, position_sec: zSeekPos });
+          zLastSend = Date.now();
+        }
+      } else if (activePtrs.size === 2) {
+        pinchStartDist = Math.max(10, pointerDist());
+        pinchStartWin = effectiveWin(ds.duration_sec) ?? ds.duration_sec;
+      }
+    });
+
+    refs.wfZoomWrap.addEventListener('pointermove', (ev) => {
+      if (!activePtrs.has(ev.pointerId)) return;
+      const ds = latestDjState && (deck === 'A' ? latestDjState.deck_a : latestDjState.deck_b);
+      if (!ds || !ds.track_id || ds.duration_sec <= 0) return;
+      ev.preventDefault();
+      activePtrs.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+
+      if (activePtrs.size >= 2) {
+        const curDist = Math.max(10, pointerDist());
+        const next = pinchStartWin * (pinchStartDist / curDist);
+        deckZoom[deck] = (ds.duration_sec <= 4.2 || next >= ds.duration_sec * 0.98)
+          ? null
+          : Math.max(4, Math.min(ds.duration_sec, next));
+        drawDeckWaveform(deck);
+        return;
+      }
+
+      const dx = ev.clientX - dragStartX;
+      if (Math.abs(dx) >= 5) dragMoved = true;
+      const r = refs.wfZoomWrap.getBoundingClientRect();
+      const win = effectiveWin(ds.duration_sec);
+      if (win === null) {
+        const frac = Math.min(1, Math.max(0, (ev.clientX - r.left) / Math.max(1, r.width)));
+        zSeekPos = frac * ds.duration_sec;
+      } else {
+        zSeekPos = Math.min(ds.duration_sec, Math.max(0, dragStartPos - (dx / Math.max(1, r.width)) * win));
+      }
+      drawDeckWaveform(deck, zSeekPos);
+      const now = Date.now();
+      if (now - zLastSend >= 30) {
+        zLastSend = now;
+        sendCmd({ cmd: 'dj_seek', deck, position_sec: zSeekPos });
+      }
+    });
+
+    function finishZoomPtr(ev) {
+      if (!activePtrs.has(ev.pointerId)) return;
+      const wasSingle = activePtrs.size === 1;
+      activePtrs.delete(ev.pointerId);
+      const ds = latestDjState && (deck === 'A' ? latestDjState.deck_a : latestDjState.deck_b);
+      if (wasSingle && ds && ds.track_id && ds.duration_sec > 0) {
+        const win = effectiveWin(ds.duration_sec);
+        if (win !== null && !dragMoved) {
+          const r = refs.wfZoomWrap.getBoundingClientRect();
+          const frac = Math.min(1, Math.max(0, (ev.clientX - r.left) / Math.max(1, r.width)));
+          const viewStart = ds.position_sec - win * 0.5;
+          zSeekPos = Math.min(ds.duration_sec, Math.max(0, viewStart + frac * win));
+          drawDeckWaveform(deck, zSeekPos);
+        }
+        sendCmd({ cmd: 'dj_seek', deck, position_sec: zSeekPos });
+      }
+      if (activePtrs.size === 0) setDragGuard('wf-' + deck, false);
+    }
+    refs.wfZoomWrap.addEventListener('pointerup', finishZoomPtr);
+    refs.wfZoomWrap.addEventListener('pointercancel', finishZoomPtr);
   }
 
   function buildMixerStripDom(deck) {
@@ -2036,14 +2250,83 @@
     });
   });
 
+  function storeWaveformData(payload) {
+    if (!payload || !payload.track_id || typeof payload.data !== 'string' || !payload.bins || payload.bins <= 0) return false;
+    try {
+      const binStr = atob(payload.data);
+      const expected = payload.bins * 4;
+      if (binStr.length !== expected) return false;
+      const bytes = new Uint8Array(expected);
+      for (let i = 0; i < expected; i++) bytes[i] = binStr.charCodeAt(i);
+      waveformCache.set(payload.track_id, { count: payload.bins, bytes });
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function rgbForBand(lByte, mByte, hByte, played) {
+    const rawL = Math.min(1, Math.max(0, (lByte || 0) / 255));
+    const rawM = Math.min(1, Math.max(0, (mByte || 0) / 255));
+    const rawH = Math.min(1, Math.max(0, (hByte || 0) / 255));
+    const floor = Math.min(rawL, rawM, rawH) * 0.35;
+    const wl = Math.pow(Math.max(0, rawL - floor), 2.1);
+    const wm = Math.pow(Math.max(0, rawM - floor), 2.1);
+    const wh = Math.pow(Math.max(0, rawH - floor), 2.1);
+    const sum = wl + wm + wh;
+    let r = 140, g = 155, b = 175;
+    if (sum > 1e-5) {
+      r = (wl * 255 + wm * 116 + wh * 36) / sum;
+      g = (wl * 62 + wm * 232 + wh * 198) / sum;
+      b = (wl * 34 + wm * 62 + wh * 255) / sum;
+    }
+    if (played) {
+      return `rgba(${Math.round(r * 0.55)},${Math.round(g * 0.55)},${Math.round(b * 0.55)},0.76)`;
+    }
+    return `rgb(${Math.round(r)},${Math.round(g)},${Math.round(b)})`;
+  }
+
+  function samplePackedRgb(wf, t0, t1, dur) {
+    const n = wf.count;
+    const bytes = wf.bytes;
+    if (n <= 0 || dur <= 0) return [0, 0, 0, 0];
+    const f0 = Math.min(n - 1, Math.max(0, (t0 / dur) * n));
+    const f1 = Math.min(n, Math.max(0, (t1 / dur) * n));
+    if (f1 - f0 <= 1) {
+      const mf = Math.min(n - 1, Math.max(0, (f0 + f1) * 0.5));
+      const idx = Math.floor(mf);
+      const frac = mf - idx;
+      const idx2 = Math.min(n - 1, idx + 1);
+      const o1 = idx * 4, o2 = idx2 * 4;
+      return [
+        bytes[o1] + (bytes[o2] - bytes[o1]) * frac,
+        bytes[o1 + 1] + (bytes[o2 + 1] - bytes[o1 + 1]) * frac,
+        bytes[o1 + 2] + (bytes[o2 + 2] - bytes[o1 + 2]) * frac,
+        bytes[o1 + 3] + (bytes[o2 + 3] - bytes[o1 + 3]) * frac,
+      ];
+    }
+    const start = Math.floor(f0);
+    const end = Math.min(n, Math.max(start + 1, Math.ceil(f1)));
+    let sumL = 0, sumM = 0, sumH = 0, peak = 0;
+    for (let k = start; k < end; k++) {
+      const o = k * 4;
+      if (bytes[o] > peak) peak = bytes[o];
+      const lv = bytes[o + 1], mv = bytes[o + 2], hv = bytes[o + 3];
+      sumL += lv * lv;
+      sumM += mv * mv;
+      sumH += hv * hv;
+    }
+    const inv = 1 / Math.max(1, end - start);
+    return [peak, Math.sqrt(sumL * inv), Math.sqrt(sumM * inv), Math.sqrt(sumH * inv)];
+  }
+
   function ensureWaveformFetched(trackId) {
     if (!trackId || waveformCache.has(trackId) || waveformFetching.has(trackId)) return;
     waveformFetching.add(trackId);
     fetch('/api/dj/waveform/' + encodeURIComponent(trackId))
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
-        if (data && Array.isArray(data.peaks)) {
-          waveformCache.set(trackId, data.peaks);
+        if (storeWaveformData(data)) {
           drawDeckWaveform('A'); drawDeckWaveform('B');
         }
       })
@@ -2051,79 +2334,208 @@
       .finally(() => waveformFetching.delete(trackId));
   }
 
-  function drawDeckWaveform(deck, overridePosSec) {
-    const refs = deckRefs[deck];
-    if (!refs || !latestDjState) return;
-    const ds = deck === 'A' ? latestDjState.deck_a : latestDjState.deck_b;
-    const canvas = refs.wfCanvas;
-    const wrap = refs.wfWrap;
+  function prepareCanvas(canvas, wrap) {
     const w = wrap.clientWidth;
     const h = wrap.clientHeight;
-    if (w <= 2 || h <= 2) return;
-    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    if (w <= 2 || h <= 2) return null;
+    const dpr = Math.min(3, window.devicePixelRatio || 1);
     const pw = Math.round(w * dpr), ph = Math.round(h * dpr);
     if (canvas.width !== pw || canvas.height !== ph) { canvas.width = pw; canvas.height = ph; }
     const ctx = canvas.getContext('2d');
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, w, h);
+    return { ctx, w, h };
+  }
 
+  function drawDeckWaveform(deck, overridePosSec) {
+    const refs = deckRefs[deck];
+    if (!refs || !latestDjState) return;
+    const ds = deck === 'A' ? latestDjState.deck_a : latestDjState.deck_b;
     const styles = getComputedStyle(refs.root);
     const deckAccent = styles.getPropertyValue('--deck-accent').trim() || '#38BDF8';
     const trackCol = styles.getPropertyValue('--gauge-track').trim() || '#64748B';
+    const hcCols = ['#EF4444', '#38BDF8', '#34D399', '#FBBF24'];
+
+    const ov = prepareCanvas(refs.wfOverview, refs.wfOverviewWrap);
+    const zm = prepareCanvas(refs.wfCanvas, refs.wfZoomWrap);
+    if (!ov && !zm) return;
 
     if (!ds || !ds.track_id || ds.duration_sec <= 0) {
-      ctx.strokeStyle = trackCol + '55';
-      ctx.beginPath(); ctx.moveTo(8, h / 2); ctx.lineTo(w - 8, h / 2); ctx.stroke();
-      ctx.fillStyle = trackCol; ctx.font = '600 11px system-ui'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-      ctx.fillText(`Deck ${deck} Empty`, w / 2, h / 2);
+      refs.zoomFitBtn.textContent = deckZoom[deck] === null ? 'Fit' : `${deckZoom[deck].toFixed(deckZoom[deck] < 10 ? 1 : 0)}s`;
+      if (ov) {
+        ov.ctx.strokeStyle = trackCol + '55';
+        ov.ctx.beginPath(); ov.ctx.moveTo(4, ov.h / 2); ov.ctx.lineTo(ov.w - 4, ov.h / 2); ov.ctx.stroke();
+      }
+      if (zm) {
+        zm.ctx.strokeStyle = trackCol + '55';
+        zm.ctx.beginPath(); zm.ctx.moveTo(8, zm.h / 2); zm.ctx.lineTo(zm.w - 8, zm.h / 2); zm.ctx.stroke();
+        zm.ctx.fillStyle = trackCol; zm.ctx.font = '600 11px system-ui'; zm.ctx.textAlign = 'center'; zm.ctx.textBaseline = 'middle';
+        zm.ctx.fillText(`Deck ${deck} Empty`, zm.w / 2, zm.h / 2);
+      }
       return;
     }
 
     const dur = Math.max(0.001, ds.duration_sec);
-    const pos = overridePosSec !== undefined ? overridePosSec : ds.position_sec;
-    const playFrac = Math.min(1, Math.max(0, pos / dur));
-    const cueFrac = Math.min(1, Math.max(0, ds.cue_point_sec / dur));
-    const peaks = waveformCache.get(ds.track_id) || [];
-    const barCount = peaks.length || 90;
-    const stepX = (w - 8) / barCount;
-    const barW = Math.max(1.2, Math.min(4, stepX * 0.68));
-    const cy = h / 2, maxHalf = (h - 14) / 2;
+    const pos = Math.min(dur, Math.max(0, overridePosSec !== undefined ? overridePosSec : ds.position_sec));
+    const playFrac = pos / dur;
+    const cuePos = Math.min(dur, Math.max(0, ds.cue_point_sec));
+    const wf = waveformCache.get(ds.track_id);
 
-    for (let i = 0; i < barCount; i++) {
-      const frac = (i + 0.5) / barCount;
-      const amp = peaks.length ? Math.min(1, Math.max(0.07, peaks[i])) : 0.2;
-      const hh = amp * maxHalf;
-      const bx = 4 + i * stepX;
-      ctx.fillStyle = frac <= playFrac ? deckAccent : trackCol + '88';
-      ctx.fillRect(bx, cy - hh, barW, hh * 2);
+    const zRaw = deckZoom[deck];
+    const winSecs = (zRaw === null || dur <= 4.2 || zRaw >= dur * 0.98) ? null : Math.min(dur, Math.max(4, zRaw));
+    const isFit = winSecs === null;
+    refs.zoomFitBtn.textContent = isFit ? 'Fit' : `${winSecs.toFixed(winSecs < 10 ? 1 : 0)}s`;
+
+    const viewStart = isFit ? 0 : pos - winSecs * 0.5;
+    const viewEnd = isFit ? dur : pos + winSecs * 0.5;
+    const viewSpan = Math.max(0.001, viewEnd - viewStart);
+
+    // 1. Overview Bar
+    if (ov) {
+      const { ctx, w, h } = ov;
+      const cy = h / 2, maxHalf = Math.max(3, (h - 4) / 2);
+      ctx.strokeStyle = 'rgba(255,255,255,0.10)'; ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(2, cy); ctx.lineTo(w - 2, cy); ctx.stroke();
+
+      if (wf && wf.count > 0) {
+        const usableW = Math.max(1, w - 4);
+        const barCount = Math.max(48, Math.min(wf.count, Math.floor(usableW)));
+        const stepX = usableW / barCount;
+        const barW = Math.max(1, Math.min(2.5, stepX * 0.9));
+        for (let i = 0; i < barCount; i++) {
+          const t0 = (i / barCount) * dur;
+          const t1 = ((i + 1) / barCount) * dur;
+          const [pk, lv, mv, hv] = samplePackedRgb(wf, t0, t1, dur);
+          const hh = Math.min(1, Math.max(0.06, pk / 255)) * maxHalf;
+          const frac = (i + 0.5) / barCount;
+          ctx.fillStyle = rgbForBand(lv, mv, hv, frac <= playFrac);
+          ctx.fillRect(2 + i * stepX, cy - hh, barW, hh * 2);
+        }
+      } else {
+        const barCount = 72;
+        const stepX = Math.max(1, w - 4) / barCount;
+        for (let i = 0; i < barCount; i++) {
+          const frac = (i + 0.5) / barCount;
+          ctx.fillStyle = frac <= playFrac ? deckAccent : trackCol + '88';
+          ctx.fillRect(2 + i * stepX, cy - 0.22 * maxHalf, Math.max(1, stepX * 0.72), 0.44 * maxHalf);
+        }
+      }
+
+      if (!isFit) {
+        const x0 = (Math.max(0, viewStart) / dur) * w;
+        const x1 = (Math.min(dur, viewEnd) / dur) * w;
+        ctx.fillStyle = 'rgba(255,255,255,0.12)';
+        ctx.fillRect(x0, 0.5, Math.max(2, x1 - x0), h - 1);
+        ctx.strokeStyle = 'rgba(255,255,255,0.68)'; ctx.lineWidth = 1;
+        ctx.strokeRect(x0 + 0.5, 0.5, Math.max(2, x1 - x0) - 1, h - 1);
+      }
+
+      const cueX = Math.min(w - 1, Math.max(1, (cuePos / dur) * w));
+      ctx.strokeStyle = '#FBBF24'; ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.moveTo(cueX, 1); ctx.lineTo(cueX, h - 1); ctx.stroke();
+
+      (ds.hot_cues || []).forEach((t, idx) => {
+        if (t === null || t === undefined) return;
+        const hx = Math.min(w - 1, Math.max(1, (t / dur) * w));
+        ctx.strokeStyle = hcCols[idx]; ctx.lineWidth = 1.5;
+        ctx.beginPath(); ctx.moveTo(hx, 1); ctx.lineTo(hx, h - 1); ctx.stroke();
+      });
+
+      const px = Math.min(w - 1, Math.max(1, playFrac * w));
+      ctx.strokeStyle = '#FFFFFF'; ctx.lineWidth = 1.8;
+      ctx.beginPath(); ctx.moveTo(px, 0); ctx.lineTo(px, h); ctx.stroke();
+    }
+
+    // 2. Main Zoomed Scrolling Waveform
+    if (!zm) return;
+    const { ctx, w, h } = zm;
+    const cy = h / 2, maxHalf = Math.max(6, (h - 10) / 2);
+    const timeToX = (t) => ((t - viewStart) / viewSpan) * w;
+
+    // Subtle horizontal center line (0.0) so quiet sections remain readable.
+    ctx.strokeStyle = 'rgba(255,255,255,0.12)';
+    ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(2, cy); ctx.lineTo(w - 2, cy); ctx.stroke();
+
+    if (wf && wf.count > 0) {
+      const colStep = 1.75;
+      const numCols = Math.max(1, Math.ceil(w / colStep));
+      const barW = Math.max(1, Math.min(2.2, colStep * 0.86));
+      for (let i = 0; i < numCols; i++) {
+        const x0 = i * colStep;
+        const t0 = viewStart + (x0 / w) * viewSpan;
+        const t1 = viewStart + ((x0 + colStep) / w) * viewSpan;
+        if (t1 < 0 || t0 > dur) continue;
+        const ct0 = Math.max(0, Math.min(dur, t0));
+        const ct1 = Math.max(0, Math.min(dur, t1));
+        const tMid = (ct0 + ct1) * 0.5;
+        const [pk, lv, mv, hv] = samplePackedRgb(wf, ct0, ct1, dur);
+        const hh = Math.min(1, Math.max(0.035, pk / 255)) * maxHalf;
+        ctx.fillStyle = rgbForBand(lv, mv, hv, tMid < pos);
+        ctx.fillRect(x0, cy - hh, barW, hh * 2);
+      }
+    } else {
+      const colStep = 3;
+      const numCols = Math.max(1, Math.ceil(w / colStep));
+      const barW = Math.max(1.2, Math.min(3.5, colStep * 0.68));
+      for (let i = 0; i < numCols; i++) {
+        const x0 = i * colStep;
+        const tMid = viewStart + ((x0 + colStep * 0.5) / w) * viewSpan;
+        if (tMid < 0 || tMid > dur) continue;
+        const hh = 0.2 * maxHalf;
+        ctx.fillStyle = tMid < pos ? deckAccent : trackCol + '88';
+        ctx.fillRect(x0, cy - hh, barW, hh * 2);
+      }
     }
 
     if (ds.base_bpm > 0) {
       const beat = 60 / ds.base_bpm;
-      const step = Math.max(1, Math.ceil(6 * dur / (beat * w)));
+      const spacing = (w * beat) / viewSpan;
+      const step = Math.max(1, Math.ceil(6 / Math.max(0.0001, spacing)));
+      const offset = ds.beat_offset_sec || 0;
+      const visS = Math.max(0, viewStart);
+      const visE = Math.min(dur, viewEnd);
+      const iStart = Math.max(0, Math.floor((visS - offset) / beat));
+      const iEnd = Math.max(0, Math.ceil((visE - offset) / beat));
       const barsOnly = ds.downbeat != null && step > 1;
       const stride = barsOnly ? 4 * Math.ceil(step / 4) : step;
-      for (let i = barsOnly ? ds.downbeat : 0; i * beat < dur; i += stride) {
-        const t = (ds.beat_offset_sec || 0) + i * beat;
+      let first = iStart;
+      if (barsOnly) {
+        const rem = (((iStart - ds.downbeat) % 4) + 4) % 4;
+        first = rem === 0 ? iStart : iStart + (4 - rem);
+      } else {
+        const rem = iStart % stride;
+        first = rem === 0 ? iStart : iStart + (stride - rem);
+      }
+      const drawGuides = spacing >= 12;
+      for (let i = first; i <= iEnd; i += stride) {
+        const t = offset + i * beat;
+        if (t < 0 || t > dur) continue;
+        const x = timeToX(t);
         const bar = ds.downbeat === i % 4;
-        const height = bar ? 10 : 6;
-        ctx.fillStyle = bar ? 'rgba(255,255,255,0.86)' : 'rgba(255,255,255,0.6)';
-        ctx.fillRect(t * w / dur, h - height, 1, height - 1);
+        if (drawGuides) {
+          ctx.fillStyle = bar ? 'rgba(255,255,255,0.32)' : 'rgba(255,255,255,0.12)';
+          ctx.fillRect(x, 1, bar ? 1.2 : 1, h - 2);
+        }
+        const height = bar ? 12 : 7;
+        ctx.fillStyle = bar ? 'rgba(255,255,255,0.88)' : 'rgba(255,255,255,0.6)';
+        ctx.fillRect(x, h - height, bar ? 1.5 : 1, height - 1);
       }
     }
 
     // Cue line + triangle
-    const cueX = Math.min(w - 2, Math.max(2, cueFrac * w));
-    ctx.strokeStyle = '#FBBF24'; ctx.lineWidth = 1.5;
-    ctx.beginPath(); ctx.moveTo(cueX, 2); ctx.lineTo(cueX, h - 2); ctx.stroke();
-    ctx.fillStyle = '#FBBF24';
-    ctx.beginPath(); ctx.moveTo(cueX - 4, 2); ctx.lineTo(cueX + 4, 2); ctx.lineTo(cueX, 8); ctx.closePath(); ctx.fill();
+    if (cuePos >= viewStart - 0.1 && cuePos <= viewEnd + 0.1) {
+      const cueX = timeToX(cuePos);
+      ctx.strokeStyle = '#FBBF24'; ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.moveTo(cueX, 2); ctx.lineTo(cueX, h - 2); ctx.stroke();
+      ctx.fillStyle = '#FBBF24';
+      ctx.beginPath(); ctx.moveTo(cueX - 4, 2); ctx.lineTo(cueX + 4, 2); ctx.lineTo(cueX, 8); ctx.closePath(); ctx.fill();
+    }
 
     // Hot Cues
-    const hcCols = ['#EF4444', '#38BDF8', '#34D399', '#FBBF24'];
     (ds.hot_cues || []).forEach((t, idx) => {
-      if (t === null || t === undefined) return;
-      const hx = Math.min(w - 2, Math.max(2, (t / dur) * w));
+      if (t === null || t === undefined || t < viewStart - 0.2 || t > viewEnd + 0.2) return;
+      const hx = timeToX(t);
       ctx.strokeStyle = hcCols[idx]; ctx.lineWidth = 1.5;
       ctx.beginPath(); ctx.moveTo(hx, 2); ctx.lineTo(hx, h - 2); ctx.stroke();
       ctx.fillStyle = hcCols[idx]; ctx.fillRect(hx, 2, 10, 11);
@@ -2131,10 +2543,16 @@
       ctx.fillText(String(idx + 1), hx + 5, 8);
     });
 
-    // Live Playhead
-    const px = Math.min(w - 2, Math.max(2, playFrac * w));
+    // Live Playhead with subtle halo glow (centered when zoomed)
+    const px = isFit ? Math.min(w - 2, Math.max(2, playFrac * w)) : w / 2;
+    ctx.strokeStyle = 'rgba(255,255,255,0.22)'; ctx.lineWidth = 6;
+    ctx.beginPath(); ctx.moveTo(px, 1); ctx.lineTo(px, h - 1); ctx.stroke();
     ctx.strokeStyle = '#FFFFFF'; ctx.lineWidth = 2;
     ctx.beginPath(); ctx.moveTo(px, 1); ctx.lineTo(px, h - 1); ctx.stroke();
+    if (!isFit) {
+      ctx.fillStyle = '#FFFFFF';
+      ctx.beginPath(); ctx.moveTo(px - 4, 1); ctx.lineTo(px + 4, 1); ctx.lineTo(px, 6); ctx.closePath(); ctx.fill();
+    }
   }
 
   function renderDeckFromState(deck, ds) {
@@ -2183,7 +2601,7 @@
     });
 
     if (!isDragGuarded('pitch-' + deck)) updateDeckPitchKnob(deck, ds.pitch);
-    if (!isDragGuarded('wf-' + deck)) drawDeckWaveform(deck);
+    if (!isDragGuarded('wf-' + deck) && !isDragGuarded('wf-ov-' + deck)) drawDeckWaveform(deck);
 
     // Strip controls
     const st = stripRefs[deck];
@@ -2310,8 +2728,7 @@
         } else if (msg.type === 'PlaybackTick') {
           applyPlaybackTick(msg.payload);
         } else if (msg.type === 'DjWaveform') {
-          if (msg.payload.track_id && Array.isArray(msg.payload.peaks)) {
-            waveformCache.set(msg.payload.track_id, msg.payload.peaks);
+          if (storeWaveformData(msg.payload)) {
             if (uiMode === 'dj') drawDeckWaveform(msg.payload.deck === 'B' ? 'B' : 'A');
           }
         } else if (msg.type === 'DjState') {

@@ -3,9 +3,10 @@ pub mod bpm;
 pub mod dsp;
 pub mod mixer;
 pub mod timestretch;
+pub mod waveform;
 pub mod yt_downloader;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -27,8 +28,6 @@ pub const DECK_NUDGE_MIN_MULTIPLIER: f32 = 0.85;
 pub const DECK_NUDGE_MAX_MULTIPLIER: f32 = 1.15;
 /// Duration of the per-deck Delayed Play countdown timer.
 pub const DELAY_PLAY_DURATION: Duration = Duration::from_secs(3);
-/// Downsampled bar count streamed to web companion DJ decks when loading a track.
-pub const DJ_REMOTE_WAVEFORM_BARS: usize = 180;
 
 /// Selects one of the 3 DJ channel EQ bands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -345,6 +344,8 @@ pub struct AudioEngine {
     backend: Arc<dyn AudioBackend>,
     decoded_cache: Arc<RwLock<HashMap<String, DecodedSoundBuffer>>>,
     waveform_cache: Arc<RwLock<HashMap<PathBuf, Arc<Vec<f32>>>>>,
+    rgb_waveform_cache: Arc<RwLock<HashMap<PathBuf, Arc<Vec<waveform::RgbWaveformBin>>>>>,
+    rgb_waveform_pending: Arc<Mutex<HashSet<PathBuf>>>,
     last_preview_buffer: Arc<Mutex<Option<(PathBuf, DecodedSoundBuffer)>>>,
     delay_play_timers: Arc<Mutex<[Option<(String, Instant)>; 2]>>,
 }
@@ -357,6 +358,8 @@ impl AudioEngine {
             backend,
             decoded_cache: Arc::new(RwLock::new(HashMap::new())),
             waveform_cache: Arc::new(RwLock::new(HashMap::new())),
+            rgb_waveform_cache: Arc::new(RwLock::new(HashMap::new())),
+            rgb_waveform_pending: Arc::new(Mutex::new(HashSet::new())),
             last_preview_buffer: Arc::new(Mutex::new(None)),
             delay_play_timers: Arc::new(Mutex::new([None, None])),
         }
@@ -369,6 +372,8 @@ impl AudioEngine {
             backend,
             decoded_cache: Arc::new(RwLock::new(HashMap::new())),
             waveform_cache: Arc::new(RwLock::new(HashMap::new())),
+            rgb_waveform_cache: Arc::new(RwLock::new(HashMap::new())),
+            rgb_waveform_pending: Arc::new(Mutex::new(HashSet::new())),
             last_preview_buffer: Arc::new(Mutex::new(None)),
             delay_play_timers: Arc::new(Mutex::new([None, None])),
         }
@@ -867,27 +872,162 @@ impl AudioEngine {
         any_active
     }
 
-    /// Computes rounded (`0.0..=1.0`) downsampled waveform peaks for remote DJ clients.
-    pub fn dj_waveform_peaks(
+    /// Returns cached 3-band RGB waveform bins for `path` without blocking the UI thread.
+    pub fn cached_rgb_waveform(&self, path: &Path) -> Option<Arc<Vec<waveform::RgbWaveformBin>>> {
+        let resolved = AppConfig::resolve_asset_path(path);
+        self.rgb_waveform_cache
+            .read()
+            .ok()
+            .and_then(|guard| guard.get(&resolved).cloned())
+    }
+
+    /// Removes any cached 3-band RGB waveform for `path` so modified audio regenerates cleanly.
+    pub fn invalidate_rgb_waveform(&self, path: &Path) {
+        if path.as_os_str().is_empty() {
+            return;
+        }
+        let resolved = AppConfig::resolve_asset_path(path);
+        if let Ok(mut guard) = self.rgb_waveform_cache.write() {
+            guard.remove(&resolved);
+        }
+    }
+
+    /// Computes and caches the high-resolution 3-band RGB waveform on a background thread
+    /// as a read-only visual job completely separate from BPM / BeatGrid analysis.
+    pub fn ensure_rgb_waveform_async(
+        &self,
+        sound_id: &str,
+        path: &Path,
+        on_ready: impl FnOnce() + Send + 'static,
+    ) {
+        let resolved = AppConfig::resolve_asset_path(path);
+        if self
+            .rgb_waveform_cache
+            .read()
+            .ok()
+            .is_some_and(|guard| guard.contains_key(&resolved))
+        {
+            return;
+        }
+        let inserted = self
+            .rgb_waveform_pending
+            .lock()
+            .ok()
+            .is_some_and(|mut pending| pending.insert(resolved.clone()));
+        if !inserted {
+            return;
+        }
+
+        let cached_samples = self.cached_decoded_samples(sound_id);
+        let cache = Arc::clone(&self.rgb_waveform_cache);
+        let pending = Arc::clone(&self.rgb_waveform_pending);
+        let resolved_for_thread = resolved.clone();
+
+        let spawned = std::thread::Builder::new()
+            .name("wawefx-rgb-waveform".to_string())
+            .spawn(move || {
+                let bins = if let Some(samples) = cached_samples {
+                    let bars = waveform::desktop_bar_count(
+                        samples.len() / 2,
+                        crate::config::TARGET_SAMPLE_RATE,
+                    );
+                    Some(waveform::compute_rgb_waveform(
+                        &samples,
+                        crate::config::TARGET_SAMPLE_RATE,
+                        bars,
+                    ))
+                } else {
+                    mixer::decode_audio_file(&resolved_for_thread)
+                        .ok()
+                        .map(|decoded| {
+                            let bars = waveform::desktop_bar_count(
+                                decoded.samples.len() / 2,
+                                crate::config::TARGET_SAMPLE_RATE,
+                            );
+                            waveform::compute_rgb_waveform(
+                                &decoded.samples,
+                                crate::config::TARGET_SAMPLE_RATE,
+                                bars,
+                            )
+                        })
+                };
+
+                if let Some(bins) = bins
+                    && !bins.is_empty()
+                    && let Ok(mut guard) = cache.write()
+                {
+                    guard.insert(resolved_for_thread.clone(), Arc::new(bins));
+                }
+                if let Ok(mut p) = pending.lock() {
+                    p.remove(&resolved_for_thread);
+                }
+                on_ready();
+            });
+
+        if spawned.is_err()
+            && let Ok(mut p) = self.rgb_waveform_pending.lock()
+        {
+            p.remove(&resolved);
+        }
+    }
+
+    /// Computes compact Base64-packed 3-band RGB waveform data for remote DJ clients,
+    /// reusing and populating the shared high-resolution desktop RGB cache.
+    pub fn dj_rgb_waveform(
         &self,
         sound_id: &str,
         audio_path: Option<&Path>,
-        num_bars: usize,
-    ) -> Option<Vec<f32>> {
-        let round_peaks = |samples: &[f32]| -> Vec<f32> {
-            mixer::compute_waveform_peaks(samples, num_bars)
-                .into_iter()
-                .map(|v| (v * 1000.0).round() / 1000.0)
-                .collect()
+    ) -> Option<waveform::CompactRgbWaveform> {
+        let resolved = audio_path.map(AppConfig::resolve_asset_path);
+        let full_bins = if let Some(ref res_path) = resolved
+            && let Some(cached) = self
+                .rgb_waveform_cache
+                .read()
+                .ok()
+                .and_then(|guard| guard.get(res_path).cloned())
+        {
+            cached
+        } else {
+            let computed = if let Some(samples) = self.cached_decoded_samples(sound_id) {
+                let bars = waveform::desktop_bar_count(
+                    samples.len() / 2,
+                    crate::config::TARGET_SAMPLE_RATE,
+                );
+                waveform::compute_rgb_waveform(
+                    &samples,
+                    crate::config::TARGET_SAMPLE_RATE,
+                    bars,
+                )
+            } else {
+                let res_path = resolved.as_deref()?;
+                let decoded = mixer::decode_audio_file(res_path).ok()?;
+                let bars = waveform::desktop_bar_count(
+                    decoded.samples.len() / 2,
+                    crate::config::TARGET_SAMPLE_RATE,
+                );
+                waveform::compute_rgb_waveform(
+                    &decoded.samples,
+                    crate::config::TARGET_SAMPLE_RATE,
+                    bars,
+                )
+            };
+            if computed.is_empty() {
+                return None;
+            }
+            let arc_bins = Arc::new(computed);
+            if let Some(res_path) = resolved
+                && let Ok(mut guard) = self.rgb_waveform_cache.write()
+            {
+                guard.insert(res_path, Arc::clone(&arc_bins));
+            }
+            arc_bins
         };
 
-        if let Some(samples) = self.cached_decoded_samples(sound_id) {
-            return Some(round_peaks(&samples));
-        }
-        let path = audio_path?;
-        let resolved = AppConfig::resolve_asset_path(path);
-        let decoded = mixer::decode_audio_file(&resolved).ok()?;
-        Some(round_peaks(&decoded.samples))
+        let target_bars = (full_bins.len() * 3 / 4)
+            .clamp(waveform::DJ_REMOTE_MIN_BARS, waveform::DJ_REMOTE_MAX_BARS)
+            .min(full_bins.len());
+        let resampled = waveform::resample_rgb_waveform(&full_bins, target_bars);
+        Some(waveform::CompactRgbWaveform::from_bins(&resampled))
     }
 }
 

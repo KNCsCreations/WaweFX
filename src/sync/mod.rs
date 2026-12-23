@@ -22,9 +22,10 @@ use tokio::sync::broadcast;
 
 use crate::audio::bpm::{self, TapTempo};
 use crate::audio::dsp::{EQ_MAX_DB, EQ_MIN_DB};
+use crate::audio::waveform::CompactRgbWaveform;
 use crate::audio::{
     AudioEngine, DECK_MAX_GAIN, DECK_MIN_GAIN, DECK_NUDGE_DOWN_MULTIPLIER,
-    DECK_NUDGE_UP_MULTIPLIER, DJ_REMOTE_WAVEFORM_BARS, DeckId, EqBand,
+    DECK_NUDGE_UP_MULTIPLIER, DeckId, EqBand,
 };
 use crate::config::{
     AppConfig, AppMode, MAX_PLAYBACK_SPEED, MIN_PLAYBACK_SPEED, SoundItem, ThemeConfig,
@@ -206,12 +207,14 @@ pub struct DjStatePayload {
     pub crossfader: f32,
 }
 
-/// Downsampled waveform peak envelope pushed once when a track loads into Deck A or B.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+/// Compact Base64-packed RGB waveform pushed once when a track loads into Deck A or B.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DjWaveformPayload {
     pub deck: String,
     pub track_id: String,
-    pub peaks: Vec<f32>,
+    pub bins: usize,
+    /// Base64-encoded interleaved bytes `[peak, low, mid, high]` per bin (4 * bins bytes raw).
+    pub data: String,
 }
 
 /// WebSocket event envelope pushed from PC -> Mobile companion.
@@ -407,7 +410,7 @@ struct SyncShared {
     remote_dj_active: AtomicBool,
     allow_overlap: AtomicBool,
     thumb_cache: RwLock<HashMap<String, CachedThumbBytes>>,
-    dj_waveform_cache: RwLock<HashMap<String, Vec<f32>>>,
+    dj_waveform_cache: RwLock<HashMap<String, CompactRgbWaveform>>,
     last_sent_deck_tracks: Mutex<[Option<String>; 2]>,
     last_dj_state: Mutex<Option<DjStatePayload>>,
     tap_tempos: Mutex<[TapTempo; 2]>,
@@ -623,26 +626,24 @@ impl SyncShared {
         }
     }
 
-    fn waveform_for_track(&self, sound_id: &str) -> Option<Vec<f32>> {
+    fn waveform_for_track(&self, sound_id: &str) -> Option<CompactRgbWaveform> {
         if let Ok(cache) = self.dj_waveform_cache.read()
-            && let Some(peaks) = cache.get(sound_id)
+            && let Some(wf) = cache.get(sound_id)
         {
-            return Some(peaks.clone());
+            return Some(wf.clone());
         }
         let audio_path = self
             .sounds
             .read()
             .ok()
             .and_then(|list| list.iter().find(|s| s.id == sound_id).map(|s| s.audio_path.clone()));
-        let peaks = self.audio.dj_waveform_peaks(
-            sound_id,
-            audio_path.as_deref(),
-            DJ_REMOTE_WAVEFORM_BARS,
-        )?;
+        let wf = self
+            .audio
+            .dj_rgb_waveform(sound_id, audio_path.as_deref())?;
         if let Ok(mut cache) = self.dj_waveform_cache.write() {
-            cache.insert(sound_id.to_string(), peaks.clone());
+            cache.insert(sound_id.to_string(), wf.clone());
         }
-        Some(peaks)
+        Some(wf)
     }
 
     fn sync_and_broadcast_deck_waveform(&self, deck: DeckId, force: bool) -> Option<String> {
@@ -659,12 +660,13 @@ impl SyncShared {
         };
         if changed
             && let Some(ref tid) = track_id
-            && let Some(peaks) = self.waveform_for_track(tid)
+            && let Some(wf) = self.waveform_for_track(tid)
         {
             let payload = DjWaveformPayload {
                 deck: if deck == DeckId::A { "A" } else { "B" }.to_string(),
                 track_id: tid.clone(),
-                peaks,
+                bins: wf.bins,
+                data: wf.data,
             };
             if let Ok(json) = serde_json::to_string(&SyncEvent::DjWaveform(payload)) {
                 let _ = self.broadcast_tx.send(json);
@@ -1037,7 +1039,8 @@ fn build_router(shared: Arc<SyncShared>) -> Router {
 #[derive(Serialize)]
 struct DjWaveformResponse {
     track_id: String,
-    peaks: Vec<f32>,
+    bins: usize,
+    data: String,
 }
 
 async fn serve_dj_waveform(
@@ -1048,7 +1051,11 @@ async fn serve_dj_waveform(
     let id_for_task = id.clone();
     let res = tokio::task::spawn_blocking(move || shared_for_task.waveform_for_track(&id_for_task)).await;
     match res {
-        Ok(Some(peaks)) => match serde_json::to_string(&DjWaveformResponse { track_id: id, peaks }) {
+        Ok(Some(wf)) => match serde_json::to_string(&DjWaveformResponse {
+            track_id: id,
+            bins: wf.bins,
+            data: wf.data,
+        }) {
             Ok(json) => (
                 StatusCode::OK,
                 [(header::CONTENT_TYPE, "application/json")],
@@ -1295,12 +1302,13 @@ async fn handle_ws_client(mut socket: WebSocket, shared: Arc<SyncShared>) {
 
     for deck in [DeckId::A, DeckId::B] {
         if let Some(track_id) = shared.audio.deck_snapshot(deck).sound_id
-            && let Some(peaks) = shared.waveform_for_track(&track_id)
+            && let Some(wf) = shared.waveform_for_track(&track_id)
         {
             let wf_ev = SyncEvent::DjWaveform(DjWaveformPayload {
                 deck: if deck == DeckId::A { "A" } else { "B" }.to_string(),
                 track_id,
-                peaks,
+                bins: wf.bins,
+                data: wf.data,
             });
             if let Ok(wf_json) = serde_json::to_string(&wf_ev)
                 && socket
@@ -1529,7 +1537,38 @@ fn handle_ws_command_with_holds(
                         force: false,
                     });
                 }
-                shared.sync_and_broadcast_deck_waveform(deck_id, true);
+                let cached_wf = shared
+                    .dj_waveform_cache
+                    .read()
+                    .ok()
+                    .is_some_and(|c| c.contains_key(&sound.id));
+                if cached_wf {
+                    shared.sync_and_broadcast_deck_waveform(deck_id, true);
+                } else {
+                    if let Ok(mut guard) = shared.last_sent_deck_tracks.lock() {
+                        guard[deck_id.index()] = Some(sound.id.clone());
+                    }
+                    let bg_shared = Arc::clone(shared);
+                    let tid = sound.id.clone();
+                    let _ = thread::Builder::new()
+                        .name("wawefx-remote-wf".to_string())
+                        .spawn(move || {
+                            if let Some(wf) = bg_shared.waveform_for_track(&tid)
+                                && bg_shared.audio.deck_snapshot(deck_id).sound_id.as_deref()
+                                    == Some(tid.as_str())
+                            {
+                                let payload = DjWaveformPayload {
+                                    deck: if deck_id == DeckId::A { "A" } else { "B" }.to_string(),
+                                    track_id: tid,
+                                    bins: wf.bins,
+                                    data: wf.data,
+                                };
+                                if let Ok(json) = serde_json::to_string(&SyncEvent::DjWaveform(payload)) {
+                                    let _ = bg_shared.broadcast_tx.send(json);
+                                }
+                            }
+                        });
+                }
                 shared.broadcast_dj_state();
                 shared.request_desktop_repaint();
             }
@@ -2030,14 +2069,26 @@ mod tests {
         assert!(state_json.contains(r#""deck_b""#));
         assert!(state_json.contains(r#""crossfader":0.0"#));
 
+        let sample_raw = [200u8, 255, 120, 40, 180, 30, 90, 240];
+        let wf_compact = CompactRgbWaveform {
+            bins: 2,
+            data: crate::audio::waveform::encode_base64(&sample_raw),
+        };
         let wf_ev = SyncEvent::DjWaveform(DjWaveformPayload {
             deck: "A".to_string(),
             track_id: "track-1".to_string(),
-            peaks: vec![0.123; DJ_REMOTE_WAVEFORM_BARS],
+            bins: wf_compact.bins,
+            data: wf_compact.data.clone(),
         });
         let wf_json = serde_json::to_string(&wf_ev).unwrap();
         assert!(wf_json.contains(r#""type":"DjWaveform""#));
         assert!(wf_json.contains(r#""track_id":"track-1""#));
+        assert!(wf_json.contains(r#""bins":2"#));
+        assert!(wf_json.contains(r#""data":"#));
+        assert_eq!(
+            crate::audio::waveform::decode_base64(&wf_compact.data).as_deref(),
+            Some(sample_raw.as_slice())
+        );
     }
 
     #[test]
