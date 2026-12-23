@@ -1944,7 +1944,7 @@
       ev.stopPropagation();
       const dur = getDeckDur();
       if (deckZoom[deck] === null) return;
-      const next = deckZoom[deck] * 1.35;
+      const next = deckZoom[deck] * 1.5;
       deckZoom[deck] = (dur > 0 && (next >= dur * 0.95 || dur <= WF_MIN_ZOOM_SECS + 0.2)) ? null : Math.max(WF_MIN_ZOOM_SECS, next);
       drawDeckWaveform(deck);
     });
@@ -1965,7 +1965,7 @@
       if (deckZoom[deck] === null) {
         deckZoom[deck] = Math.min(24, Math.max(WF_MIN_ZOOM_SECS, (dur || 24) * 0.45));
       } else {
-        deckZoom[deck] = Math.max(WF_MIN_ZOOM_SECS, deckZoom[deck] / 1.35);
+        deckZoom[deck] = Math.max(WF_MIN_ZOOM_SECS, deckZoom[deck] / 1.5);
       }
       drawDeckWaveform(deck);
     });
@@ -2029,7 +2029,7 @@
       if (dur <= WF_MIN_ZOOM_SECS + 0.2) return;
       ev.preventDefault();
       const cur = effectiveWin(dur) ?? dur;
-      const factor = ev.deltaY < 0 ? 0.85 : 1.18;
+      const factor = Math.min(2.5, Math.max(0.4, Math.exp(ev.deltaY * 0.0045)));
       const next = cur * factor;
       deckZoom[deck] = next >= dur * 0.98 ? null : Math.max(WF_MIN_ZOOM_SECS, Math.min(dur, next));
       drawDeckWaveform(deck);

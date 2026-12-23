@@ -1027,7 +1027,19 @@ fn render_waveform_scrubber(
         .ctx()
         .data_mut(|d| *d.get_temp_mut_or(zoom_id, WaveformZoom::Seconds(WF_DEFAULT_ZOOM_SECS)));
 
-    // Register compact zoom overlay pill buttons BEFORE interacting with zoom_rect.
+    // Register waveform areas FIRST so the zoom overlay pill buttons win egui hit-testing on top.
+    let overview_resp = ui.interact(
+        overview_rect,
+        ui.id().with(("dj_wf_overview", deck.index())),
+        Sense::click_and_drag(),
+    );
+    let zoom_resp = ui.interact(
+        zoom_rect,
+        ui.id().with(("dj_waveform", deck.index())),
+        Sense::click_and_drag(),
+    );
+
+    // Register compact zoom overlay pill buttons AFTER zoom_rect so they receive hover/clicks.
     let pill_w = 86.0;
     let pill_h = 18.0;
     let pill_rect = Rect::from_min_size(
@@ -1063,13 +1075,14 @@ fn render_waveform_scrubber(
         || z_plus_resp.clicked()
         || z_minus_resp.hovered()
         || z_label_resp.hovered()
-        || z_plus_resp.hovered();
+        || z_plus_resp.hovered()
+        || ui.rect_contains_pointer(pill_rect);
 
     if z_minus_resp.clicked() {
         zoom = match zoom {
             WaveformZoom::Fit => WaveformZoom::Fit,
             WaveformZoom::Seconds(secs) => {
-                let next = secs * 1.35;
+                let next = secs * 1.5;
                 if next >= dur * 0.95 || dur <= WF_MIN_ZOOM_SECS + 0.2 {
                     WaveformZoom::Fit
                 } else {
@@ -1077,6 +1090,7 @@ fn render_waveform_scrubber(
                 }
             }
         };
+        ui.ctx().request_repaint();
     } else if z_label_resp.clicked() {
         zoom = match zoom {
             WaveformZoom::Fit => {
@@ -1088,6 +1102,7 @@ fn render_waveform_scrubber(
             }
             WaveformZoom::Seconds(_) => WaveformZoom::Fit,
         };
+        ui.ctx().request_repaint();
     } else if z_plus_resp.clicked() {
         zoom = match zoom {
             WaveformZoom::Fit => {
@@ -1098,37 +1113,27 @@ fn render_waveform_scrubber(
                 }
             }
             WaveformZoom::Seconds(secs) => {
-                WaveformZoom::Seconds((secs / 1.35).clamp(WF_MIN_ZOOM_SECS, dur))
+                WaveformZoom::Seconds((secs / 1.5).clamp(WF_MIN_ZOOM_SECS, dur))
             }
         };
+        ui.ctx().request_repaint();
     }
-
-    let overview_resp = ui.interact(
-        overview_rect,
-        ui.id().with(("dj_wf_overview", deck.index())),
-        Sense::click_and_drag(),
-    );
-    let zoom_resp = ui.interact(
-        zoom_rect,
-        ui.id().with(("dj_waveform", deck.index())),
-        Sense::click_and_drag(),
-    );
 
     // Smooth mouse wheel / trackpad zoom when hovering zoomed waveform.
     let pointer_in_zoom = ui.rect_contains_pointer(zoom_rect);
     if pointer_in_zoom {
         let (pinch, scroll_y) = ui.input(|i| {
-            let sy = if i.smooth_scroll_delta.y.abs() > 0.01 {
-                i.smooth_scroll_delta.y
-            } else {
+            let sy = if i.raw_scroll_delta.y.abs() > 0.01 {
                 i.raw_scroll_delta.y
+            } else {
+                i.smooth_scroll_delta.y
             };
             (i.zoom_delta(), sy)
         });
         let scale_factor = if (pinch - 1.0).abs() > 0.01 {
-            Some(1.0 / pinch)
-        } else if scroll_y.abs() > 0.5 {
-            Some(if scroll_y > 0.0 { 0.85 } else { 1.18 })
+            Some((1.0 / pinch.powf(1.5)).clamp(0.35, 2.85))
+        } else if scroll_y.abs() > 0.1 {
+            Some((-scroll_y * 0.0085).exp().clamp(0.35, 2.85))
         } else {
             None
         };
