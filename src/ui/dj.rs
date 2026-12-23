@@ -620,6 +620,63 @@ enum WaveformZoom {
     Seconds(f32),
 }
 
+fn clamp_zoom_window(secs: f32, dur: f32) -> Option<f32> {
+    if !secs.is_finite() || !dur.is_finite() || dur <= WF_MIN_ZOOM_SECS + 0.2 {
+        return None;
+    }
+    let clamped = secs.clamp(WF_MIN_ZOOM_SECS, dur);
+    if clamped >= dur * 0.98 {
+        None
+    } else {
+        Some(clamped)
+    }
+}
+
+fn zoom_out_step(zoom: WaveformZoom, dur: f32) -> WaveformZoom {
+    match zoom {
+        WaveformZoom::Fit => WaveformZoom::Fit,
+        WaveformZoom::Seconds(secs) => match clamp_zoom_window(secs * 1.5, dur) {
+            Some(next) if next < dur * 0.95 => WaveformZoom::Seconds(next),
+            _ => WaveformZoom::Fit,
+        },
+    }
+}
+
+fn zoom_toggle_fit(zoom: WaveformZoom, dur: f32) -> WaveformZoom {
+    match zoom {
+        WaveformZoom::Fit => match clamp_zoom_window(WF_DEFAULT_ZOOM_SECS, dur) {
+            Some(win) => WaveformZoom::Seconds(win),
+            None => WaveformZoom::Fit,
+        },
+        WaveformZoom::Seconds(_) => WaveformZoom::Fit,
+    }
+}
+
+fn zoom_in_step(zoom: WaveformZoom, dur: f32) -> WaveformZoom {
+    let target = match zoom {
+        WaveformZoom::Fit => (dur * 0.45).min(24.0),
+        WaveformZoom::Seconds(secs) => secs / 1.5,
+    };
+    match clamp_zoom_window(target, dur) {
+        Some(win) => WaveformZoom::Seconds(win),
+        None => WaveformZoom::Fit,
+    }
+}
+
+fn zoom_scale(zoom: WaveformZoom, factor: f32, dur: f32) -> WaveformZoom {
+    if !factor.is_finite() || !dur.is_finite() || dur <= WF_MIN_ZOOM_SECS + 0.2 {
+        return WaveformZoom::Fit;
+    }
+    let cur = match zoom {
+        WaveformZoom::Fit => dur,
+        WaveformZoom::Seconds(s) => clamp_zoom_window(s, dur).unwrap_or(dur),
+    };
+    match clamp_zoom_window(cur * factor, dur) {
+        Some(win) => WaveformZoom::Seconds(win),
+        None => WaveformZoom::Fit,
+    }
+}
+
 fn format_zoom_label(zoom: WaveformZoom, dur: f32) -> String {
     match zoom {
         WaveformZoom::Fit => "Fit".to_string(),
@@ -960,7 +1017,7 @@ fn render_waveform_scrubber(
     text_col: Color32,
     drop_hover: bool,
 ) {
-    let has_track = snap.sound_id.is_some() && snap.duration_secs > 0.0;
+    let has_track = snap.sound_id.is_some() && snap.duration_secs.is_finite() && snap.duration_secs > 0.0;
 
     let wf_bg = Color32::from_rgba_unmultiplied(
         (surface.r() as u16 * 3 / 4) as u8,
@@ -1079,43 +1136,13 @@ fn render_waveform_scrubber(
         || ui.rect_contains_pointer(pill_rect);
 
     if z_minus_resp.clicked() {
-        zoom = match zoom {
-            WaveformZoom::Fit => WaveformZoom::Fit,
-            WaveformZoom::Seconds(secs) => {
-                let next = secs * 1.5;
-                if next >= dur * 0.95 || dur <= WF_MIN_ZOOM_SECS + 0.2 {
-                    WaveformZoom::Fit
-                } else {
-                    WaveformZoom::Seconds(next.clamp(WF_MIN_ZOOM_SECS, dur))
-                }
-            }
-        };
+        zoom = zoom_out_step(zoom, dur);
         ui.ctx().request_repaint();
     } else if z_label_resp.clicked() {
-        zoom = match zoom {
-            WaveformZoom::Fit => {
-                if dur <= WF_MIN_ZOOM_SECS + 0.2 {
-                    WaveformZoom::Fit
-                } else {
-                    WaveformZoom::Seconds(WF_DEFAULT_ZOOM_SECS.min(dur))
-                }
-            }
-            WaveformZoom::Seconds(_) => WaveformZoom::Fit,
-        };
+        zoom = zoom_toggle_fit(zoom, dur);
         ui.ctx().request_repaint();
     } else if z_plus_resp.clicked() {
-        zoom = match zoom {
-            WaveformZoom::Fit => {
-                if dur <= WF_MIN_ZOOM_SECS + 0.2 {
-                    WaveformZoom::Fit
-                } else {
-                    WaveformZoom::Seconds((dur * 0.45).clamp(WF_MIN_ZOOM_SECS, 24.0))
-                }
-            }
-            WaveformZoom::Seconds(secs) => {
-                WaveformZoom::Seconds((secs / 1.5).clamp(WF_MIN_ZOOM_SECS, dur))
-            }
-        };
+        zoom = zoom_in_step(zoom, dur);
         ui.ctx().request_repaint();
     }
 
@@ -1138,16 +1165,7 @@ fn render_waveform_scrubber(
             None
         };
         if let Some(factor) = scale_factor && dur > WF_MIN_ZOOM_SECS + 0.2 {
-            let cur = match zoom {
-                WaveformZoom::Fit => dur,
-                WaveformZoom::Seconds(s) => s.clamp(WF_MIN_ZOOM_SECS, dur),
-            };
-            let next = cur * factor;
-            zoom = if next >= dur * 0.98 {
-                WaveformZoom::Fit
-            } else {
-                WaveformZoom::Seconds(next.clamp(WF_MIN_ZOOM_SECS, dur))
-            };
+            zoom = zoom_scale(zoom, factor, dur);
             ui.ctx().request_repaint();
         }
     }
@@ -1155,14 +1173,7 @@ fn render_waveform_scrubber(
     // Normalize effective zoom state (treat as Fit when track is very short or window covers track).
     let effective_window_secs = match zoom {
         WaveformZoom::Fit => None,
-        WaveformZoom::Seconds(secs) => {
-            let clamped = secs.clamp(WF_MIN_ZOOM_SECS, dur);
-            if dur <= WF_MIN_ZOOM_SECS + 0.2 || clamped >= dur * 0.98 {
-                None
-            } else {
-                Some(clamped)
-            }
-        }
+        WaveformZoom::Seconds(secs) => clamp_zoom_window(secs, dur),
     };
     let is_fit = effective_window_secs.is_none();
     ui.ctx().data_mut(|d| d.insert_temp(zoom_id, zoom));
@@ -1274,8 +1285,9 @@ fn render_waveform_scrubber(
 
     // Overview Cue & Hot Cue ticks.
     let cue_col = Color32::from_rgb(251, 191, 36);
-    let ov_cue_x = (overview_rect.min.x + cue_frac * overview_rect.width())
-        .clamp(overview_rect.min.x + 1.0, overview_rect.max.x - 1.0);
+    let ov_min_x = overview_rect.min.x + 1.0;
+    let ov_max_x = (overview_rect.max.x - 1.0).max(ov_min_x);
+    let ov_cue_x = (overview_rect.min.x + cue_frac * overview_rect.width()).clamp(ov_min_x, ov_max_x);
     ov_p.line_segment(
         [
             Pos2::new(ov_cue_x, overview_rect.min.y + 1.0),
@@ -1286,7 +1298,7 @@ fn render_waveform_scrubber(
     for (slot_idx, cue_opt) in hot_cues.iter().enumerate() {
         if let Some(t) = cue_opt {
             let hx = (overview_rect.min.x + (*t / dur).clamp(0.0, 1.0) * overview_rect.width())
-                .clamp(overview_rect.min.x + 1.0, overview_rect.max.x - 1.0);
+                .clamp(ov_min_x, ov_max_x);
             ov_p.line_segment(
                 [
                     Pos2::new(hx, overview_rect.min.y + 1.0),
@@ -1296,8 +1308,7 @@ fn render_waveform_scrubber(
             );
         }
     }
-    let ov_play_x = (overview_rect.min.x + play_frac * overview_rect.width())
-        .clamp(overview_rect.min.x + 1.0, overview_rect.max.x - 1.0);
+    let ov_play_x = (overview_rect.min.x + play_frac * overview_rect.width()).clamp(ov_min_x, ov_max_x);
     ov_p.line_segment(
         [
             Pos2::new(ov_play_x, overview_rect.min.y),
@@ -1481,7 +1492,9 @@ fn render_waveform_scrubber(
     }
 
     // Clean crisp playhead (centered when zoomed) without harsh thick white glow.
-    let clamped_play_x = play_x.clamp(zoom_rect.min.x + 1.5, zoom_rect.max.x - 1.5);
+    let zp_min_x = zoom_rect.min.x + 1.5;
+    let zp_max_x = (zoom_rect.max.x - 1.5).max(zp_min_x);
+    let clamped_play_x = play_x.clamp(zp_min_x, zp_max_x);
     let playhead_col = Color32::from_rgba_unmultiplied(245, 248, 255, 235);
     zp.line_segment(
         [
@@ -3563,4 +3576,34 @@ fn brighten_color(color: Color32, amount: u8) -> Color32 {
         color.g().saturating_add(amount),
         color.b().saturating_add(amount),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zoom_helpers_never_panic_on_short_or_invalid_clips() {
+        for dur in [0.0, 0.05, 1.2, 2.99, 3.0, 3.1, 3.2, f32::NAN, f32::INFINITY] {
+            let z = WaveformZoom::Seconds(WF_DEFAULT_ZOOM_SECS);
+            assert_eq!(clamp_zoom_window(WF_DEFAULT_ZOOM_SECS, dur), None);
+            assert_eq!(clamp_zoom_window(WF_MIN_ZOOM_SECS, dur), None);
+            assert_eq!(zoom_out_step(z, dur), WaveformZoom::Fit);
+            assert_eq!(zoom_in_step(z, dur), WaveformZoom::Fit);
+            assert_eq!(zoom_in_step(WaveformZoom::Fit, dur), WaveformZoom::Fit);
+            assert_eq!(zoom_toggle_fit(WaveformZoom::Fit, dur), WaveformZoom::Fit);
+            assert_eq!(zoom_scale(z, 0.5, dur), WaveformZoom::Fit);
+            assert_eq!(zoom_scale(z, 2.0, dur), WaveformZoom::Fit);
+            assert_eq!(zoom_scale(z, f32::NAN, dur), WaveformZoom::Fit);
+        }
+
+        // Normal tracks still zoom smoothly.
+        assert_eq!(clamp_zoom_window(8.0, 180.0), Some(8.0));
+        assert_eq!(zoom_in_step(WaveformZoom::Seconds(9.0), 180.0), WaveformZoom::Seconds(6.0));
+        assert_eq!(zoom_out_step(WaveformZoom::Seconds(6.0), 180.0), WaveformZoom::Seconds(9.0));
+        assert_eq!(zoom_toggle_fit(WaveformZoom::Seconds(6.0), 180.0), WaveformZoom::Fit);
+        assert_eq!(zoom_toggle_fit(WaveformZoom::Fit, 180.0), WaveformZoom::Seconds(WF_DEFAULT_ZOOM_SECS));
+        assert_eq!(clamp_zoom_window(1.0, 8.0), Some(WF_MIN_ZOOM_SECS));
+        assert_eq!(clamp_zoom_window(7.9, 8.0), None);
+    }
 }

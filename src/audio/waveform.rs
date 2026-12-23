@@ -46,7 +46,7 @@ fn scaled_bar_count(
     }
     let duration_secs = total_frames as f64 / sample_rate as f64;
     let raw = (duration_secs * bins_per_sec as f64).round() as usize;
-    raw.clamp(min_bars, max_bars)
+    raw.clamp(min_bars, max_bars).min(total_frames)
 }
 
 const LOW_CROSSOVER_HZ: f32 = 200.0;
