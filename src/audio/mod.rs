@@ -6,6 +6,11 @@ pub mod timestretch;
 pub mod waveform;
 pub mod yt_downloader;
 
+pub use dsp::{
+    FX_ECHO_BEAT_DIVISIONS, FX_REVERB_MAX_DECAY, FX_REVERB_MIN_DECAY, FxEffectType, FxRoute,
+    FxUnitId, FxUnitParams,
+};
+
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
@@ -347,6 +352,16 @@ pub trait AudioBackend: Send + Sync {
     fn any_deck_playing(&self) -> bool {
         false
     }
+    fn fx_snapshot(&self, unit: FxUnitId) -> FxUnitParams {
+        FxUnitParams::default_for(unit)
+    }
+    fn fx_set_enabled(&self, _unit: FxUnitId, _enabled: bool) {}
+    fn fx_toggle_enabled(&self, _unit: FxUnitId) {}
+    fn fx_set_effect(&self, _unit: FxUnitId, _effect: FxEffectType) {}
+    fn fx_set_route(&self, _unit: FxUnitId, _route: FxRoute) {}
+    fn fx_set_wet(&self, _unit: FxUnitId, _wet: f32) {}
+    fn fx_set_decay(&self, _unit: FxUnitId, _decay: f32) {}
+    fn fx_set_echo_beats(&self, _unit: FxUnitId, _beats: f32) {}
 }
 
 /// High-level WaweFX audio controller coordinating decoded buffers and backend routing.
@@ -813,6 +828,38 @@ impl AudioEngine {
 
     pub fn any_deck_playing(&self) -> bool {
         self.backend.any_deck_playing()
+    }
+
+    pub fn fx_snapshot(&self, unit: FxUnitId) -> FxUnitParams {
+        self.backend.fx_snapshot(unit)
+    }
+
+    pub fn fx_set_enabled(&self, unit: FxUnitId, enabled: bool) {
+        self.backend.fx_set_enabled(unit, enabled);
+    }
+
+    pub fn fx_toggle_enabled(&self, unit: FxUnitId) {
+        self.backend.fx_toggle_enabled(unit);
+    }
+
+    pub fn fx_set_effect(&self, unit: FxUnitId, effect: FxEffectType) {
+        self.backend.fx_set_effect(unit, effect);
+    }
+
+    pub fn fx_set_route(&self, unit: FxUnitId, route: FxRoute) {
+        self.backend.fx_set_route(unit, route);
+    }
+
+    pub fn fx_set_wet(&self, unit: FxUnitId, wet: f32) {
+        self.backend.fx_set_wet(unit, wet);
+    }
+
+    pub fn fx_set_decay(&self, unit: FxUnitId, decay: f32) {
+        self.backend.fx_set_decay(unit, decay);
+    }
+
+    pub fn fx_set_echo_beats(&self, unit: FxUnitId, beats: f32) {
+        self.backend.fx_set_echo_beats(unit, beats);
     }
 
     /// Arms or cancels the shared 3-second Delayed Play countdown for `deck`.

@@ -10,6 +10,132 @@ pub const ECHO_MAX_SECS: f32 = 2.5;
 pub const ECHO_FEEDBACK: f32 = 0.55;
 pub const ECHO_DEFAULT_SECS: f32 = 0.42;
 
+/// Selectable BPM-synced beat divisions for FX Unit Echo mode.
+pub const FX_ECHO_BEAT_DIVISIONS: [f32; 4] = [0.25, 0.5, 0.75, 1.0];
+/// Allowed Reverb decay range (mapped safely below self-oscillation).
+pub const FX_REVERB_MIN_DECAY: f32 = 0.10;
+pub const FX_REVERB_MAX_DECAY: f32 = 0.95;
+
+/// Identifies one of the two assignable stereo FX Units (`FX 1` or `FX 2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FxUnitId {
+    Fx1 = 0,
+    Fx2 = 1,
+}
+
+impl FxUnitId {
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            FxUnitId::Fx1 => "FX 1",
+            FxUnitId::Fx2 => "FX 2",
+        }
+    }
+}
+
+/// Selectable DSP algorithm for a stereo FX Unit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FxEffectType {
+    Reverb = 0,
+    Echo = 1,
+}
+
+impl FxEffectType {
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => FxEffectType::Echo,
+            _ => FxEffectType::Reverb,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            FxEffectType::Reverb => "REVERB",
+            FxEffectType::Echo => "ECHO",
+        }
+    }
+}
+
+/// Post-fader routing destination for a stereo FX Unit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FxRoute {
+    DeckA = 0,
+    DeckB = 1,
+    Master = 2,
+}
+
+impl FxRoute {
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => FxRoute::DeckB,
+            2 => FxRoute::Master,
+            _ => FxRoute::DeckA,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            FxRoute::DeckA => "A",
+            FxRoute::DeckB => "B",
+            FxRoute::Master => "MST",
+        }
+    }
+}
+
+/// Snaps a beat division value to the nearest supported FX Echo division (`1/4`, `1/2`, `3/4`, `1/1`).
+pub fn snap_echo_beats(beats: f32) -> f32 {
+    if !beats.is_finite() {
+        return 0.5;
+    }
+    let mut best = FX_ECHO_BEAT_DIVISIONS[0];
+    let mut best_dist = (beats - best).abs();
+    for &div in &FX_ECHO_BEAT_DIVISIONS[1..] {
+        let d = (beats - div).abs();
+        if d < best_dist {
+            best = div;
+            best_dist = d;
+        }
+    }
+    best
+}
+
+/// Snapshot of one stereo FX Unit's parameters copied atomically per audio buffer.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FxUnitParams {
+    pub enabled: bool,
+    pub effect: FxEffectType,
+    pub route: FxRoute,
+    pub wet: f32,
+    pub decay: f32,
+    pub echo_beats: f32,
+}
+
+impl FxUnitParams {
+    pub const fn default_for(unit: FxUnitId) -> Self {
+        match unit {
+            FxUnitId::Fx1 => Self {
+                enabled: false,
+                effect: FxEffectType::Reverb,
+                route: FxRoute::DeckA,
+                wet: 0.35,
+                decay: 0.65,
+                echo_beats: 0.5,
+            },
+            FxUnitId::Fx2 => Self {
+                enabled: false,
+                effect: FxEffectType::Echo,
+                route: FxRoute::DeckB,
+                wet: 0.35,
+                decay: 0.55,
+                echo_beats: 0.5,
+            },
+        }
+    }
+}
+
 const EQ_LOW_FREQ_HZ: f64 = 200.0;
 const EQ_MID_FREQ_HZ: f64 = 1_000.0;
 const EQ_MID_Q: f64 = 0.85;
@@ -598,11 +724,376 @@ impl DeckDspChain {
     }
 }
 
+/// Single pre-allocated comb filter with 1-pole low-pass damping for Schroeder/Freeverb reverb.
+struct CombFilter {
+    buffer: Box<[f32]>,
+    idx: usize,
+    filter_store: f32,
+}
+
+impl CombFilter {
+    fn new(len: usize) -> Self {
+        Self {
+            buffer: vec![0.0f32; len.max(16)].into_boxed_slice(),
+            idx: 0,
+            filter_store: 0.0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.buffer.fill(0.0);
+        self.idx = 0;
+        self.filter_store = 0.0;
+    }
+
+    #[inline]
+    fn process(&mut self, input: f32, feedback: f32, damp: f32) -> f32 {
+        let out = self.buffer[self.idx];
+        self.filter_store = out * (1.0 - damp) + self.filter_store * damp;
+        if self.filter_store.abs() < 1e-15 {
+            self.filter_store = 0.0;
+        }
+        let next = (input + self.filter_store * feedback).clamp(-4.0, 4.0);
+        self.buffer[self.idx] = if next.abs() < 1e-15 { 0.0 } else { next };
+        self.idx += 1;
+        if self.idx >= self.buffer.len() {
+            self.idx = 0;
+        }
+        out
+    }
+}
+
+/// Single pre-allocated allpass diffuser for Schroeder/Freeverb reverb.
+struct AllpassFilter {
+    buffer: Box<[f32]>,
+    idx: usize,
+}
+
+impl AllpassFilter {
+    fn new(len: usize) -> Self {
+        Self {
+            buffer: vec![0.0f32; len.max(8)].into_boxed_slice(),
+            idx: 0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.buffer.fill(0.0);
+        self.idx = 0;
+    }
+
+    #[inline]
+    fn process(&mut self, input: f32) -> f32 {
+        const ALLPASS_FEEDBACK: f32 = 0.5;
+        let buf_out = self.buffer[self.idx];
+        let out = -input + buf_out;
+        let next = (input + buf_out * ALLPASS_FEEDBACK).clamp(-4.0, 4.0);
+        self.buffer[self.idx] = if next.abs() < 1e-15 { 0.0 } else { next };
+        self.idx += 1;
+        if self.idx >= self.buffer.len() {
+            self.idx = 0;
+        }
+        out
+    }
+}
+
+/// Pre-allocated pure-Rust Freeverb/Schroeder stereo reverb (zero callback allocations).
+pub struct StereoReverb {
+    combs_l: [CombFilter; 4],
+    combs_r: [CombFilter; 4],
+    allpass_l: [AllpassFilter; 2],
+    allpass_r: [AllpassFilter; 2],
+}
+
+impl StereoReverb {
+    pub fn new(sample_rate: f64) -> Self {
+        let scale = sample_rate.max(8_000.0) / 44_100.0;
+        let scaled = |base: usize| ((base as f64 * scale).round() as usize).max(16);
+        const COMB_TUNINGS: [usize; 4] = [1116, 1188, 1277, 1356];
+        const ALLPASS_TUNINGS: [usize; 2] = [556, 441];
+        const STEREO_SPREAD: usize = 23;
+
+        Self {
+            combs_l: [
+                CombFilter::new(scaled(COMB_TUNINGS[0])),
+                CombFilter::new(scaled(COMB_TUNINGS[1])),
+                CombFilter::new(scaled(COMB_TUNINGS[2])),
+                CombFilter::new(scaled(COMB_TUNINGS[3])),
+            ],
+            combs_r: [
+                CombFilter::new(scaled(COMB_TUNINGS[0] + STEREO_SPREAD)),
+                CombFilter::new(scaled(COMB_TUNINGS[1] + STEREO_SPREAD)),
+                CombFilter::new(scaled(COMB_TUNINGS[2] + STEREO_SPREAD)),
+                CombFilter::new(scaled(COMB_TUNINGS[3] + STEREO_SPREAD)),
+            ],
+            allpass_l: [
+                AllpassFilter::new(scaled(ALLPASS_TUNINGS[0])),
+                AllpassFilter::new(scaled(ALLPASS_TUNINGS[1])),
+            ],
+            allpass_r: [
+                AllpassFilter::new(scaled(ALLPASS_TUNINGS[0] + STEREO_SPREAD)),
+                AllpassFilter::new(scaled(ALLPASS_TUNINGS[1] + STEREO_SPREAD)),
+            ],
+        }
+    }
+
+    pub fn reset(&mut self) {
+        for c in &mut self.combs_l {
+            c.reset();
+        }
+        for c in &mut self.combs_r {
+            c.reset();
+        }
+        for a in &mut self.allpass_l {
+            a.reset();
+        }
+        for a in &mut self.allpass_r {
+            a.reset();
+        }
+    }
+
+    /// Processes one stereo frame and returns the wet-only reverb signal.
+    #[inline]
+    pub fn process_sample(&mut self, in_l: f32, in_r: f32, decay: f32) -> (f32, f32) {
+        // Clamp feedback strictly below 0.92 (zero self-oscillation risk).
+        let clamped_decay = decay.clamp(FX_REVERB_MIN_DECAY, FX_REVERB_MAX_DECAY);
+        let feedback = 0.50 + clamped_decay * 0.44;
+        const DAMP: f32 = 0.25;
+        const INPUT_GAIN: f32 = 0.18;
+
+        let mono = 0.5 * (in_l + in_r);
+        let send_l = (0.75 * in_l + 0.25 * mono) * INPUT_GAIN;
+        let send_r = (0.75 * in_r + 0.25 * mono) * INPUT_GAIN;
+
+        let mut out_l = 0.0f32;
+        let mut out_r = 0.0f32;
+        for c in &mut self.combs_l {
+            out_l += c.process(send_l, feedback, DAMP);
+        }
+        for c in &mut self.combs_r {
+            out_r += c.process(send_r, feedback, DAMP);
+        }
+
+        for a in &mut self.allpass_l {
+            out_l = a.process(out_l);
+        }
+        for a in &mut self.allpass_r {
+            out_r = a.process(out_r);
+        }
+
+        (out_l.clamp(-2.0, 2.0), out_r.clamp(-2.0, 2.0))
+    }
+}
+
+/// Pre-allocated BPM-synced stereo echo delay line with high-cut repeat damping.
+pub struct StereoBeatEcho {
+    buffer: Box<[f32]>,
+    capacity_frames: usize,
+    write_idx: usize,
+    sample_rate: f64,
+    current_delay_frames: f64,
+    delay_initialized: bool,
+    damp_l: f32,
+    damp_r: f32,
+    damp_alpha: f32,
+}
+
+impl StereoBeatEcho {
+    pub fn new(sample_rate: f64) -> Self {
+        let sr = sample_rate.max(8_000.0);
+        let cap_frames = ((sr * ECHO_MAX_SECS as f64).ceil() as usize).max(1024);
+        let damp_rc = 1.0 / (2.0 * PI * 3_200.0);
+        let dt = 1.0 / sr;
+        let damp_alpha = (dt / (damp_rc + dt)) as f32;
+
+        Self {
+            buffer: vec![0.0f32; cap_frames * 2].into_boxed_slice(),
+            capacity_frames: cap_frames,
+            write_idx: 0,
+            sample_rate: sr,
+            current_delay_frames: (sr * 0.25).clamp(16.0, (cap_frames - 2) as f64),
+            delay_initialized: false,
+            damp_l: 0.0,
+            damp_r: 0.0,
+            damp_alpha,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.buffer.fill(0.0);
+        self.write_idx = 0;
+        self.delay_initialized = false;
+        self.damp_l = 0.0;
+        self.damp_r = 0.0;
+    }
+
+    /// Processes one stereo frame synced to `delay_secs`, returning the wet-only echo signal.
+    #[inline]
+    pub fn process_sample(&mut self, in_l: f32, in_r: f32, delay_secs: f32) -> (f32, f32) {
+        let min_frames = (self.sample_rate * 0.04).max(1.0);
+        let max_frames = (self.capacity_frames - 2) as f64;
+        let target_frames = (delay_secs as f64 * self.sample_rate).clamp(min_frames, max_frames);
+        if !self.delay_initialized {
+            self.current_delay_frames = target_frames;
+            self.delay_initialized = true;
+        } else {
+            // Smooth delay-time changes gently so switching beat divisions never pops.
+            let diff = target_frames - self.current_delay_frames;
+            let step = (diff * 0.004).clamp(-4.0, 4.0);
+            if diff.abs() < 0.5 {
+                self.current_delay_frames = target_frames;
+            } else {
+                self.current_delay_frames += step;
+            }
+        }
+
+        let read_pos = (self.write_idx as f64 - self.current_delay_frames)
+            .rem_euclid(self.capacity_frames as f64);
+        let i0 = read_pos.floor() as usize % self.capacity_frames;
+        let i1 = (i0 + 1) % self.capacity_frames;
+        let frac = (read_pos - read_pos.floor()) as f32;
+
+        let b0 = i0 * 2;
+        let b1 = i1 * 2;
+        let dl = self.buffer[b0] + frac * (self.buffer[b1] - self.buffer[b0]);
+        let dr = self.buffer[b0 + 1] + frac * (self.buffer[b1 + 1] - self.buffer[b0 + 1]);
+
+        self.damp_l += self.damp_alpha * (dl - self.damp_l);
+        self.damp_r += self.damp_alpha * (dr - self.damp_r);
+        if self.damp_l.abs() < 1e-15 {
+            self.damp_l = 0.0;
+        }
+        if self.damp_r.abs() < 1e-15 {
+            self.damp_r = 0.0;
+        }
+
+        let fb_l = (in_l + self.damp_l * ECHO_FEEDBACK).clamp(-2.0, 2.0);
+        let fb_r = (in_r + self.damp_r * ECHO_FEEDBACK).clamp(-2.0, 2.0);
+        let wbase = self.write_idx * 2;
+        self.buffer[wbase] = if fb_l.abs() < 1e-15 { 0.0 } else { fb_l };
+        self.buffer[wbase + 1] = if fb_r.abs() < 1e-15 { 0.0 } else { fb_r };
+        self.write_idx += 1;
+        if self.write_idx >= self.capacity_frames {
+            self.write_idx = 0;
+        }
+
+        (dl, dr)
+    }
+}
+
+/// Pre-allocated assignable stereo FX Unit (`FX 1` or `FX 2`) switching between Reverb and Echo.
+/// Smoothly ramps `ON`/`OFF` engage (~15 ms) and lets active tails ring out naturally when disabled.
+pub struct StereoFxUnit {
+    reverb: StereoReverb,
+    echo: StereoBeatEcho,
+    last_effect: FxEffectType,
+    engage_gain: f32,
+    engage_step: f32,
+    wet_smooth: f32,
+    wet_step: f32,
+    tail_peak: f32,
+    sample_rate: f64,
+}
+
+impl StereoFxUnit {
+    pub fn new(sample_rate: f64) -> Self {
+        let sr = sample_rate.max(8_000.0);
+        let engage_samples = (sr * 0.015).max(1.0) as f32;
+        let wet_samples = (sr * 0.010).max(1.0) as f32;
+        Self {
+            reverb: StereoReverb::new(sr),
+            echo: StereoBeatEcho::new(sr),
+            last_effect: FxEffectType::Reverb,
+            engage_gain: 0.0,
+            engage_step: 1.0 / engage_samples,
+            wet_smooth: 0.35,
+            wet_step: 1.0 / wet_samples,
+            tail_peak: 0.0,
+            sample_rate: sr,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.reverb.reset();
+        self.echo.reset();
+        self.engage_gain = 0.0;
+        self.tail_peak = 0.0;
+    }
+
+    #[inline]
+    pub fn sample_rate(&self) -> f64 {
+        self.sample_rate
+    }
+
+    /// Computes echo delay time (seconds) from effective BPM and beat division.
+    #[inline]
+    pub fn echo_delay_secs(bpm: f32, echo_beats: f32) -> f32 {
+        let safe_bpm = if bpm.is_finite() {
+            bpm.clamp(40.0, 240.0)
+        } else {
+            120.0
+        };
+        let beats = snap_echo_beats(echo_beats);
+        ((60.0 / safe_bpm) * beats).clamp(0.04, ECHO_MAX_SECS - 0.05)
+    }
+
+    /// Processes one stereo frame with zero heap allocations.
+    #[inline]
+    pub fn process(&mut self, in_l: f32, in_r: f32, params: &FxUnitParams, bpm: f32) -> (f32, f32) {
+        if params.effect != self.last_effect {
+            self.reverb.reset();
+            self.echo.reset();
+            self.tail_peak = 0.0;
+            self.last_effect = params.effect;
+        }
+
+        let target_wet = params.wet.clamp(0.0, 1.0);
+        if !params.enabled && self.engage_gain <= 1e-5 && self.tail_peak <= 1e-4 {
+            self.engage_gain = 0.0;
+            self.tail_peak = 0.0;
+            self.wet_smooth = target_wet;
+            return (in_l, in_r);
+        }
+
+        let target_engage = if params.enabled { 1.0f32 } else { 0.0f32 };
+        self.engage_gain += (target_engage - self.engage_gain)
+            .clamp(-self.engage_step, self.engage_step);
+        self.wet_smooth += (target_wet - self.wet_smooth).clamp(-self.wet_step, self.wet_step);
+
+        // Gate input send by engage ramp so toggling OFF smoothly stops feeding new audio
+        // while existing reverb/echo tail continues decaying naturally.
+        let send_l = in_l * self.engage_gain;
+        let send_r = in_r * self.engage_gain;
+
+        let (wet_l, wet_r) = match params.effect {
+            FxEffectType::Reverb => self.reverb.process_sample(send_l, send_r, params.decay),
+            FxEffectType::Echo => {
+                let delay_secs = Self::echo_delay_secs(bpm, params.echo_beats);
+                self.echo.process_sample(send_l, send_r, delay_secs)
+            }
+        };
+
+        let peak = wet_l.abs().max(wet_r.abs());
+        self.tail_peak = if peak >= self.tail_peak {
+            peak
+        } else {
+            self.tail_peak * 0.999 + peak * 0.001
+        };
+        if self.tail_peak < 1e-15 {
+            self.tail_peak = 0.0;
+        }
+
+        let w = self.wet_smooth;
+        let dry_scale = 1.0 - 0.35 * w * self.engage_gain;
+        (in_l * dry_scale + wet_l * w, in_r * dry_scale + wet_r * w)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::f32::consts::PI;
 
-    use super::{DeckDspChain, DeckDspParams};
+    use super::{DeckDspChain, DeckDspParams, FxEffectType, FxUnitId, FxUnitParams, StereoFxUnit};
 
     fn sine_rms(dsp: &mut DeckDspChain, freq_hz: f32, sr: f32, frames: usize) -> f32 {
         let mut sum_sq = 0.0f64;
@@ -712,5 +1203,105 @@ mod tests {
         }
         assert!(dsp.eq_low.bypass, "low EQ should settle back to flat bypass");
         assert_eq!(dsp.process_pre_fader(0.3125, -0.625), (0.3125, -0.625));
+    }
+
+    #[test]
+    fn stereo_reverb_rings_tail_and_stays_bounded_at_max_decay() {
+        let sr = 48_000.0;
+        let mut fx = StereoFxUnit::new(sr);
+        let mut params = FxUnitParams::default_for(FxUnitId::Fx1);
+        params.effect = FxEffectType::Reverb;
+        params.enabled = true;
+        params.wet = 0.7;
+        params.decay = 0.95;
+
+        // Prime engage ramp and feed an impulse burst.
+        let mut max_abs = 0.0f32;
+        for i in 0..2_000 {
+            let s = if (800..864).contains(&i) { 0.8 } else { 0.0 };
+            let (l, r) = fx.process(s, s, &params, 120.0);
+            assert!(l.is_finite() && r.is_finite());
+            max_abs = max_abs.max(l.abs()).max(r.abs());
+        }
+
+        // Disable FX and confirm tail rings out smoothly and never blows up.
+        params.enabled = false;
+        let mut tail_after_disable = 0.0f32;
+        for i in 0..8_000 {
+            let (l, r) = fx.process(0.0, 0.0, &params, 120.0);
+            assert!(l.is_finite() && r.is_finite());
+            max_abs = max_abs.max(l.abs()).max(r.abs());
+            if i > 1_000 {
+                tail_after_disable = tail_after_disable.max(l.abs()).max(r.abs());
+            }
+        }
+        assert!(tail_after_disable > 0.01, "reverb tail should ring after turn-off, got {tail_after_disable}");
+        assert!(max_abs < 2.5, "reverb must not self-oscillate at max decay, got {max_abs}");
+
+        // Eventually decays back to exact zero-CPU bypass.
+        for _ in 0..250_000 {
+            let _ = fx.process(0.0, 0.0, &params, 120.0);
+        }
+        assert_eq!(fx.process(0.25, -0.5, &params, 120.0), (0.25, -0.5));
+    }
+
+    #[test]
+    fn stereo_echo_syncs_to_bpm_and_beat_division() {
+        let sr = 48_000.0;
+        let mut fx = StereoFxUnit::new(sr);
+        let mut params = FxUnitParams::default_for(FxUnitId::Fx2);
+        params.effect = FxEffectType::Echo;
+        params.enabled = true;
+        params.wet = 0.75;
+        params.echo_beats = 0.5; // 250 ms at 120 BPM = 12,000 frames
+
+        // Ramp engage to 1.0 before feeding burst.
+        for _ in 0..1_000 {
+            let _ = fx.process(0.0, 0.0, &params, 120.0);
+        }
+
+        let expected_delay = 12_000usize;
+        let mut peak_idx = 0usize;
+        let mut peak_val = 0.0f32;
+        for i in 0..20_000 {
+            let s = if i < 200 { 0.85 } else { 0.0 };
+            let (l, _) = fx.process(s, s, &params, 120.0);
+            if i > 2_000 && l.abs() > peak_val {
+                peak_val = l.abs();
+                peak_idx = i;
+            }
+        }
+        assert!(peak_val > 0.15, "expected clear echo repeat, got peak={peak_val}");
+        assert!(
+            peak_idx.abs_diff(expected_delay) < 350,
+            "echo repeat peak at {peak_idx} should be near {expected_delay}"
+        );
+    }
+
+    #[test]
+    fn fx_unit_engage_toggle_is_click_free() {
+        let sr = 48_000.0;
+        let mut fx = StereoFxUnit::new(sr);
+        let mut params = FxUnitParams::default_for(FxUnitId::Fx1);
+        params.effect = FxEffectType::Reverb;
+        params.wet = 0.8;
+        params.enabled = false;
+
+        let mut prev = 0.0f32;
+        let mut max_delta = 0.0f32;
+        for i in 0..6_000 {
+            if i == 1_000 {
+                params.enabled = true;
+            } else if i == 3_500 {
+                params.enabled = false;
+            }
+            let s = (2.0 * PI * 440.0 * (i as f32 / sr as f32)).sin() * 0.5;
+            let (l, _) = fx.process(s, s, &params, 128.0);
+            if i > 0 {
+                max_delta = max_delta.max((l - prev).abs());
+            }
+            prev = l;
+        }
+        assert!(max_delta < 0.12, "FX engage toggle should ramp smoothly, max_delta={max_delta}");
     }
 }

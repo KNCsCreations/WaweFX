@@ -12,7 +12,11 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SampleFormat, SizedSample, Stream, StreamConfig};
 use rodio::Source;
 
-use crate::audio::dsp::{DeckDspChain, DeckDspParams, ECHO_DEFAULT_SECS, ECHO_MAX_SECS, EQ_MAX_DB, EQ_MIN_DB};
+use crate::audio::dsp::{
+    DeckDspChain, DeckDspParams, ECHO_DEFAULT_SECS, ECHO_MAX_SECS, EQ_MAX_DB, EQ_MIN_DB,
+    FX_REVERB_MAX_DECAY, FX_REVERB_MIN_DECAY, FxEffectType, FxRoute, FxUnitId, FxUnitParams,
+    StereoFxUnit, snap_echo_beats,
+};
 use crate::audio::bpm::BeatGrid;
 use crate::audio::timestretch::SolaTimeStretcher;
 use crate::audio::{
@@ -654,9 +658,47 @@ struct SharedMixerState {
     pending_tracks: Mutex<Vec<QueuedTrack>>,
     active_sound_id: RwLock<Option<String>>,
     crossfader_bits: AtomicU32,
+    fx_units: [SharedFxUnitState; 2],
     decks: [SharedDeckState; 2],
     mic_ring: LockFreeStereoRingBuffer,
     status: RwLock<AudioEngineStatus>,
+}
+
+struct SharedFxUnitState {
+    enabled: AtomicBool,
+    effect: AtomicU8,
+    route: AtomicU8,
+    wet_bits: AtomicU32,
+    decay_bits: AtomicU32,
+    echo_beats_bits: AtomicU32,
+}
+
+impl SharedFxUnitState {
+    fn new(unit: FxUnitId) -> Self {
+        let def = FxUnitParams::default_for(unit);
+        Self {
+            enabled: AtomicBool::new(def.enabled),
+            effect: AtomicU8::new(def.effect as u8),
+            route: AtomicU8::new(def.route as u8),
+            wet_bits: AtomicU32::new(def.wet.to_bits()),
+            decay_bits: AtomicU32::new(def.decay.to_bits()),
+            echo_beats_bits: AtomicU32::new(def.echo_beats.to_bits()),
+        }
+    }
+
+    fn snapshot(&self) -> FxUnitParams {
+        FxUnitParams {
+            enabled: self.enabled.load(Ordering::Acquire),
+            effect: FxEffectType::from_u8(self.effect.load(Ordering::Acquire)),
+            route: FxRoute::from_u8(self.route.load(Ordering::Acquire)),
+            wet: f32::from_bits(self.wet_bits.load(Ordering::Relaxed)).clamp(0.0, 1.0),
+            decay: f32::from_bits(self.decay_bits.load(Ordering::Relaxed))
+                .clamp(FX_REVERB_MIN_DECAY, FX_REVERB_MAX_DECAY),
+            echo_beats: snap_echo_beats(f32::from_bits(
+                self.echo_beats_bits.load(Ordering::Relaxed),
+            )),
+        }
+    }
 }
 
 struct SharedDeckState {
@@ -1996,6 +2038,10 @@ impl SharedMixerState {
             pending_tracks: Mutex::new(Vec::new()),
             active_sound_id: RwLock::new(None),
             crossfader_bits: AtomicU32::new(0.0f32.to_bits()),
+            fx_units: [
+                SharedFxUnitState::new(FxUnitId::Fx1),
+                SharedFxUnitState::new(FxUnitId::Fx2),
+            ],
             sync_follower: AtomicU8::new(SYNC_OFF),
             decks: [SharedDeckState::new(), SharedDeckState::new()],
             mic_ring: LockFreeStereoRingBuffer::new(),
@@ -3059,6 +3105,63 @@ impl AudioBackend for SoftwareMixerBackend {
     fn any_deck_playing(&self) -> bool {
         self.shared.any_deck_playing()
     }
+
+    fn fx_snapshot(&self, unit: FxUnitId) -> FxUnitParams {
+        self.shared.fx_units[unit.index()].snapshot()
+    }
+
+    fn fx_set_enabled(&self, unit: FxUnitId, enabled: bool) {
+        self.shared.fx_units[unit.index()]
+            .enabled
+            .store(enabled, Ordering::Release);
+    }
+
+    fn fx_toggle_enabled(&self, unit: FxUnitId) {
+        let state = &self.shared.fx_units[unit.index()];
+        let prev = state.enabled.load(Ordering::Acquire);
+        state.enabled.store(!prev, Ordering::Release);
+    }
+
+    fn fx_set_effect(&self, unit: FxUnitId, effect: FxEffectType) {
+        self.shared.fx_units[unit.index()]
+            .effect
+            .store(effect as u8, Ordering::Release);
+    }
+
+    fn fx_set_route(&self, unit: FxUnitId, route: FxRoute) {
+        self.shared.fx_units[unit.index()]
+            .route
+            .store(route as u8, Ordering::Release);
+    }
+
+    fn fx_set_wet(&self, unit: FxUnitId, wet: f32) {
+        let clamped = if wet.is_finite() {
+            wet.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.shared.fx_units[unit.index()]
+            .wet_bits
+            .store(clamped.to_bits(), Ordering::Relaxed);
+    }
+
+    fn fx_set_decay(&self, unit: FxUnitId, decay: f32) {
+        let clamped = if decay.is_finite() {
+            decay.clamp(FX_REVERB_MIN_DECAY, FX_REVERB_MAX_DECAY)
+        } else {
+            0.65
+        };
+        self.shared.fx_units[unit.index()]
+            .decay_bits
+            .store(clamped.to_bits(), Ordering::Relaxed);
+    }
+
+    fn fx_set_echo_beats(&self, unit: FxUnitId, beats: f32) {
+        let snapped = snap_echo_beats(beats);
+        self.shared.fx_units[unit.index()]
+            .echo_beats_bits
+            .store(snapped.to_bits(), Ordering::Relaxed);
+    }
 }
 
 fn device_display_name(dev: &cpal::Device) -> Option<String> {
@@ -3700,6 +3803,7 @@ impl DeckRoute {
         }
     }
 
+    #[cfg(test)]
     #[inline]
     fn mix(self, pre: (f32, f32), master: (f32, f32), volume: f32) -> (f32, f32) {
         let (l, r) = match self {
@@ -3710,6 +3814,56 @@ impl DeckRoute {
         };
         (l * volume, r * volume)
     }
+}
+
+#[inline]
+fn resolve_fx_bpm(route: FxRoute, deck_eff_bpm: [Option<f32>; 2], deck_playing: [bool; 2]) -> f32 {
+    match route {
+        FxRoute::DeckA => deck_eff_bpm[0].unwrap_or(120.0),
+        FxRoute::DeckB => deck_eff_bpm[1].unwrap_or(120.0),
+        FxRoute::Master => {
+            if deck_playing[0]
+                && let Some(b) = deck_eff_bpm[0]
+            {
+                b
+            } else if deck_playing[1]
+                && let Some(b) = deck_eff_bpm[1]
+            {
+                b
+            } else {
+                deck_eff_bpm[0].or(deck_eff_bpm[1]).unwrap_or(120.0)
+            }
+        }
+    }
+}
+
+#[inline]
+fn apply_fx_units_to_buses(
+    fx_units: &mut [StereoFxUnit; 2],
+    fx_params: &[FxUnitParams; 2],
+    fx_bpms: &[f32; 2],
+    bus_a: (f32, f32),
+    bus_b: (f32, f32),
+) -> (f32, f32) {
+    let mut a = bus_a;
+    let mut b = bus_b;
+    for i in 0..2 {
+        if fx_params[i].route == FxRoute::DeckA {
+            a = fx_units[i].process(a.0, a.1, &fx_params[i], fx_bpms[i]);
+        }
+    }
+    for i in 0..2 {
+        if fx_params[i].route == FxRoute::DeckB {
+            b = fx_units[i].process(b.0, b.1, &fx_params[i], fx_bpms[i]);
+        }
+    }
+    let mut master = (a.0 + b.0, a.1 + b.1);
+    for i in 0..2 {
+        if fx_params[i].route == FxRoute::Master {
+            master = fx_units[i].process(master.0, master.1, &fx_params[i], fx_bpms[i]);
+        }
+    }
+    master
 }
 
 fn build_output_typed<T>(
@@ -3731,6 +3885,10 @@ where
     let mut deck_states = [
         StreamDeckState::new(out_rate),
         StreamDeckState::new(out_rate),
+    ];
+    let mut fx_units = [
+        StereoFxUnit::new(out_rate),
+        StereoFxUnit::new(out_rate),
     ];
 
     let mut mic_resampler = MicPassthroughResampler::new();
@@ -3772,6 +3930,22 @@ where
                 let (xfade_a, xfade_b) = crossfader_gains(shared.crossfader());
                 let route_a = DeckRoute::new(role, deck_pfl[0], deck_gain[0], xfade_a);
                 let route_b = DeckRoute::new(role, deck_pfl[1], deck_gain[1], xfade_b);
+                let fx_params = [
+                    shared.fx_units[0].snapshot(),
+                    shared.fx_units[1].snapshot(),
+                ];
+                let deck_eff_bpm = [
+                    shared.decks[0]
+                        .base_bpm()
+                        .map(|b| b * shared.decks[0].pitch()),
+                    shared.decks[1]
+                        .base_bpm()
+                        .map(|b| b * shared.decks[1].pitch()),
+                ];
+                let fx_bpms = [
+                    resolve_fx_bpm(fx_params[0].route, deck_eff_bpm, deck_playing),
+                    resolve_fx_bpm(fx_params[1].route, deck_eff_bpm, deck_playing),
+                ];
 
                 let playing_flag = shared.is_playing.load(Ordering::Acquire)
                     && !shared.scrub_paused.load(Ordering::Acquire);
@@ -3857,8 +4031,28 @@ where
                         deck_buf_peaks[1] = peak_b;
                     }
 
-                    let (da_l, da_r) = route_a.mix(pre_a, master_a, gain_scale);
-                    let (db_l, db_r) = route_b.mix(pre_b, master_b, gain_scale);
+                    let bus_a = if matches!(route_a, DeckRoute::Master(_)) {
+                        master_a
+                    } else {
+                        (0.0, 0.0)
+                    };
+                    let bus_b = if matches!(route_b, DeckRoute::Master(_)) {
+                        master_b
+                    } else {
+                        (0.0, 0.0)
+                    };
+                    let (mst_l, mst_r) =
+                        apply_fx_units_to_buses(&mut fx_units, &fx_params, &fx_bpms, bus_a, bus_b);
+                    let (cue_a_l, cue_a_r) = match route_a {
+                        DeckRoute::Cue(g) => (pre_a.0 * g, pre_a.1 * g),
+                        _ => (0.0, 0.0),
+                    };
+                    let (cue_b_l, cue_b_r) = match route_b {
+                        DeckRoute::Cue(g) => (pre_b.0 * g, pre_b.1 * g),
+                        _ => (0.0, 0.0),
+                    };
+                    let da_db_l = (mst_l + cue_a_l + cue_b_l) * gain_scale;
+                    let da_db_r = (mst_r + cue_a_r + cue_b_r) * gain_scale;
 
                     // Physical mic passthrough runs strictly at 1.0x (`mic_rate / out_rate`),
                     // completely isolated from soundboard/deck pitch controls.
@@ -3868,8 +4062,8 @@ where
                         (0.0, 0.0)
                     };
 
-                    let mix_l = soft_clip(mic_l + sound_l + da_l + db_l);
-                    let mix_r = soft_clip(mic_r + sound_r + da_r + db_r);
+                    let mix_l = soft_clip(mic_l + sound_l + da_db_l);
+                    let mix_r = soft_clip(mic_r + sound_r + da_db_r);
 
                     if out_channels == 1 {
                         let mono = 0.5 * (mix_l + mix_r);
@@ -5510,6 +5704,73 @@ mod tests {
         assert_eq!(combined_stream_gain(true, 0.9, false, 1.5), (true, 0.9));
         assert_eq!(combined_stream_gain(false, 0.9, true, 0.7), (true, 0.7));
         assert_eq!(combined_stream_gain(false, 0.9, false, 0.7), (false, 0.0));
+    }
+
+    #[test]
+    fn fx_units_route_post_fader_strictly_to_selected_bus() {
+        let mut fx_units = [StereoFxUnit::new(48_000.0), StereoFxUnit::new(48_000.0)];
+        let mut fx1 = FxUnitParams::default_for(FxUnitId::Fx1);
+        fx1.enabled = true;
+        fx1.effect = FxEffectType::Reverb;
+        fx1.route = FxRoute::DeckA;
+        fx1.wet = 0.8;
+        fx1.decay = 0.8;
+
+        let mut fx2 = FxUnitParams::default_for(FxUnitId::Fx2);
+        fx2.enabled = false;
+        fx2.effect = FxEffectType::Echo;
+        fx2.route = FxRoute::DeckB;
+
+        // Prime FX 1 on Deck A and confirm Deck A rings after input stops
+        // (shortest Freeverb comb at 48 kHz is ~1215 frames).
+        let params = [fx1, fx2];
+        let bpms = [120.0, 128.0];
+        let mut tail_peak = 0.0f32;
+        for i in 0..5_000 {
+            let a = if (900..960).contains(&i) { (0.9, 0.9) } else { (0.0, 0.0) };
+            let (out_l, _) = apply_fx_units_to_buses(&mut fx_units, &params, &bpms, a, (0.0, 0.0));
+            if i > 2_000 {
+                tail_peak = tail_peak.max(out_l.abs());
+            }
+        }
+        assert!(tail_peak > 1e-3, "FX 1 reverb tail should persist on Deck A bus, got {tail_peak}");
+
+        // Confirm FX 1 routed to Deck A does not alter a Deck B dry impulse on a fresh instance.
+        let mut fx_units_iso = [StereoFxUnit::new(48_000.0), StereoFxUnit::new(48_000.0)];
+        let (iso_l, iso_r) =
+            apply_fx_units_to_buses(&mut fx_units_iso, &params, &bpms, (0.0, 0.0), (0.37, -0.41));
+        assert_eq!((iso_l, iso_r), (0.37, -0.41));
+
+        // Switch FX 2 to Master Echo and verify it echoes combined A+B.
+        let mut fx_units2 = [StereoFxUnit::new(48_000.0), StereoFxUnit::new(48_000.0)];
+        let mut fx1_off = FxUnitParams::default_for(FxUnitId::Fx1);
+        fx1_off.enabled = false;
+        let mut fx2_mst = FxUnitParams::default_for(FxUnitId::Fx2);
+        fx2_mst.enabled = true;
+        fx2_mst.effect = FxEffectType::Echo;
+        fx2_mst.route = FxRoute::Master;
+        fx2_mst.wet = 0.7;
+        fx2_mst.echo_beats = 0.5;
+        let p_mst = [fx1_off, fx2_mst];
+        let bpm_mst = [120.0, 120.0];
+        for _ in 0..1_000 {
+            let _ = apply_fx_units_to_buses(&mut fx_units2, &p_mst, &bpm_mst, (0.0, 0.0), (0.0, 0.0));
+        }
+        let mut echo_peak = 0.0f32;
+        for i in 0..16_000 {
+            let b = if i < 120 { (0.6, 0.6) } else { (0.0, 0.0) };
+            let (l, _) = apply_fx_units_to_buses(&mut fx_units2, &p_mst, &bpm_mst, (0.0, 0.0), b);
+            if i > 2_000 {
+                echo_peak = echo_peak.max(l.abs());
+            }
+        }
+        assert!(echo_peak > 0.1, "Master echo should repeat summed Deck A+B audio, got {echo_peak}");
+
+        // BPM helper prefers playing deck when routed to Master.
+        assert_eq!(resolve_fx_bpm(FxRoute::DeckA, [Some(140.0), Some(128.0)], [false, true]), 140.0);
+        assert_eq!(resolve_fx_bpm(FxRoute::DeckB, [Some(140.0), Some(128.0)], [true, false]), 128.0);
+        assert_eq!(resolve_fx_bpm(FxRoute::Master, [Some(140.0), Some(128.0)], [false, true]), 128.0);
+        assert_eq!(resolve_fx_bpm(FxRoute::Master, [None, None], [false, false]), 120.0);
     }
 }
 
