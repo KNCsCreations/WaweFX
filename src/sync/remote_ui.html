@@ -1292,11 +1292,14 @@
   const dockScroll = document.getElementById('dockScroll');
   const djDock = document.getElementById('djDock');
   const dockCollapseBtn = document.getElementById('dockCollapseBtn');
+  const xfadeKnobEl = document.getElementById('xfadeKnob');
+  const phoneXfadeKnobEl = document.getElementById('phoneXfadeKnob');
 
   let ws = null;
   let reconnectTimer = null;
   let isSeeking = false;
   let isDraggingPitch = false;
+  let pitchDragRect = null;
   let pitchTimer = null;
   let currentSounds = [];
   let selectedSoundId = null;
@@ -1305,6 +1308,11 @@
   let uiMode = 'soundboard';
   let userOverrodeMode = false;
   let latestDjState = null;
+  let djRenderRaf = 0;
+  const wfDrawRaf = { A: 0, B: 0 };
+  const wfPendingPos = { A: undefined, B: undefined };
+  const lastWfSig = { A: '', B: '' };
+  const cachedTheme = { deckA: '#38BDF8', deckB: '#F59E42', track: '#64748B', rev: 0 };
   const padMap = new Map();
   const waveformCache = new Map();
   const waveformFetching = new Set();
@@ -1373,7 +1381,11 @@
       const tab = btn.dataset.tab || 'a';
       djShell.dataset.phoneTab = tab;
       document.querySelectorAll('.dj-tab-btn').forEach((b) => b.classList.toggle('active', b === btn));
-      if (tab === 'a' || tab === 'b') drawDeckWaveform(tab.toUpperCase());
+      if (tab === 'a' || tab === 'b') {
+        const dk = tab.toUpperCase();
+        lastWfSig[dk] = '';
+        scheduleWaveformDraw(dk);
+      }
     });
   });
 
@@ -1541,8 +1553,14 @@
     root.setProperty('--pad-bg', t.pad_card_bg);
     root.setProperty('--pad-hover', t.pad_card_hover);
     root.setProperty('--pad-text', t.pad_text);
+    cachedTheme.deckA = t.accent_color || '#38BDF8';
+    cachedTheme.deckB = bAccent || '#F59E42';
+    cachedTheme.track = t.gauge_and_track || '#64748B';
+    cachedTheme.rev++;
+    lastWfSig.A = '';
+    lastWfSig.B = '';
     updateOverlapVisual(currentAllowOverlap);
-    if (uiMode === 'dj') { drawDeckWaveform('A'); drawDeckWaveform('B'); }
+    if (uiMode === 'dj') { scheduleWaveformDraw('A'); scheduleWaveformDraw('B'); }
   }
 
   function updatePitchVisual(speed) {
@@ -1661,7 +1679,7 @@
   seekSlider.addEventListener('change', () => { isSeeking = false; sendCmd({ cmd: 'Seek', progress: Number(seekSlider.value) / 1000 }); });
 
   function pitchFromClientY(clientY) {
-    const rect = pitchTrackArea.getBoundingClientRect();
+    const rect = pitchDragRect || pitchTrackArea.getBoundingClientRect();
     const norm = Math.min(1, Math.max(0, (rect.bottom - clientY) / Math.max(1, rect.height)));
     const speed = 0.5 + norm * 1.5;
     updatePitchVisual(speed);
@@ -1673,27 +1691,28 @@
       }, 40);
     }
   }
-  pitchTrackArea.addEventListener('pointerdown', (ev) => { isDraggingPitch = true; pitchTrackArea.setPointerCapture(ev.pointerId); pitchFromClientY(ev.clientY); });
+  pitchTrackArea.addEventListener('pointerdown', (ev) => { isDraggingPitch = true; pitchDragRect = pitchTrackArea.getBoundingClientRect(); pitchTrackArea.setPointerCapture(ev.pointerId); pitchFromClientY(ev.clientY); });
   pitchTrackArea.addEventListener('pointermove', (ev) => { if (isDraggingPitch) pitchFromClientY(ev.clientY); });
   function finishPitchDrag(ev) {
-    if (!isDraggingPitch) return; isDraggingPitch = false; pitchFromClientY(ev.clientY);
+    if (!isDraggingPitch) return; isDraggingPitch = false; pitchFromClientY(ev.clientY); pitchDragRect = null;
     const val = parseFloat(pitchReadout.textContent);
     if (!Number.isNaN(val)) sendCmd({ cmd: 'SetPitch', speed: val });
   }
   pitchTrackArea.addEventListener('pointerup', finishPitchDrag);
-  pitchTrackArea.addEventListener('pointercancel', () => { isDraggingPitch = false; });
+  pitchTrackArea.addEventListener('pointercancel', () => { isDraggingPitch = false; pitchDragRect = null; });
   bindFastTap(pitchReadout, () => { updatePitchVisual(1.0); sendCmd({ cmd: 'SetPitch', speed: 1.0 }); });
 
   // ---- Multi-Touch DJ Control Bindings ----
   function bindPointerSlider({ el, guardKey, axis, min, max, defaultVal, onUpdate, onCommit }) {
+    const track = el.querySelector('.v-fader-track, .bipolar-rail, .xfade-rail') || el;
     let activePtr = null;
+    let dragRect = null;
     let lastSend = 0;
     let lastVal = defaultVal;
     let lastTapTs = 0;
 
     function computeVal(ev) {
-      const track = el.querySelector('.v-fader-track, .bipolar-rail, .xfade-rail') || el;
-      const r = track.getBoundingClientRect();
+      const r = dragRect || track.getBoundingClientRect();
       const norm = axis === 'y'
         ? Math.min(1, Math.max(0, (r.bottom - ev.clientY) / Math.max(1, r.height)))
         : Math.min(1, Math.max(0, (ev.clientX - r.left) / Math.max(1, r.width)));
@@ -1713,6 +1732,7 @@
       }
       lastTapTs = now;
       activePtr = ev.pointerId;
+      dragRect = track.getBoundingClientRect();
       el.setPointerCapture(ev.pointerId);
       setDragGuard(guardKey, true);
       lastVal = computeVal(ev);
@@ -1727,7 +1747,7 @@
       lastVal = computeVal(ev);
       onUpdate(lastVal);
       const now = Date.now();
-      if (now - lastSend >= 28) {
+      if (now - lastSend >= 36) {
         lastSend = now;
         onCommit(lastVal);
       }
@@ -1736,6 +1756,7 @@
     function endDrag(ev) {
       if (ev.pointerId !== activePtr) return;
       activePtr = null;
+      dragRect = null;
       setDragGuard(guardKey, false);
       onCommit(lastVal);
     }
@@ -1986,7 +2007,7 @@
       if (deckZoom[deck] === null) return;
       const next = deckZoom[deck] * 1.5;
       deckZoom[deck] = (dur > 0 && (next >= dur * 0.95 || dur <= WF_MIN_ZOOM_SECS + 0.2)) ? null : Math.max(WF_MIN_ZOOM_SECS, next);
-      drawDeckWaveform(deck);
+      scheduleWaveformDraw(deck);
     });
     refs.zoomFitBtn.addEventListener('click', (ev) => {
       ev.stopPropagation();
@@ -1996,35 +2017,36 @@
       } else {
         deckZoom[deck] = null;
       }
-      drawDeckWaveform(deck);
+      scheduleWaveformDraw(deck);
     });
     refs.zoomInBtn.addEventListener('click', (ev) => {
       ev.stopPropagation();
       const dur = getDeckDur();
-      if (dur > 0 && dur <= WF_MIN_ZOOM_SECS + 0.2) { deckZoom[deck] = null; drawDeckWaveform(deck); return; }
+      if (dur > 0 && dur <= WF_MIN_ZOOM_SECS + 0.2) { deckZoom[deck] = null; scheduleWaveformDraw(deck); return; }
       if (deckZoom[deck] === null) {
         deckZoom[deck] = Math.min(24, Math.max(WF_MIN_ZOOM_SECS, (dur || 24) * 0.45));
       } else {
         deckZoom[deck] = Math.max(WF_MIN_ZOOM_SECS, deckZoom[deck] / 1.5);
       }
-      drawDeckWaveform(deck);
+      scheduleWaveformDraw(deck);
     });
 
-    // Overview Bar: direct tap/drag seek
-    let ovPtr = null, ovLastSend = 0, ovSeekPos = 0;
+    // Overview Bar: direct tap/drag seek (cached rect, rAF-coalesced redraw)
+    let ovPtr = null, ovRect = null, ovLastSend = 0, ovSeekPos = 0;
     function ovSeekFromEv(ev) {
       const ds = latestDjState && (deck === 'A' ? latestDjState.deck_a : latestDjState.deck_b);
       if (!ds || !ds.track_id || ds.duration_sec <= 0) return null;
-      const r = refs.wfOverviewWrap.getBoundingClientRect();
+      const r = ovRect || refs.wfOverviewWrap.getBoundingClientRect();
       const frac = Math.min(1, Math.max(0, (ev.clientX - r.left) / Math.max(1, r.width)));
       ovSeekPos = frac * ds.duration_sec;
-      drawDeckWaveform(deck, ovSeekPos);
+      scheduleWaveformDraw(deck, ovSeekPos);
       return ovSeekPos;
     }
     refs.wfOverviewWrap.addEventListener('pointerdown', (ev) => {
       if (ovPtr !== null) return;
       ev.preventDefault();
       ovPtr = ev.pointerId;
+      ovRect = refs.wfOverviewWrap.getBoundingClientRect();
       refs.wfOverviewWrap.setPointerCapture(ev.pointerId);
       setDragGuard('wf-ov-' + deck, true);
       const pos = ovSeekFromEv(ev);
@@ -2035,19 +2057,20 @@
       ev.preventDefault();
       const pos = ovSeekFromEv(ev);
       const now = Date.now();
-      if (pos !== null && now - ovLastSend >= 30) { ovLastSend = now; sendCmd({ cmd: 'dj_seek', deck, position_sec: pos }); }
+      if (pos !== null && now - ovLastSend >= 36) { ovLastSend = now; sendCmd({ cmd: 'dj_seek', deck, position_sec: pos }); }
     });
     function finishOv(ev) {
       if (ev.pointerId !== ovPtr) return;
-      ovPtr = null; setDragGuard('wf-ov-' + deck, false);
+      ovPtr = null; ovRect = null; setDragGuard('wf-ov-' + deck, false);
       const ds = latestDjState && (deck === 'A' ? latestDjState.deck_a : latestDjState.deck_b);
       if (ds && ds.track_id && ds.duration_sec > 0) sendCmd({ cmd: 'dj_seek', deck, position_sec: ovSeekPos });
     }
     refs.wfOverviewWrap.addEventListener('pointerup', finishOv);
     refs.wfOverviewWrap.addEventListener('pointercancel', finishOv);
 
-    // Zoomed Waveform: 1-finger scrub / tap-to-jump, 2-finger pinch-to-zoom, wheel zoom
+    // Zoomed Waveform: 1-finger scrub / tap-to-jump, 2-finger pinch-to-zoom, wheel zoom (cached rect, rAF-coalesced)
     const activePtrs = new Map();
+    let zoomRect = null;
     let zLastSend = 0, zSeekPos = 0;
     let dragStartX = 0, dragStartPos = 0, dragMoved = false;
     let pinchStartDist = 0, pinchStartWin = WF_DEFAULT_ZOOM_SECS;
@@ -2072,7 +2095,7 @@
       const factor = Math.min(2.5, Math.max(0.4, Math.exp(ev.deltaY * 0.0045)));
       const next = cur * factor;
       deckZoom[deck] = next >= dur * 0.98 ? null : Math.max(WF_MIN_ZOOM_SECS, Math.min(dur, next));
-      drawDeckWaveform(deck);
+      scheduleWaveformDraw(deck);
     }, { passive: false });
 
     refs.wfZoomWrap.addEventListener('pointerdown', (ev) => {
@@ -2080,6 +2103,7 @@
       if (!ds || !ds.track_id || ds.duration_sec <= 0) return;
       ev.preventDefault();
       refs.wfZoomWrap.setPointerCapture(ev.pointerId);
+      if (!zoomRect) zoomRect = refs.wfZoomWrap.getBoundingClientRect();
       activePtrs.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
       setDragGuard('wf-' + deck, true);
 
@@ -2090,10 +2114,9 @@
         zSeekPos = ds.position_sec;
         const win = effectiveWin(ds.duration_sec);
         if (win === null) {
-          const r = refs.wfZoomWrap.getBoundingClientRect();
-          const frac = Math.min(1, Math.max(0, (ev.clientX - r.left) / Math.max(1, r.width)));
+          const frac = Math.min(1, Math.max(0, (ev.clientX - zoomRect.left) / Math.max(1, zoomRect.width)));
           zSeekPos = frac * ds.duration_sec;
-          drawDeckWaveform(deck, zSeekPos);
+          scheduleWaveformDraw(deck, zSeekPos);
           sendCmd({ cmd: 'dj_seek', deck, position_sec: zSeekPos });
           zLastSend = Date.now();
         }
@@ -2116,13 +2139,13 @@
         deckZoom[deck] = (ds.duration_sec <= WF_MIN_ZOOM_SECS + 0.2 || next >= ds.duration_sec * 0.98)
           ? null
           : Math.max(WF_MIN_ZOOM_SECS, Math.min(ds.duration_sec, next));
-        drawDeckWaveform(deck);
+        scheduleWaveformDraw(deck);
         return;
       }
 
       const dx = ev.clientX - dragStartX;
       if (Math.abs(dx) >= 5) dragMoved = true;
-      const r = refs.wfZoomWrap.getBoundingClientRect();
+      const r = zoomRect || refs.wfZoomWrap.getBoundingClientRect();
       const win = effectiveWin(ds.duration_sec);
       if (win === null) {
         const frac = Math.min(1, Math.max(0, (ev.clientX - r.left) / Math.max(1, r.width)));
@@ -2130,9 +2153,9 @@
       } else {
         zSeekPos = Math.min(ds.duration_sec, Math.max(0, dragStartPos - (dx / Math.max(1, r.width)) * win));
       }
-      drawDeckWaveform(deck, zSeekPos);
+      scheduleWaveformDraw(deck, zSeekPos);
       const now = Date.now();
-      if (now - zLastSend >= 30) {
+      if (now - zLastSend >= 36) {
         zLastSend = now;
         sendCmd({ cmd: 'dj_seek', deck, position_sec: zSeekPos });
       }
@@ -2146,15 +2169,18 @@
       if (wasSingle && ds && ds.track_id && ds.duration_sec > 0) {
         const win = effectiveWin(ds.duration_sec);
         if (win !== null && !dragMoved) {
-          const r = refs.wfZoomWrap.getBoundingClientRect();
+          const r = zoomRect || refs.wfZoomWrap.getBoundingClientRect();
           const frac = Math.min(1, Math.max(0, (ev.clientX - r.left) / Math.max(1, r.width)));
           const viewStart = ds.position_sec - win * 0.5;
           zSeekPos = Math.min(ds.duration_sec, Math.max(0, viewStart + frac * win));
-          drawDeckWaveform(deck, zSeekPos);
+          scheduleWaveformDraw(deck, zSeekPos);
         }
         sendCmd({ cmd: 'dj_seek', deck, position_sec: zSeekPos });
       }
-      if (activePtrs.size === 0) setDragGuard('wf-' + deck, false);
+      if (activePtrs.size === 0) {
+        zoomRect = null;
+        setDragGuard('wf-' + deck, false);
+      }
     }
     refs.wfZoomWrap.addEventListener('pointerup', finishZoomPtr);
     refs.wfZoomWrap.addEventListener('pointercancel', finishZoomPtr);
@@ -2254,8 +2280,8 @@
     const span = max - min;
     const norm = Math.min(1, Math.max(0, (value - min) / span));
     const cNorm = (center - min) / span;
-    const thumb = el.querySelector('.bipolar-thumb');
-    const fill = el.querySelector('.bipolar-fill');
+    const thumb = el._thumb || (el._thumb = el.querySelector('.bipolar-thumb'));
+    const fill = el._fill || (el._fill = el.querySelector('.bipolar-fill'));
     if (thumb) thumb.style.left = (norm * 100).toFixed(1) + '%';
     if (fill) {
       const leftPct = Math.min(norm, cNorm) * 100;
@@ -2275,8 +2301,8 @@
   function updateCrossfaderVisual(val) {
     const clamped = Math.min(1, Math.max(-1, Number(val || 0)));
     const pct = (((clamped + 1) * 0.5) * 100).toFixed(2) + '%';
-    document.getElementById('xfadeKnob').style.left = pct;
-    document.getElementById('phoneXfadeKnob').style.left = pct;
+    if (xfadeKnobEl) xfadeKnobEl.style.left = pct;
+    if (phoneXfadeKnobEl) phoneXfadeKnobEl.style.left = pct;
   }
 
   buildDeckDom('A');
@@ -2296,11 +2322,30 @@
     if (!payload || !payload.track_id || typeof payload.data !== 'string' || !payload.bins || payload.bins <= 0) return false;
     try {
       const binStr = atob(payload.data);
-      const expected = payload.bins * 4;
+      const count = payload.bins;
+      const expected = count * 4;
       if (binStr.length !== expected) return false;
       const bytes = new Uint8Array(expected);
-      for (let i = 0; i < expected; i++) bytes[i] = binStr.charCodeAt(i);
-      waveformCache.set(payload.track_id, { count: payload.bins, bytes });
+      const rgb = new Uint8Array(count * 3);
+      for (let i = 0; i < count; i++) {
+        const o = i * 4;
+        const p = binStr.charCodeAt(o);
+        const l = binStr.charCodeAt(o + 1);
+        const m = binStr.charCodeAt(o + 2);
+        const h = binStr.charCodeAt(o + 3);
+        bytes[o] = p;
+        bytes[o + 1] = l;
+        bytes[o + 2] = m;
+        bytes[o + 3] = h;
+        const [r, g, b] = rgbTupleForBand(l, m, h);
+        const ro = i * 3;
+        rgb[ro] = r;
+        rgb[ro + 1] = g;
+        rgb[ro + 2] = b;
+      }
+      waveformCache.set(payload.track_id, { count, bytes, rgb, ovCache: null });
+      lastWfSig.A = '';
+      lastWfSig.B = '';
       return true;
     } catch (_) {
       return false;
@@ -2330,15 +2375,33 @@
     return `rgba(${r},${g},${b},0.93)`;
   }
 
-  function drawContinuousRgbWave(ctx, w, h, wf, dur, viewStart, viewEnd, playPos, maxHalf, cy) {
+  function buildWaveGradient(ctx, xFirst, xLast, pts, played) {
+    const grad = ctx.createLinearGradient(xFirst, 0, xLast, 0);
+    const span = Math.max(0.001, xLast - xFirst);
+    const maxStops = 44;
+    const step = Math.max(1, Math.floor((pts.length - 1) / maxStops));
+    const dim = played ? 0.50 : 1.0;
+    const alpha = played ? '0.80' : '0.93';
+    for (let i = 0; i < pts.length; i += step) {
+      const p = pts[i];
+      const stop = Math.min(1, Math.max(0, (p.x - xFirst) / span));
+      grad.addColorStop(stop, `rgba(${Math.round(p.r * dim)},${Math.round(p.g * dim)},${Math.round(p.b * dim)},${alpha})`);
+    }
+    const last = pts[pts.length - 1];
+    grad.addColorStop(1, `rgba(${Math.round(last.r * dim)},${Math.round(last.g * dim)},${Math.round(last.b * dim)},${alpha})`);
+    return grad;
+  }
+
+  function drawContinuousRgbWave(ctx, w, h, wf, dur, viewStart, viewEnd, playPos, maxHalf, cy, skipPlayedSplit) {
     const n = wf.count;
     const bytes = wf.bytes;
+    const rgb = wf.rgb;
     if (n < 2 || dur <= 0) return;
     const viewSpan = Math.max(0.001, viewEnd - viewStart);
     const binsPerPx = ((viewSpan / dur) * n) / Math.max(1, w);
 
     let stride = 1;
-    while (stride < binsPerPx * 0.75 && stride * 2 < n) stride *= 2;
+    while (stride < binsPerPx * 1.15 && stride * 2 < n) stride *= 2;
 
     const numChunks = Math.ceil(n / stride);
     const firstRaw = Math.floor(((viewStart / dur) * n) / stride);
@@ -2351,82 +2414,76 @@
     for (let c = firstChunk; c <= lastChunk; c++) {
       const k0 = c * stride;
       const k1 = Math.min(n, k0 + stride);
-      let pk = 0, lv = 0, mv = 0, hv = 0;
+      let pk = 0, r = 0, g = 0, b = 0;
       if (stride === 1) {
-        const o = k0 * 4;
-        pk = bytes[o] / 255;
-        lv = bytes[o + 1];
-        mv = bytes[o + 2];
-        hv = bytes[o + 3];
+        pk = bytes[k0 * 4] / 255;
+        const ro = k0 * 3;
+        r = rgb[ro]; g = rgb[ro + 1]; b = rgb[ro + 2];
       } else {
-        let sumL = 0, sumM = 0, sumH = 0, sumT = 0, maxP = 0;
+        let sumT = 0, maxP = 0, sumR = 0, sumG = 0, sumB = 0;
         for (let k = k0; k < k1; k++) {
-          const o = k * 4;
-          const p = bytes[o];
+          const p = bytes[k * 4];
           if (p > maxP) maxP = p;
           sumT += p;
-          const l = bytes[o + 1], m = bytes[o + 2], hi = bytes[o + 3];
-          sumL += l * l;
-          sumM += m * m;
-          sumH += hi * hi;
+          const ro = k * 3;
+          sumR += rgb[ro]; sumG += rgb[ro + 1]; sumB += rgb[ro + 2];
         }
         const inv = 1 / Math.max(1, k1 - k0);
         pk = (maxP * 0.65 + sumT * inv * 0.35) / 255;
-        lv = Math.sqrt(sumL * inv);
-        mv = Math.sqrt(sumM * inv);
-        hv = Math.sqrt(sumH * inv);
+        r = sumR * inv; g = sumG * inv; b = sumB * inv;
       }
       const t = (((k0 + k1) * 0.5) / n) * dur;
       const x = ((t - viewStart) / viewSpan) * w;
       const hh = Math.max(1, Math.min(1, Math.max(0.025, pk)) * maxHalf);
-      const [r, g, b] = rgbTupleForBand(lv, mv, hv);
-      pts.push({ t, x, hh, r, g, b });
+      pts.push({ x, hh, r, g, b });
     }
     if (pts.length < 2) return;
 
-    ctx.save();
-    ctx.beginPath();
-    ctx.moveTo(pts[0].x, cy - pts[0].hh);
-    for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, cy - pts[i].hh);
-    for (let i = pts.length - 1; i >= 0; i--) ctx.lineTo(pts[i].x, cy + pts[i].hh);
-    ctx.closePath();
-    ctx.clip();
+    const path = new Path2D();
+    path.moveTo(pts[0].x, cy - pts[0].hh);
+    for (let i = 1; i < pts.length; i++) path.lineTo(pts[i].x, cy - pts[i].hh);
+    for (let i = pts.length - 1; i >= 0; i--) path.lineTo(pts[i].x, cy + pts[i].hh);
+    path.closePath();
 
-    const fillSpan = (x0, x1, c0, c1, useGrad) => {
-      const left = x0 - 0.4;
-      const width = (x1 - x0) + 0.8;
-      if (useGrad && width > 3) {
-        const grad = ctx.createLinearGradient(x0, 0, x1, 0);
-        grad.addColorStop(0, c0);
-        grad.addColorStop(1, c1);
-        ctx.fillStyle = grad;
-      } else {
-        ctx.fillStyle = c0;
-      }
-      ctx.fillRect(left, 0, width, h);
-    };
+    const xFirst = pts[0].x;
+    const xLast = pts[pts.length - 1].x;
+    ctx.fillStyle = buildWaveGradient(ctx, xFirst, xLast, pts, false);
+    ctx.fill(path);
 
-    for (let i = 0; i < pts.length - 1; i++) {
-      const p0 = pts[i], p1 = pts[i + 1];
-      if (p0.t < playPos && p1.t > playPos) {
-        const frac = Math.min(1, Math.max(0, (playPos - p0.t) / Math.max(1e-6, p1.t - p0.t)));
-        const mx = p0.x + (p1.x - p0.x) * frac;
-        const mr = Math.round(p0.r + (p1.r - p0.r) * frac);
-        const mg = Math.round(p0.g + (p1.g - p0.g) * frac);
-        const mb = Math.round(p0.b + (p1.b - p0.b) * frac);
-        fillSpan(p0.x, mx, cssForWaveRgb(p0.r, p0.g, p0.b, true), cssForWaveRgb(mr, mg, mb, true), true);
-        fillSpan(mx, p1.x, cssForWaveRgb(mr, mg, mb, false), cssForWaveRgb(p1.r, p1.g, p1.b, false), true);
-      } else {
-        const played = p0.t < playPos;
-        const segW = p1.x - p0.x;
-        const c0 = segW > 3
-          ? cssForWaveRgb(p0.r, p0.g, p0.b, played)
-          : cssForWaveRgb(Math.round((p0.r + p1.r) * 0.5), Math.round((p0.g + p1.g) * 0.5), Math.round((p0.b + p1.b) * 0.5), played);
-        const c1 = cssForWaveRgb(p1.r, p1.g, p1.b, played);
-        fillSpan(p0.x, p1.x, c0, c1, segW > 3);
+    if (!skipPlayedSplit) {
+      const playX = ((playPos - viewStart) / viewSpan) * w;
+      if (playX > xFirst) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(0, 0, Math.min(w, playX), h);
+        ctx.clip();
+        ctx.fillStyle = buildWaveGradient(ctx, xFirst, xLast, pts, true);
+        ctx.fill(path);
+        ctx.restore();
       }
     }
-    ctx.restore();
+  }
+
+  function getOverviewBitmap(wf, w, h, dpr) {
+    const pw = Math.round(w * dpr), ph = Math.round(h * dpr);
+    const cache = wf.ovCache;
+    if (cache && cache.pw === pw && cache.ph === ph) return cache.canvas;
+    const c = document.createElement('canvas');
+    c.width = pw;
+    c.height = ph;
+    const octx = c.getContext('2d');
+    octx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const cy = h / 2;
+    const maxHalf = Math.max(3, h * 0.42);
+    octx.strokeStyle = 'rgba(255,255,255,0.08)';
+    octx.lineWidth = 1;
+    octx.beginPath();
+    octx.moveTo(2, cy);
+    octx.lineTo(w - 2, cy);
+    octx.stroke();
+    drawContinuousRgbWave(octx, w, h, wf, 1, 0, 1, 0, maxHalf, cy, true);
+    wf.ovCache = { pw, ph, canvas: c };
+    return c;
   }
 
   function ensureWaveformFetched(trackId) {
@@ -2436,7 +2493,8 @@
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
         if (storeWaveformData(data)) {
-          drawDeckWaveform('A'); drawDeckWaveform('B');
+          scheduleWaveformDraw('A');
+          scheduleWaveformDraw('B');
         }
       })
       .catch(() => {})
@@ -2447,30 +2505,68 @@
     const w = wrap.clientWidth;
     const h = wrap.clientHeight;
     if (w <= 2 || h <= 2) return null;
-    const dpr = Math.min(3, window.devicePixelRatio || 1);
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
     const pw = Math.round(w * dpr), ph = Math.round(h * dpr);
     if (canvas.width !== pw || canvas.height !== ph) { canvas.width = pw; canvas.height = ph; }
     const ctx = canvas.getContext('2d');
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, w, h);
-    return { ctx, w, h };
+    return { ctx, w, h, dpr };
+  }
+
+  function scheduleWaveformDraw(deck, overridePosSec) {
+    if (overridePosSec !== undefined) wfPendingPos[deck] = overridePosSec;
+    if (wfDrawRaf[deck]) return;
+    wfDrawRaf[deck] = requestAnimationFrame(() => {
+      wfDrawRaf[deck] = 0;
+      const pos = wfPendingPos[deck];
+      wfPendingPos[deck] = undefined;
+      drawDeckWaveform(deck, pos);
+    });
+  }
+
+  function scheduleDjRender() {
+    if (djRenderRaf) return;
+    djRenderRaf = requestAnimationFrame(() => {
+      djRenderRaf = 0;
+      renderDjView();
+    });
   }
 
   function drawDeckWaveform(deck, overridePosSec) {
     const refs = deckRefs[deck];
     if (!refs || !latestDjState) return;
     const ds = deck === 'A' ? latestDjState.deck_a : latestDjState.deck_b;
-    const styles = getComputedStyle(refs.root);
-    const deckAccent = styles.getPropertyValue('--deck-accent').trim() || '#38BDF8';
-    const trackCol = styles.getPropertyValue('--gauge-track').trim() || '#64748B';
+    const deckAccent = deck === 'A' ? cachedTheme.deckA : cachedTheme.deckB;
+    const trackCol = cachedTheme.track;
     const hcCols = ['#EF4444', '#38BDF8', '#34D399', '#FBBF24'];
+
+    const ovW = refs.wfOverviewWrap.clientWidth;
+    const ovH = refs.wfOverviewWrap.clientHeight;
+    const zmW = refs.wfZoomWrap.clientWidth;
+    const zmH = refs.wfZoomWrap.clientHeight;
+    if ((ovW <= 2 || ovH <= 2) && (zmW <= 2 || zmH <= 2)) return;
+
+    const loaded = Boolean(ds && ds.track_id && ds.duration_sec > 0);
+    const dur = loaded ? Math.max(0.001, ds.duration_sec) : 0;
+    const pos = loaded ? Math.min(dur, Math.max(0, overridePosSec !== undefined ? overridePosSec : ds.position_sec)) : 0;
+    const zRaw = deckZoom[deck];
+    const winSecs = (!loaded || zRaw === null || dur <= WF_MIN_ZOOM_SECS + 0.2 || zRaw >= dur * 0.98)
+      ? null
+      : Math.min(dur, Math.max(WF_MIN_ZOOM_SECS, zRaw));
+    const wf = loaded ? waveformCache.get(ds.track_id) : null;
+    const sig = loaded
+      ? `${ds.track_id}|${Math.round(pos * 200)}|${dur}|${winSecs ?? 'F'}|${ds.cue_point_sec}|${ds.loop_enabled ? 1 : 0}|${ds.loop_start_sec ?? ''}|${ds.loop_end_sec ?? ''}|${ds.loop_beats ?? ''}|${ds.base_bpm ?? ''}|${ds.beat_offset_sec ?? ''}|${ds.downbeat ?? ''}|${(ds.hot_cues || []).join(',')}|${wf ? wf.count : 0}|${ovW}x${ovH}|${zmW}x${zmH}|${cachedTheme.rev}`
+      : `E|${zRaw ?? 'F'}|${ovW}x${ovH}|${zmW}x${zmH}|${cachedTheme.rev}`;
+    if (sig === lastWfSig[deck]) return;
+    lastWfSig[deck] = sig;
 
     const ov = prepareCanvas(refs.wfOverview, refs.wfOverviewWrap);
     const zm = prepareCanvas(refs.wfCanvas, refs.wfZoomWrap);
     if (!ov && !zm) return;
 
-    if (!ds || !ds.track_id || ds.duration_sec <= 0) {
-      refs.zoomFitBtn.textContent = deckZoom[deck] === null ? 'Fit' : `${deckZoom[deck].toFixed(deckZoom[deck] < 10 ? 1 : 0)}s`;
+    if (!loaded) {
+      refs.zoomFitBtn.textContent = zRaw === null ? 'Fit' : `${zRaw.toFixed(zRaw < 10 ? 1 : 0)}s`;
       if (ov) {
         ov.ctx.strokeStyle = trackCol + '55';
         ov.ctx.beginPath(); ov.ctx.moveTo(4, ov.h / 2); ov.ctx.lineTo(ov.w - 4, ov.h / 2); ov.ctx.stroke();
@@ -2484,16 +2580,8 @@
       return;
     }
 
-    const dur = Math.max(0.001, ds.duration_sec);
-    const pos = Math.min(dur, Math.max(0, overridePosSec !== undefined ? overridePosSec : ds.position_sec));
     const playFrac = pos / dur;
     const cuePos = Math.min(dur, Math.max(0, ds.cue_point_sec));
-    const wf = waveformCache.get(ds.track_id);
-
-    const zRaw = deckZoom[deck];
-    const winSecs = (zRaw === null || dur <= WF_MIN_ZOOM_SECS + 0.2 || zRaw >= dur * 0.98)
-      ? null
-      : Math.min(dur, Math.max(WF_MIN_ZOOM_SECS, zRaw));
     const isFit = winSecs === null;
     refs.zoomFitBtn.textContent = isFit ? 'Fit' : `${winSecs.toFixed(winSecs < 10 ? 1 : 0)}s`;
 
@@ -2501,18 +2589,23 @@
     const viewEnd = isFit ? dur : pos + winSecs * 0.5;
     const viewSpan = Math.max(0.001, viewEnd - viewStart);
 
-    // 1. Overview Bar
+    // 1. Overview Bar (cached offscreen bitmap + dynamic playhead/bracket/markers)
     if (ov) {
-      const { ctx, w, h } = ov;
-      const cy = h / 2, maxHalf = Math.max(3, h * 0.42);
-      ctx.strokeStyle = 'rgba(255,255,255,0.08)'; ctx.lineWidth = 1;
-      ctx.beginPath(); ctx.moveTo(2, cy); ctx.lineTo(w - 2, cy); ctx.stroke();
-
+      const { ctx, w, h, dpr } = ov;
       if (wf && wf.count > 0) {
-        drawContinuousRgbWave(ctx, w, h, wf, dur, 0, dur, pos, maxHalf, cy);
+        const ovImg = getOverviewBitmap(wf, w, h, dpr);
+        ctx.drawImage(ovImg, 0, 0, w, h);
+        const pxDim = Math.min(w, Math.max(0, playFrac * w));
+        if (pxDim > 0) {
+          ctx.fillStyle = 'rgba(8,12,18,0.45)';
+          ctx.fillRect(0, 0, pxDim, h);
+        }
       } else {
+        const cy = h / 2, maxHalf = Math.max(3, h * 0.42);
         const px = playFrac * w;
         const hh = 0.2 * maxHalf;
+        ctx.strokeStyle = 'rgba(255,255,255,0.08)'; ctx.lineWidth = 1;
+        ctx.beginPath(); ctx.moveTo(2, cy); ctx.lineTo(w - 2, cy); ctx.stroke();
         ctx.fillStyle = deckAccent + '99';
         ctx.fillRect(0, cy - hh, px, hh * 2);
         ctx.fillStyle = trackCol + '66';
@@ -2695,11 +2788,14 @@
     if (loaded && !waveformCache.has(ds.track_id)) ensureWaveformFetched(ds.track_id);
 
     refs.root.classList.toggle('playing', Boolean(ds.is_playing));
-    refs.title.textContent = loaded ? (ds.title || 'Loaded Track') : 'Load track from dock below';
+    const nextTitle = loaded ? (ds.title || 'Loaded Track') : 'Load track from dock below';
+    if (refs.title.textContent !== nextTitle) refs.title.textContent = nextTitle;
     refs.title.classList.toggle('empty-title', !loaded);
-    refs.time.textContent = `${fmtTime(ds.position_sec)} / ${fmtTime(ds.duration_sec)} \u2022 ${Number(ds.pitch || 1).toFixed(2)}x`;
+    const nextTime = `${fmtTime(ds.position_sec)} / ${fmtTime(ds.duration_sec)} \u2022 ${Number(ds.pitch || 1).toFixed(2)}x`;
+    if (refs.time.textContent !== nextTime) refs.time.textContent = nextTime;
     refs.bpm.disabled = !loaded || ds.analyzing;
-    refs.bpm.textContent = ds.analyzing ? 'BPM...' : ds.effective_bpm ? `${Number(ds.effective_bpm).toFixed(2)} BPM` : '--.- BPM';
+    const nextBpm = ds.analyzing ? 'BPM...' : ds.effective_bpm ? `${Number(ds.effective_bpm).toFixed(2)} BPM` : '--.- BPM';
+    if (refs.bpm.textContent !== nextBpm) refs.bpm.textContent = nextBpm;
     refs.syncBtn.disabled = !ds.can_sync;
     refs.syncBtn.classList.toggle('active', Boolean(ds.synced));
     refs.syncBtn.setAttribute('aria-pressed', String(Boolean(ds.synced)));
@@ -2766,10 +2862,13 @@
       }
       const lvl = Math.min(1, Math.max(0, Number(ds.peak_level || 0) / 1.2));
       const lit = Math.round(lvl * 12);
-      st.meterSegs.forEach((seg, idx) => {
-        seg.classList.remove('on-low', 'on-mid', 'on-high');
-        if (idx < lit) seg.classList.add(idx >= 10 ? 'on-high' : idx >= 7 ? 'on-mid' : 'on-low');
-      });
+      if (st._lastLit !== lit) {
+        st._lastLit = lit;
+        st.meterSegs.forEach((seg, idx) => {
+          seg.classList.remove('on-low', 'on-mid', 'on-high');
+          if (idx < lit) seg.classList.add(idx >= 10 ? 'on-high' : idx >= 7 ? 'on-mid' : 'on-low');
+        });
+      }
     }
   }
 
@@ -2842,7 +2941,9 @@
   }
 
   window.addEventListener('resize', () => {
-    if (uiMode === 'dj') { drawDeckWaveform('A'); drawDeckWaveform('B'); }
+    lastWfSig.A = '';
+    lastWfSig.B = '';
+    if (uiMode === 'dj') { scheduleWaveformDraw('A'); scheduleWaveformDraw('B'); }
   });
 
   function scheduleReconnect() {
@@ -2874,11 +2975,11 @@
           applyPlaybackTick(msg.payload);
         } else if (msg.type === 'DjWaveform') {
           if (storeWaveformData(msg.payload)) {
-            if (uiMode === 'dj') drawDeckWaveform(msg.payload.deck === 'B' ? 'B' : 'A');
+            if (uiMode === 'dj') scheduleWaveformDraw(msg.payload.deck === 'B' ? 'B' : 'A');
           }
         } else if (msg.type === 'DjState') {
           latestDjState = msg.payload;
-          if (uiMode === 'dj') renderDjView();
+          if (uiMode === 'dj') scheduleDjRender();
         }
       } catch (_) {}
     };
