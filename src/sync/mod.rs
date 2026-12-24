@@ -174,6 +174,9 @@ pub struct DjDeckStateDto {
     pub delay_countdown_sec: Option<f32>,
     pub cue_point_sec: f32,
     pub loop_enabled: bool,
+    pub loop_start_sec: Option<f32>,
+    pub loop_end_sec: Option<f32>,
+    pub loop_beats: Option<f32>,
     pub hot_cues: [Option<f32>; 4],
     pub base_bpm: Option<f32>,
     pub beat_offset_sec: f32,
@@ -278,6 +281,29 @@ pub enum RemoteCommand {
     #[serde(rename = "dj_loop_toggle")]
     DjLoopToggle {
         deck: String,
+    },
+    #[serde(rename = "dj_loop_in")]
+    DjLoopIn {
+        deck: String,
+    },
+    #[serde(rename = "dj_loop_out")]
+    DjLoopOut {
+        deck: String,
+    },
+    #[serde(rename = "dj_loop_scale")]
+    DjLoopScale {
+        deck: String,
+        factor: f32,
+    },
+    #[serde(rename = "dj_loop_clear")]
+    DjLoopClear {
+        deck: String,
+    },
+    #[serde(rename = "dj_loop_range")]
+    DjLoopRange {
+        deck: String,
+        start_sec: f32,
+        end_sec: f32,
     },
     #[serde(rename = "dj_seek")]
     DjSeek {
@@ -576,6 +602,9 @@ impl SyncShared {
             delay_countdown_sec,
             cue_point_sec: round3(snap.cue_secs),
             loop_enabled: snap.loop_enabled,
+            loop_start_sec: snap.loop_start_secs.map(round3),
+            loop_end_sec: snap.loop_end_secs.map(round3),
+            loop_beats: snap.loop_beats,
             hot_cues,
             base_bpm: snap.base_bpm,
             beat_offset_sec: snap.beat_offset_secs,
@@ -1612,6 +1641,47 @@ fn handle_ws_command_with_holds(
                 shared.request_desktop_repaint();
             }
         }
+        RemoteCommand::DjLoopIn { deck } => {
+            if let Some(deck_id) = parse_deck(&deck) {
+                shared.audio.deck_set_loop_in(deck_id);
+                shared.broadcast_dj_state();
+                shared.request_desktop_repaint();
+            }
+        }
+        RemoteCommand::DjLoopOut { deck } => {
+            if let Some(deck_id) = parse_deck(&deck) {
+                shared.audio.deck_set_loop_out(deck_id);
+                shared.broadcast_dj_state();
+                shared.request_desktop_repaint();
+            }
+        }
+        RemoteCommand::DjLoopScale { deck, factor } => {
+            if let Some(deck_id) = parse_deck(&deck) {
+                shared.audio.deck_scale_loop(deck_id, factor);
+                shared.broadcast_dj_state();
+                shared.request_desktop_repaint();
+            }
+        }
+        RemoteCommand::DjLoopClear { deck } => {
+            if let Some(deck_id) = parse_deck(&deck) {
+                shared.audio.deck_clear_custom_loop(deck_id);
+                shared.broadcast_dj_state();
+                shared.request_desktop_repaint();
+            }
+        }
+        RemoteCommand::DjLoopRange {
+            deck,
+            start_sec,
+            end_sec,
+        } => {
+            if let Some(deck_id) = parse_deck(&deck) {
+                shared
+                    .audio
+                    .deck_set_custom_loop_range(deck_id, start_sec, end_sec);
+                shared.broadcast_dj_state();
+                shared.request_desktop_repaint();
+            }
+        }
         RemoteCommand::DjSeek { deck, position_sec } => {
             if let Some(deck_id) = parse_deck(&deck) {
                 shared.audio.deck_seek(deck_id, position_sec);
@@ -2029,6 +2099,11 @@ mod tests {
             r#"{"cmd":"dj_cue","deck":"A"}"#,
             r#"{"cmd":"dj_cue","deck":"B","set":true}"#,
             r#"{"cmd":"dj_loop_toggle","deck":"A"}"#,
+            r#"{"cmd":"dj_loop_in","deck":"A"}"#,
+            r#"{"cmd":"dj_loop_out","deck":"A"}"#,
+            r#"{"cmd":"dj_loop_scale","deck":"A","factor":0.5}"#,
+            r#"{"cmd":"dj_loop_clear","deck":"A"}"#,
+            r#"{"cmd":"dj_loop_range","deck":"B","start_sec":2.0,"end_sec":6.0}"#,
             r#"{"cmd":"dj_seek","deck":"B","position_sec":12.5}"#,
             r#"{"cmd":"dj_set_pitch","deck":"A","pitch":1.08}"#,
             r#"{"cmd":"dj_nudge","deck":"A","dir":-1}"#,
@@ -2053,7 +2128,7 @@ mod tests {
         ];
         for raw in cmds {
             let parsed = parse_ws_command(raw).unwrap_or_else(|e| panic!("failed {raw}: {e}"));
-            assert!(matches!(parsed, RemoteCommand::DjLoadTrack { .. } | RemoteCommand::DjPlayPause { .. } | RemoteCommand::DjStop { .. } | RemoteCommand::DjDelayPlay { .. } | RemoteCommand::DjCue { .. } | RemoteCommand::DjLoopToggle { .. } | RemoteCommand::DjSeek { .. } | RemoteCommand::DjSetPitch { .. } | RemoteCommand::DjNudge { .. } | RemoteCommand::DjSync { .. } | RemoteCommand::DjAnalyze { .. } | RemoteCommand::DjBpmHalf { .. } | RemoteCommand::DjBpmDouble { .. } | RemoteCommand::DjBpmTap { .. } | RemoteCommand::DjKeyLock { .. } | RemoteCommand::DjPflCue { .. } | RemoteCommand::DjEchoOut { .. } | RemoteCommand::DjHotCue { .. } | RemoteCommand::DjLoopRoll { .. } | RemoteCommand::DjSetEq { .. } | RemoteCommand::DjToggleKill { .. } | RemoteCommand::DjSetFilter { .. } | RemoteCommand::DjSetVolume { .. } | RemoteCommand::DjSetCrossfader { .. } | RemoteCommand::DjSetMode { .. }));
+            assert!(matches!(parsed, RemoteCommand::DjLoadTrack { .. } | RemoteCommand::DjPlayPause { .. } | RemoteCommand::DjStop { .. } | RemoteCommand::DjDelayPlay { .. } | RemoteCommand::DjCue { .. } | RemoteCommand::DjLoopToggle { .. } | RemoteCommand::DjLoopIn { .. } | RemoteCommand::DjLoopOut { .. } | RemoteCommand::DjLoopScale { .. } | RemoteCommand::DjLoopClear { .. } | RemoteCommand::DjLoopRange { .. } | RemoteCommand::DjSeek { .. } | RemoteCommand::DjSetPitch { .. } | RemoteCommand::DjNudge { .. } | RemoteCommand::DjSync { .. } | RemoteCommand::DjAnalyze { .. } | RemoteCommand::DjBpmHalf { .. } | RemoteCommand::DjBpmDouble { .. } | RemoteCommand::DjBpmTap { .. } | RemoteCommand::DjKeyLock { .. } | RemoteCommand::DjPflCue { .. } | RemoteCommand::DjEchoOut { .. } | RemoteCommand::DjHotCue { .. } | RemoteCommand::DjLoopRoll { .. } | RemoteCommand::DjSetEq { .. } | RemoteCommand::DjToggleKill { .. } | RemoteCommand::DjSetFilter { .. } | RemoteCommand::DjSetVolume { .. } | RemoteCommand::DjSetCrossfader { .. } | RemoteCommand::DjSetMode { .. }));
         }
     }
 

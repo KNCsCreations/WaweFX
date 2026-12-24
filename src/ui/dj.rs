@@ -332,7 +332,7 @@ fn render_deck_panel(
     );
 
     let transport_h = 26.0;
-    let perf_h = 44.0;
+    let perf_h = 66.0;
     let waveform_rect = Rect::from_min_max(
         main_rect.min,
         Pos2::new(
@@ -1262,6 +1262,49 @@ fn render_waveform_scrubber(
         );
     }
 
+    // Overview custom loop / armed IN region
+    let loop_emerald = Color32::from_rgb(52, 211, 153);
+    let loop_amber = Color32::from_rgb(251, 191, 36);
+    if let (Some(ls), Some(le)) = (snap.loop_start_secs, snap.loop_end_secs) {
+        let lx0 = overview_rect.min.x + (ls / dur).clamp(0.0, 1.0) * overview_rect.width();
+        let lx1 = overview_rect.min.x + (le / dur).clamp(0.0, 1.0) * overview_rect.width();
+        if lx1 > lx0 + 0.5 {
+            let alpha = if snap.loop_enabled { 56 } else { 22 };
+            ov_p.rect_filled(
+                Rect::from_min_max(
+                    Pos2::new(lx0, overview_rect.min.y),
+                    Pos2::new(lx1, overview_rect.max.y),
+                ),
+                CornerRadius::ZERO,
+                Color32::from_rgba_unmultiplied(
+                    loop_emerald.r(),
+                    loop_emerald.g(),
+                    loop_emerald.b(),
+                    alpha,
+                ),
+            );
+            let edge_col = if snap.loop_enabled {
+                loop_emerald
+            } else {
+                dim_color(loop_emerald, 0.55)
+            };
+            ov_p.line_segment(
+                [Pos2::new(lx0, overview_rect.min.y), Pos2::new(lx0, overview_rect.max.y)],
+                Stroke::new(1.5_f32, edge_col),
+            );
+            ov_p.line_segment(
+                [Pos2::new(lx1, overview_rect.min.y), Pos2::new(lx1, overview_rect.max.y)],
+                Stroke::new(1.5_f32, edge_col),
+            );
+        }
+    } else if let Some(ls) = snap.loop_start_secs {
+        let lx = overview_rect.min.x + (ls / dur).clamp(0.0, 1.0) * overview_rect.width();
+        ov_p.line_segment(
+            [Pos2::new(lx, overview_rect.min.y), Pos2::new(lx, overview_rect.max.y)],
+            Stroke::new(1.5_f32, loop_amber),
+        );
+    }
+
     // Highlighted viewport bracket on overview when zoomed.
     if !is_fit {
         let win_x0 = overview_rect.min.x + (view_start.clamp(0.0, dur) / dur) * overview_rect.width();
@@ -1491,6 +1534,136 @@ fn render_waveform_scrubber(
         }
     }
 
+    // Custom loop region & live Shift+Drag beat-quantized preview on zoomed waveform
+    let loop_sel_id = egui::Id::new(("dj_wf_loop_sel", deck.index()));
+    let active_loop_sel: Option<(f32, f32)> = ui.ctx().data(|d| d.get_temp(loop_sel_id));
+    if let (Some(ls), Some(le)) = (snap.loop_start_secs, snap.loop_end_secs) {
+        let lx0 = time_to_x(ls.clamp(0.0, dur));
+        let lx1 = time_to_x(le.clamp(0.0, dur));
+        if lx1 > zoom_rect.min.x && lx0 < zoom_rect.max.x {
+            let alpha = if snap.loop_enabled { 48 } else { 18 };
+            let edge_col = if snap.loop_enabled {
+                loop_emerald
+            } else {
+                dim_color(loop_emerald, 0.55)
+            };
+            let cx0 = lx0.max(zoom_rect.min.x);
+            let cx1 = lx1.min(zoom_rect.max.x);
+            if cx1 > cx0 {
+                zp.rect_filled(
+                    Rect::from_min_max(
+                        Pos2::new(cx0, zoom_rect.min.y),
+                        Pos2::new(cx1, zoom_rect.max.y),
+                    ),
+                    CornerRadius::ZERO,
+                    Color32::from_rgba_unmultiplied(
+                        loop_emerald.r(),
+                        loop_emerald.g(),
+                        loop_emerald.b(),
+                        alpha,
+                    ),
+                );
+            }
+            if lx0 >= zoom_rect.min.x - 1.0 && lx0 <= zoom_rect.max.x + 1.0 {
+                zp.line_segment(
+                    [Pos2::new(lx0, zoom_rect.min.y), Pos2::new(lx0, zoom_rect.max.y)],
+                    Stroke::new(2.0_f32, edge_col),
+                );
+            }
+            if lx1 >= zoom_rect.min.x - 1.0 && lx1 <= zoom_rect.max.x + 1.0 {
+                zp.line_segment(
+                    [Pos2::new(lx1, zoom_rect.min.y), Pos2::new(lx1, zoom_rect.max.y)],
+                    Stroke::new(2.0_f32, edge_col),
+                );
+            }
+            let badge_txt = snap
+                .loop_beats
+                .map(format_loop_beats)
+                .unwrap_or_else(|| "LOOP".to_string());
+            let badge_w = if badge_txt.len() >= 4 { 32.0 } else { 24.0 };
+            let badge_x = lx0.max(zoom_rect.min.x + 2.0);
+            if badge_x + badge_w <= cx1 + 2.0 && badge_x + badge_w <= zoom_rect.max.x {
+                let badge = Rect::from_min_size(
+                    Pos2::new(badge_x + 2.0, zoom_rect.min.y + 3.0),
+                    Vec2::new(badge_w, 13.0),
+                );
+                zp.rect_filled(badge, CornerRadius::same(3), edge_col);
+                zp.text(
+                    badge.center(),
+                    egui::Align2::CENTER_CENTER,
+                    badge_txt,
+                    egui::FontId::monospace(8.5),
+                    contrast_fg(loop_emerald),
+                );
+            }
+        }
+    } else if let Some(ls) = snap.loop_start_secs {
+        let lx = time_to_x(ls.clamp(0.0, dur));
+        if lx >= zoom_rect.min.x - 1.0 && lx <= zoom_rect.max.x + 1.0 {
+            zp.line_segment(
+                [Pos2::new(lx, zoom_rect.min.y), Pos2::new(lx, zoom_rect.max.y)],
+                Stroke::new(2.0_f32, loop_amber),
+            );
+            let flag = Rect::from_min_size(
+                Pos2::new(lx + 2.0, zoom_rect.min.y + 3.0),
+                Vec2::new(18.0, 12.0),
+            );
+            zp.rect_filled(flag, CornerRadius::same(2), loop_amber);
+            zp.text(
+                flag.center(),
+                egui::Align2::CENTER_CENTER,
+                "IN",
+                egui::FontId::monospace(8.0),
+                contrast_fg(loop_amber),
+            );
+        }
+    }
+
+    if let Some((sel_a, sel_b)) = active_loop_sel
+        && let Some((qs, qe, qbeats)) =
+            crate::audio::mixer::quantize_loop_range_secs(sel_a, sel_b, snap.grid(), dur)
+    {
+        let px0 = time_to_x(qs).max(zoom_rect.min.x);
+        let px1 = time_to_x(qe).min(zoom_rect.max.x);
+        if px1 > px0 {
+            let preview_rect = Rect::from_min_max(
+                Pos2::new(px0, zoom_rect.min.y),
+                Pos2::new(px1, zoom_rect.max.y),
+            );
+            zp.rect_filled(
+                preview_rect,
+                CornerRadius::ZERO,
+                Color32::from_rgba_unmultiplied(
+                    loop_emerald.r(),
+                    loop_emerald.g(),
+                    loop_emerald.b(),
+                    68,
+                ),
+            );
+            zp.rect_stroke(
+                preview_rect,
+                CornerRadius::ZERO,
+                Stroke::new(1.5_f32, loop_emerald),
+                StrokeKind::Inside,
+            );
+            let label = qbeats
+                .map(|b| format!("LOOP {}", format_loop_beats(b)))
+                .unwrap_or_else(|| "LOOP".to_string());
+            let badge = Rect::from_min_size(
+                Pos2::new(px0 + 3.0, zoom_rect.min.y + 3.0),
+                Vec2::new(if label.len() > 6 { 54.0 } else { 36.0 }, 14.0),
+            );
+            zp.rect_filled(badge, CornerRadius::same(3), loop_emerald);
+            zp.text(
+                badge.center(),
+                egui::Align2::CENTER_CENTER,
+                label,
+                egui::FontId::monospace(8.5),
+                contrast_fg(loop_emerald),
+            );
+        }
+    }
+
     // Clean crisp playhead (centered when zoomed) without harsh thick white glow.
     let zp_min_x = zoom_rect.min.x + 1.5;
     let zp_max_x = (zoom_rect.max.x - 1.5).max(zp_min_x);
@@ -1586,8 +1759,36 @@ fn render_waveform_scrubber(
     }
 
     let drag_id = egui::Id::new(("dj_wf_drag", deck.index()));
+    let shift_down = ui.input(|i| i.modifiers.shift);
+    let time_at_x = |x: f32| {
+        (view_start + ((x - zoom_rect.min.x) / zoom_rect.width().max(1.0)) * view_span)
+            .clamp(0.0, dur)
+    };
     if !pill_interacted {
-        if is_fit {
+        if zoom_resp.drag_started()
+            && shift_down
+            && let Some(pos) = zoom_resp.interact_pointer_pos()
+        {
+            let t = time_at_x(pos.x);
+            ui.ctx().data_mut(|d| d.insert_temp(loop_sel_id, (t, t)));
+            ui.ctx().request_repaint();
+        } else if let Some((anchor, prev_cur)) = active_loop_sel {
+            let cur = zoom_resp
+                .interact_pointer_pos()
+                .map(|p| time_at_x(p.x))
+                .unwrap_or(prev_cur);
+            if zoom_resp.dragged() {
+                ui.ctx().data_mut(|d| d.insert_temp(loop_sel_id, (anchor, cur)));
+                ui.ctx().request_repaint();
+            } else if zoom_resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down()) {
+                let min_span_px = ((cur - anchor).abs() / view_span) * zoom_rect.width();
+                if (cur - anchor).abs() >= 0.05 || min_span_px >= 6.0 {
+                    audio.deck_set_custom_loop_range(deck, anchor, cur);
+                }
+                ui.ctx().data_mut(|d| d.remove::<(f32, f32)>(loop_sel_id));
+                ui.ctx().request_repaint();
+            }
+        } else if is_fit {
             if (zoom_resp.clicked() || zoom_resp.dragged())
                 && let Some(pos) = zoom_resp.interact_pointer_pos()
             {
@@ -1615,9 +1816,7 @@ fn render_waveform_scrubber(
             } else if zoom_resp.clicked()
                 && let Some(pos) = zoom_resp.interact_pointer_pos()
             {
-                let target = (view_start
-                    + ((pos.x - zoom_rect.min.x) / zoom_rect.width().max(1.0)) * window_secs)
-                    .clamp(0.0, dur);
+                let target = time_at_x(pos.x);
                 audio.deck_seek(deck, target);
                 ui.ctx().request_repaint();
             }
@@ -1637,16 +1836,28 @@ fn render_waveform_scrubber(
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text("Zoom in");
     zoom_resp
-        .on_hover_cursor(if is_fit {
+        .on_hover_cursor(if active_loop_sel.is_some() || shift_down {
+            egui::CursorIcon::Text
+        } else if is_fit {
             egui::CursorIcon::PointingHand
         } else {
             egui::CursorIcon::Grab
         })
         .on_hover_text(if is_fit {
-            "Click or drag to scrub • Scroll to zoom"
+            "Click or drag to scrub • Shift+Drag to beat-loop • Scroll to zoom"
         } else {
-            "Drag to scrub • Click to jump • Scroll to zoom"
+            "Drag to scrub • Click to jump • Shift+Drag to beat-loop • Scroll to zoom"
         });
+}
+
+fn format_loop_beats(beats: f32) -> String {
+    if (beats - 0.25).abs() < 0.01 {
+        "1/4B".to_string()
+    } else if (beats - 0.5).abs() < 0.01 {
+        "1/2B".to_string()
+    } else {
+        format!("{}B", beats.round() as u32)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1666,11 +1877,15 @@ fn render_performance_pads(
     let loaded = snap.sound_id.is_some();
     let m_deck = deck_id_to_midi_deck(deck);
     let shift_down = ui.input(|i| i.modifiers.shift);
-    let row_h = 20.0;
+    let row_h = 19.0;
     let hc_row = Rect::from_min_size(rect.min, Vec2::new(rect.width(), row_h));
-    let roll_row = Rect::from_min_max(
+    let roll_row = Rect::from_min_size(
         Pos2::new(rect.min.x, hc_row.max.y + 4.0),
-        Pos2::new(rect.max.x, (hc_row.max.y + 4.0 + row_h).min(rect.max.y)),
+        Vec2::new(rect.width(), row_h),
+    );
+    let loop_row = Rect::from_min_max(
+        Pos2::new(rect.min.x, roll_row.max.y + 4.0),
+        Pos2::new(rect.max.x, (roll_row.max.y + 4.0 + row_h).min(rect.max.y)),
     );
 
     // Row 1: 4 Hot Cues (click empty to store, click active to jump & play, right-click/Shift+click to clear)
@@ -1860,6 +2075,138 @@ fn render_performance_pads(
         });
         audio.deck_set_loop_roll(deck, cur_local_roll);
     }
+
+    // Row 3: Beat-Quantized Custom Loop (IN / OUT / ÷2 / ×2 / Clear)
+    let loop_emerald = Color32::from_rgb(52, 211, 153);
+    let loop_amber = Color32::from_rgb(251, 191, 36);
+    let has_in = snap.loop_start_secs.is_some();
+    let has_custom = has_in && snap.loop_end_secs.is_some();
+    let in_pending = has_in && !has_custom;
+    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(loop_row), |ui| {
+        ui.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.label(
+                egui::RichText::new("LOOP")
+                    .size(9.0)
+                    .strong()
+                    .color(dim_color(text_col, 0.65)),
+            );
+            let avail_w = (loop_row.width() - 36.0 - 16.0).max(96.0);
+            let btn_w = (avail_w / 5.0).clamp(20.0, 42.0);
+            let draw_loop_btn = |ui: &mut egui::Ui, label: &str, w: f32, enabled: bool, fill: Color32, fg: Color32, tip: &str| {
+                let (btn_rect, resp) =
+                    ui.allocate_exact_size(Vec2::new(w, 18.0), Sense::click());
+                ui.painter().rect_filled(btn_rect, CornerRadius::same(4), fill);
+                ui.painter().text(
+                    btn_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    label,
+                    egui::FontId::monospace(9.0),
+                    fg,
+                );
+                let resp = resp.on_hover_text(tip);
+                if enabled {
+                    resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+                } else {
+                    false
+                }
+            };
+
+            let in_fill = if has_custom && snap.loop_enabled {
+                loop_emerald
+            } else if in_pending {
+                loop_amber
+            } else {
+                surface
+            };
+            let in_fg = if (has_custom && snap.loop_enabled) || in_pending {
+                contrast_fg(in_fill)
+            } else if loaded {
+                text_col
+            } else {
+                dim_color(text_col, 0.35)
+            };
+            if draw_loop_btn(
+                ui,
+                "IN",
+                btn_w,
+                loaded,
+                in_fill,
+                in_fg,
+                "Set beat-snapped loop IN point at playhead",
+            ) {
+                audio.deck_set_loop_in(deck);
+            }
+
+            let out_fill = if has_custom && snap.loop_enabled {
+                loop_emerald
+            } else {
+                surface
+            };
+            let out_fg = if has_custom && snap.loop_enabled {
+                contrast_fg(loop_emerald)
+            } else if loaded {
+                text_col
+            } else {
+                dim_color(text_col, 0.35)
+            };
+            if draw_loop_btn(
+                ui,
+                "OUT",
+                btn_w,
+                loaded,
+                out_fill,
+                out_fg,
+                "Lock beat-quantized loop OUT point and start looping",
+            ) {
+                audio.deck_set_loop_out(deck);
+            }
+
+            let scale_fg = if loaded {
+                text_col
+            } else {
+                dim_color(text_col, 0.35)
+            };
+            if draw_loop_btn(
+                ui,
+                "÷2",
+                btn_w,
+                loaded,
+                surface,
+                scale_fg,
+                "Halve beat-quantized loop length (or start a 2-beat loop)",
+            ) {
+                audio.deck_scale_loop(deck, 0.5);
+            }
+            if draw_loop_btn(
+                ui,
+                "×2",
+                btn_w,
+                loaded,
+                surface,
+                scale_fg,
+                "Double beat-quantized loop length (or start a 4-beat loop)",
+            ) {
+                audio.deck_scale_loop(deck, 2.0);
+            }
+            let clear_fg = if has_in {
+                Color32::from_rgb(248, 113, 113)
+            } else {
+                dim_color(text_col, 0.3)
+            };
+            if draw_loop_btn(
+                ui,
+                "×",
+                btn_w,
+                has_in,
+                surface,
+                clear_fg,
+                "Clear custom loop and restore trim bounds",
+            ) {
+                audio.deck_clear_custom_loop(deck);
+            }
+        });
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2019,23 +2366,37 @@ fn render_deck_transport(
             }
 
             let loop_fill = if snap.loop_enabled {
-                deck_accent
+                if snap.loop_end_secs.is_some() {
+                    Color32::from_rgb(52, 211, 153)
+                } else {
+                    deck_accent
+                }
             } else {
                 surface
             };
             let loop_fg = if snap.loop_enabled {
-                contrast_fg(deck_accent)
+                contrast_fg(loop_fill)
             } else {
                 text_col
+            };
+            let loop_text = match snap.loop_beats {
+                Some(b) if compact => format_loop_beats(b),
+                Some(b) => format!("Loop {}", format_loop_beats(b)),
+                None => "Loop".to_string(),
+            };
+            let loop_tip = if snap.loop_end_secs.is_some() {
+                "Toggle custom beat-quantized loop (Right-click to clear)"
+            } else {
+                "Loop track between trim bounds (or full track)"
             };
             let loop_resp = ui
                 .add_enabled(
                     loaded || midi_learn.active,
-                    egui::Button::new(egui::RichText::new("Loop").color(loop_fg))
+                    egui::Button::new(egui::RichText::new(loop_text).color(loop_fg))
                         .fill(loop_fill)
-                        .min_size(Vec2::new(if compact { 34.0 } else { 38.0 }, 24.0)),
+                        .min_size(Vec2::new(if compact { 34.0 } else { 42.0 }, 24.0)),
                 )
-                .on_hover_text("Loop track between trim bounds (or full track)");
+                .on_hover_text(loop_tip);
             if !midi_learn::handle_learn_response(
                 ui,
                 loop_resp.rect,
@@ -2044,9 +2405,12 @@ fn render_deck_transport(
                 midi_learn,
                 &mut action.midi_learn,
             ) && loaded
-                && loop_resp.clicked()
             {
-                audio.deck_toggle_loop(deck);
+                if loop_resp.secondary_clicked() && snap.loop_start_secs.is_some() {
+                    audio.deck_clear_custom_loop(deck);
+                } else if loop_resp.clicked() {
+                    audio.deck_toggle_loop(deck);
+                }
             }
         });
     });

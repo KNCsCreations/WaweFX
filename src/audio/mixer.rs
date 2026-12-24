@@ -668,8 +668,14 @@ struct SharedDeckState {
     pos_frames_bits: AtomicU64,
     cue_frame_bits: AtomicU64,
     total_frames: AtomicUsize,
+    trim_start_frame: AtomicUsize,
+    trim_end_frame: AtomicUsize,
     loop_start_frame: AtomicUsize,
     loop_end_frame: AtomicUsize,
+    custom_loop_active: AtomicBool,
+    loop_in_frame_bits: AtomicU64,
+    custom_loop_beats_bits: AtomicU32,
+    loop_epoch: AtomicU64,
     is_playing: AtomicBool,
     loop_enabled: AtomicBool,
     pitch_bits: AtomicU32,
@@ -705,8 +711,14 @@ impl SharedDeckState {
             pos_frames_bits: AtomicU64::new(0.0f64.to_bits()),
             cue_frame_bits: AtomicU64::new(0.0f64.to_bits()),
             total_frames: AtomicUsize::new(0),
+            trim_start_frame: AtomicUsize::new(0),
+            trim_end_frame: AtomicUsize::new(0),
             loop_start_frame: AtomicUsize::new(0),
             loop_end_frame: AtomicUsize::new(0),
+            custom_loop_active: AtomicBool::new(false),
+            loop_in_frame_bits: AtomicU64::new(f64::NAN.to_bits()),
+            custom_loop_beats_bits: AtomicU32::new(0.0f32.to_bits()),
+            loop_epoch: AtomicU64::new(0),
             is_playing: AtomicBool::new(false),
             loop_enabled: AtomicBool::new(false),
             pitch_bits: AtomicU32::new(1.0f32.to_bits()),
@@ -821,6 +833,7 @@ struct StreamDeckState {
     local_load_epoch: u64,
     local_seek_epoch: u64,
     local_roll_epoch: u64,
+    local_loop_epoch: u64,
     launch_wait_frames: f64,
     sound: Option<ActiveSound>,
     pos_frames: f64,
@@ -849,8 +862,118 @@ struct StreamDeckState {
     last_raw_sample: (f32, f32),
 }
 
+const MUSICAL_LOOP_BEATS: [f32; 9] = [0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0];
+const MIN_UNQUANTIZED_LOOP_FRAMES: usize = (TARGET_SAMPLE_RATE as usize) / 20;
+
 fn frames_per_beat(grid: BeatGrid) -> f64 {
     60.0 * TARGET_SAMPLE_RATE as f64 / grid.bpm as f64
+}
+
+fn snap_frame_to_beat(raw_frame: f64, grid: BeatGrid, total_frames: usize) -> f64 {
+    if total_frames == 0 {
+        return 0.0;
+    }
+    let fpb = frames_per_beat(grid);
+    let offset = grid.offset_secs as f64 * TARGET_SAMPLE_RATE as f64;
+    let max_frame = total_frames.saturating_sub(1) as f64;
+    let k = ((raw_frame - offset) / fpb).round();
+    let snapped = offset + k * fpb;
+    if snapped < 0.0 {
+        let mut s = snapped;
+        while s < 0.0 && s + fpb <= max_frame {
+            s += fpb;
+        }
+        s.clamp(0.0, max_frame)
+    } else if snapped > max_frame {
+        let mut s = snapped;
+        while s > max_frame && s - fpb >= 0.0 {
+            s -= fpb;
+        }
+        s.clamp(0.0, max_frame)
+    } else {
+        snapped
+    }
+}
+
+fn nearest_musical_beats(raw_beats: f64) -> f32 {
+    let clamped = raw_beats.clamp(0.25, 64.0);
+    let log_raw = clamped.log2();
+    *MUSICAL_LOOP_BEATS
+        .iter()
+        .min_by(|a, b| {
+            let da = ((**a as f64).log2() - log_raw).abs();
+            let db = ((**b as f64).log2() - log_raw).abs();
+            da.total_cmp(&db)
+        })
+        .unwrap_or(&4.0)
+}
+
+fn quantize_loop_range(
+    raw_start_frame: f64,
+    raw_end_frame: f64,
+    grid: Option<BeatGrid>,
+    total_frames: usize,
+) -> Option<(usize, usize, Option<f32>)> {
+    if total_frames < 2 {
+        return None;
+    }
+    let (a, b) = if raw_start_frame <= raw_end_frame {
+        (raw_start_frame, raw_end_frame)
+    } else {
+        (raw_end_frame, raw_start_frame)
+    };
+    let max_frame = total_frames.saturating_sub(1) as f64;
+    let a = a.clamp(0.0, max_frame);
+    let b = b.clamp(0.0, total_frames as f64);
+
+    if let Some(g) = grid {
+        let fpb = frames_per_beat(g);
+        let start_f = snap_frame_to_beat(a, g, total_frames);
+        let raw_beats = (b - start_f).max(0.0) / fpb;
+        let preferred = nearest_musical_beats(raw_beats);
+        let start = (start_f.round() as usize).min(total_frames.saturating_sub(2));
+        let remaining = total_frames - start;
+
+        let chosen_beats = if ((preferred as f64) * fpb).round() as usize <= remaining {
+            preferred
+        } else {
+            MUSICAL_LOOP_BEATS
+                .iter()
+                .rev()
+                .copied()
+                .find(|&cand| ((cand as f64) * fpb).round() as usize <= remaining)
+                .unwrap_or(0.25)
+        };
+        let len = ((chosen_beats as f64) * fpb).round().max(1.0) as usize;
+        if start + len <= total_frames {
+            return Some((start, start + len, Some(chosen_beats)));
+        }
+        let end = total_frames.max(start + 1);
+        return Some((start, end, None));
+    }
+
+    let min_len = MIN_UNQUANTIZED_LOOP_FRAMES.min(total_frames);
+    let start = (a.round() as usize).min(total_frames.saturating_sub(min_len));
+    let end = (b.round() as usize)
+        .max(start + min_len)
+        .min(total_frames);
+    (end > start).then_some((start, end, None))
+}
+
+/// Beat-quantizes a custom loop range in seconds using the same rules as the audio engine.
+pub(crate) fn quantize_loop_range_secs(
+    start_secs: f32,
+    end_secs: f32,
+    grid: Option<BeatGrid>,
+    duration_secs: f32,
+) -> Option<(f32, f32, Option<f32>)> {
+    if !start_secs.is_finite() || !end_secs.is_finite() || !duration_secs.is_finite() || duration_secs <= 0.0 {
+        return None;
+    }
+    let sr = TARGET_SAMPLE_RATE as f64;
+    let total = (duration_secs as f64 * sr).round() as usize;
+    let (s, e, beats) = quantize_loop_range(start_secs as f64 * sr, end_secs as f64 * sr, grid, total)?;
+    Some(((s as f64 / sr) as f32, (e as f64 / sr) as f32, beats))
 }
 
 fn beat_phase(grid: BeatGrid, cursor: f64) -> f64 {
@@ -941,6 +1064,10 @@ fn sync_deck_pair(
     } else {
         (0, follower.total_frames)
     };
+    if loops[i] && (end.saturating_sub(start) as f64) < frames_per_beat(grid) * 0.95 {
+        // Sub-beat custom loops (1/4, 1/2 beat) keep tempo synced without phase-jumping out of the slice.
+        return;
+    }
     let (delta, period) = sync_phase(
         reference,
         master_pos,
@@ -985,7 +1112,8 @@ fn sync_fallback_pair(shared: &SharedMixerState) {
     };
     let pos = f64::from_bits(follower.pos_frames_bits.load(Ordering::Acquire));
     let master_pos = f64::from_bits(master.pos_frames_bits.load(Ordering::Acquire));
-    let (start, end) = if follower.loop_enabled.load(Ordering::Acquire) {
+    let loop_on = follower.loop_enabled.load(Ordering::Acquire);
+    let (start, end) = if loop_on {
         (
             follower.loop_start_frame.load(Ordering::Acquire),
             follower.loop_end_frame.load(Ordering::Acquire),
@@ -993,6 +1121,9 @@ fn sync_fallback_pair(shared: &SharedMixerState) {
     } else {
         (0, follower.total_frames.load(Ordering::Acquire))
     };
+    if loop_on && (end.saturating_sub(start) as f64) < frames_per_beat(grid) * 0.95 {
+        return;
+    }
     let (delta, period) = sync_phase(reference, master_pos, grid, pos, end.saturating_sub(start));
     if let Some(target) = aligned_frame(pos, delta, period, start, end) {
         follower
@@ -1010,6 +1141,7 @@ impl StreamDeckState {
             local_load_epoch: 0,
             local_seek_epoch: 0,
             local_roll_epoch: 0,
+            local_loop_epoch: 0,
             launch_wait_frames: 0.0,
             sound: None,
             pos_frames: 0.0,
@@ -1136,6 +1268,30 @@ impl StreamDeckState {
             self.local_load_epoch = le;
             self.local_seek_epoch = shared_deck.load_seek_epoch.load(Ordering::Acquire);
             self.local_roll_epoch = shared_deck.roll_epoch.load(Ordering::Acquire);
+            self.local_loop_epoch = shared_deck.loop_epoch.load(Ordering::Acquire);
+        }
+
+        let lpe = shared_deck.loop_epoch.load(Ordering::Acquire);
+        if lpe != self.local_loop_epoch {
+            self.loop_start_frame = shared_deck.loop_start_frame.load(Ordering::Acquire);
+            self.loop_end_frame = shared_deck.loop_end_frame.load(Ordering::Acquire);
+            if shared_deck.loop_enabled.load(Ordering::Acquire)
+                && !self.roll_active
+                && self.loop_end_frame > self.loop_start_frame
+            {
+                let start = self.loop_start_frame as f64;
+                let end = self.loop_end_frame as f64;
+                if self.pos_frames < start || self.pos_frames >= end {
+                    let old_cursor = self.active_audible_cursor();
+                    let span = (end - start).max(1.0);
+                    let wrapped = start + (self.pos_frames - start).rem_euclid(span);
+                    self.pos_frames = wrapped;
+                    self.slip_pos_frames = wrapped;
+                    self.trigger_jump_xfade(old_cursor);
+                    self.sola.reset();
+                }
+            }
+            self.local_loop_epoch = lpe;
         }
 
         let se = shared_deck.seek_epoch.load(Ordering::Acquire);
@@ -2221,8 +2377,18 @@ impl AudioBackend for SoftwareMixerBackend {
 
         state.is_playing.store(false, Ordering::Release);
         state.total_frames.store(total, Ordering::Release);
+        state.trim_start_frame.store(trim_s, Ordering::Release);
+        state.trim_end_frame.store(trim_e, Ordering::Release);
         state.loop_start_frame.store(trim_s, Ordering::Release);
         state.loop_end_frame.store(trim_e, Ordering::Release);
+        state.custom_loop_active.store(false, Ordering::Release);
+        state
+            .loop_in_frame_bits
+            .store(f64::NAN.to_bits(), Ordering::Release);
+        state
+            .custom_loop_beats_bits
+            .store(0.0f32.to_bits(), Ordering::Release);
+        state.loop_epoch.fetch_add(1, Ordering::AcqRel);
         let init_frame = trim_s as f64;
         state
             .pos_frames_bits
@@ -2261,8 +2427,18 @@ impl AudioBackend for SoftwareMixerBackend {
         let state = &self.shared.decks[deck.index()];
         state.is_playing.store(false, Ordering::Release);
         state.total_frames.store(0, Ordering::Release);
+        state.trim_start_frame.store(0, Ordering::Release);
+        state.trim_end_frame.store(0, Ordering::Release);
         state.loop_start_frame.store(0, Ordering::Release);
         state.loop_end_frame.store(0, Ordering::Release);
+        state.custom_loop_active.store(false, Ordering::Release);
+        state
+            .loop_in_frame_bits
+            .store(f64::NAN.to_bits(), Ordering::Release);
+        state
+            .custom_loop_beats_bits
+            .store(0.0f32.to_bits(), Ordering::Release);
+        state.loop_epoch.fetch_add(1, Ordering::AcqRel);
         state
             .pos_frames_bits
             .store(0.0f64.to_bits(), Ordering::Release);
@@ -2431,6 +2607,211 @@ impl AudioBackend for SoftwareMixerBackend {
         }
     }
 
+    fn deck_set_loop_in(&self, deck: DeckId) {
+        let state = &self.shared.decks[deck.index()];
+        let total = state.total_frames.load(Ordering::Acquire);
+        if total < 2 {
+            return;
+        }
+        let pos = f64::from_bits(state.pos_frames_bits.load(Ordering::Acquire))
+            .clamp(0.0, total.saturating_sub(1) as f64);
+        let snapped = state
+            .grid()
+            .map(|g| snap_frame_to_beat(pos, g, total))
+            .unwrap_or(pos);
+        state
+            .loop_in_frame_bits
+            .store(snapped.to_bits(), Ordering::Release);
+        if state.custom_loop_active.swap(false, Ordering::AcqRel) {
+            state.loop_enabled.store(false, Ordering::Release);
+            let ts = state.trim_start_frame.load(Ordering::Acquire);
+            let te = state.trim_end_frame.load(Ordering::Acquire);
+            state.loop_start_frame.store(ts, Ordering::Release);
+            state.loop_end_frame.store(te, Ordering::Release);
+            state
+                .custom_loop_beats_bits
+                .store(0.0f32.to_bits(), Ordering::Release);
+            state.loop_epoch.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    fn deck_set_loop_out(&self, deck: DeckId) {
+        let state = &self.shared.decks[deck.index()];
+        let total = state.total_frames.load(Ordering::Acquire);
+        if total < 2 {
+            return;
+        }
+        let grid = state.grid();
+        let pos = f64::from_bits(state.pos_frames_bits.load(Ordering::Acquire))
+            .clamp(0.0, total.saturating_sub(1) as f64);
+        let armed_in = f64::from_bits(state.loop_in_frame_bits.load(Ordering::Acquire));
+        let half_beat_or_small = grid
+            .map(|g| frames_per_beat(g) * 0.5)
+            .unwrap_or(MIN_UNQUANTIZED_LOOP_FRAMES as f64 * 0.5);
+
+        let (raw_s, raw_e) = if armed_in.is_finite() && pos >= armed_in - half_beat_or_small {
+            (armed_in, pos.max(armed_in + 1.0))
+        } else if let Some(g) = grid {
+            let start = snap_frame_to_beat(pos, g, total);
+            (start, start + 4.0 * frames_per_beat(g))
+        } else {
+            (pos, pos + 2.0 * TARGET_SAMPLE_RATE as f64)
+        };
+
+        let Some((ls, le, beats)) = quantize_loop_range(raw_s, raw_e, grid, total) else {
+            return;
+        };
+        state
+            .loop_in_frame_bits
+            .store((ls as f64).to_bits(), Ordering::Release);
+        state.loop_start_frame.store(ls, Ordering::Release);
+        state.loop_end_frame.store(le, Ordering::Release);
+        state
+            .custom_loop_beats_bits
+            .store(beats.unwrap_or(0.0).to_bits(), Ordering::Release);
+        state.custom_loop_active.store(true, Ordering::Release);
+        state.loop_enabled.store(true, Ordering::Release);
+        if le > ls && (pos < ls as f64 || pos >= le as f64) {
+            let wrapped = ls as f64 + (pos - ls as f64).rem_euclid((le - ls) as f64);
+            state
+                .pos_frames_bits
+                .store(wrapped.to_bits(), Ordering::Release);
+        }
+        state.loop_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn deck_set_custom_loop_range(&self, deck: DeckId, start_secs: f32, end_secs: f32) {
+        let state = &self.shared.decks[deck.index()];
+        let total = state.total_frames.load(Ordering::Acquire);
+        if total < 2 || !start_secs.is_finite() || !end_secs.is_finite() {
+            return;
+        }
+        let sr = TARGET_SAMPLE_RATE as f64;
+        let Some((ls, le, beats)) =
+            quantize_loop_range(start_secs as f64 * sr, end_secs as f64 * sr, state.grid(), total)
+        else {
+            return;
+        };
+        state
+            .loop_in_frame_bits
+            .store((ls as f64).to_bits(), Ordering::Release);
+        state.loop_start_frame.store(ls, Ordering::Release);
+        state.loop_end_frame.store(le, Ordering::Release);
+        state
+            .custom_loop_beats_bits
+            .store(beats.unwrap_or(0.0).to_bits(), Ordering::Release);
+        state.custom_loop_active.store(true, Ordering::Release);
+        state.loop_enabled.store(true, Ordering::Release);
+        let pos = f64::from_bits(state.pos_frames_bits.load(Ordering::Acquire));
+        if le > ls && (pos < ls as f64 || pos >= le as f64) {
+            let wrapped = ls as f64 + (pos - ls as f64).rem_euclid((le - ls) as f64);
+            state
+                .pos_frames_bits
+                .store(wrapped.to_bits(), Ordering::Release);
+        }
+        state.loop_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn deck_scale_loop(&self, deck: DeckId, factor: f32) {
+        if !factor.is_finite() || factor <= 0.0 {
+            return;
+        }
+        let state = &self.shared.decks[deck.index()];
+        let total = state.total_frames.load(Ordering::Acquire);
+        if total < 2 {
+            return;
+        }
+        let grid = state.grid();
+        let pos = f64::from_bits(state.pos_frames_bits.load(Ordering::Acquire))
+            .clamp(0.0, total.saturating_sub(1) as f64);
+
+        if !state.custom_loop_active.load(Ordering::Acquire) {
+            let (raw_s, raw_e) = if let Some(g) = grid {
+                let start = snap_frame_to_beat(pos, g, total);
+                let default_beats = if factor < 1.0 { 2.0 } else { 4.0 };
+                (start, start + default_beats * frames_per_beat(g))
+            } else {
+                let default_secs = if factor < 1.0 { 1.0 } else { 2.0 };
+                (pos, pos + default_secs * TARGET_SAMPLE_RATE as f64)
+            };
+            let Some((ls, le, beats)) = quantize_loop_range(raw_s, raw_e, grid, total) else {
+                return;
+            };
+            state
+                .loop_in_frame_bits
+                .store((ls as f64).to_bits(), Ordering::Release);
+            state.loop_start_frame.store(ls, Ordering::Release);
+            state.loop_end_frame.store(le, Ordering::Release);
+            state
+                .custom_loop_beats_bits
+                .store(beats.unwrap_or(0.0).to_bits(), Ordering::Release);
+            state.custom_loop_active.store(true, Ordering::Release);
+            state.loop_enabled.store(true, Ordering::Release);
+            state.loop_epoch.fetch_add(1, Ordering::AcqRel);
+            return;
+        }
+
+        let ls = state.loop_start_frame.load(Ordering::Acquire);
+        let le = state.loop_end_frame.load(Ordering::Acquire);
+        let cur_beats = f32::from_bits(state.custom_loop_beats_bits.load(Ordering::Acquire));
+
+        let (new_le, new_beats) = if let Some(g) = grid && cur_beats > 0.0 {
+            let target_beats = nearest_musical_beats(cur_beats as f64 * factor as f64);
+            let fpb = frames_per_beat(g);
+            let remaining = total.saturating_sub(ls);
+            let chosen = if ((target_beats as f64) * fpb).round() as usize <= remaining {
+                target_beats
+            } else {
+                MUSICAL_LOOP_BEATS
+                    .iter()
+                    .rev()
+                    .copied()
+                    .find(|&cand| ((cand as f64) * fpb).round() as usize <= remaining)
+                    .unwrap_or(cur_beats)
+            };
+            let len = ((chosen as f64) * fpb).round().max(1.0) as usize;
+            ((ls + len).min(total), chosen)
+        } else {
+            let cur_len = le.saturating_sub(ls).max(1) as f64;
+            let min_len = MIN_UNQUANTIZED_LOOP_FRAMES.min(total);
+            let scaled = (cur_len * factor as f64).round().max(min_len as f64) as usize;
+            ((ls + scaled).min(total), 0.0)
+        };
+
+        if new_le <= ls {
+            return;
+        }
+        state.loop_end_frame.store(new_le, Ordering::Release);
+        state
+            .custom_loop_beats_bits
+            .store(new_beats.to_bits(), Ordering::Release);
+        state.loop_enabled.store(true, Ordering::Release);
+        if pos < ls as f64 || pos >= new_le as f64 {
+            let wrapped = ls as f64 + (pos - ls as f64).rem_euclid((new_le - ls) as f64);
+            state
+                .pos_frames_bits
+                .store(wrapped.to_bits(), Ordering::Release);
+        }
+        state.loop_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn deck_clear_custom_loop(&self, deck: DeckId) {
+        let state = &self.shared.decks[deck.index()];
+        let ts = state.trim_start_frame.load(Ordering::Acquire);
+        let te = state.trim_end_frame.load(Ordering::Acquire);
+        state.loop_enabled.store(false, Ordering::Release);
+        state.custom_loop_active.store(false, Ordering::Release);
+        state
+            .loop_in_frame_bits
+            .store(f64::NAN.to_bits(), Ordering::Release);
+        state
+            .custom_loop_beats_bits
+            .store(0.0f32.to_bits(), Ordering::Release);
+        state.loop_start_frame.store(ts, Ordering::Release);
+        state.loop_end_frame.store(te, Ordering::Release);
+        state.loop_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
     fn deck_set_pitch(&self, deck: DeckId, pitch: f32) {
         if !pitch.is_finite() {
             return;
@@ -2592,8 +2973,22 @@ impl AudioBackend for SoftwareMixerBackend {
             .and_then(|g| g.as_ref().map(|s| (Some(s.id.clone()), Some(s.title.clone()))))
             .unwrap_or((None, None));
         let total = state.total_frames.load(Ordering::Acquire);
+        let ts = state.trim_start_frame.load(Ordering::Acquire);
+        let te = state.trim_end_frame.load(Ordering::Acquire);
         let ls = state.loop_start_frame.load(Ordering::Acquire);
         let le = state.loop_end_frame.load(Ordering::Acquire);
+        let custom_loop = state.custom_loop_active.load(Ordering::Acquire);
+        let armed_in = f64::from_bits(state.loop_in_frame_bits.load(Ordering::Acquire));
+        let loop_beats_raw = f32::from_bits(state.custom_loop_beats_bits.load(Ordering::Acquire));
+        let loop_start_secs = if custom_loop {
+            Some((ls as f64 / sr) as f32)
+        } else if armed_in.is_finite() {
+            Some((armed_in / sr) as f32)
+        } else {
+            None
+        };
+        let loop_end_secs = custom_loop.then_some((le as f64 / sr) as f32);
+        let loop_beats = (custom_loop && loop_beats_raw > 0.0).then_some(loop_beats_raw);
         let pos_frames = f64::from_bits(state.pos_frames_bits.load(Ordering::Acquire));
         let cue_frames = f64::from_bits(state.cue_frame_bits.load(Ordering::Acquire));
         let pitch = state.pitch();
@@ -2619,10 +3014,13 @@ impl AudioBackend for SoftwareMixerBackend {
             duration_secs: (total as f64 / sr) as f32,
             position_secs: (pos_frames / sr) as f32,
             cue_secs: (cue_frames / sr) as f32,
-            trim_start_secs: (ls as f64 / sr) as f32,
-            trim_end_secs: (le as f64 / sr) as f32,
+            trim_start_secs: (ts as f64 / sr) as f32,
+            trim_end_secs: (te as f64 / sr) as f32,
             is_playing: state.is_playing.load(Ordering::Acquire),
             loop_enabled: state.loop_enabled.load(Ordering::Acquire),
+            loop_start_secs,
+            loop_end_secs,
+            loop_beats,
             pitch,
             gain: state.gain(),
             peak_level: f32::from_bits(state.peak_level_bits.load(Ordering::Relaxed)),
@@ -4862,6 +5260,136 @@ mod tests {
             after > before,
             "ApplyConfig must rebuild streams even when device names are unchanged"
         );
+    }
+
+    #[test]
+    fn beat_quantized_custom_loop_snaps_in_out_and_preserves_phase_on_late_out() {
+        let cfg = AudioRoutingConfig::default();
+        let backend = SoftwareMixerBackend::new(&cfg);
+        let sr = TARGET_SAMPLE_RATE as usize;
+        let frames = sr * 12; // 12s at 120 BPM = 24 beats
+        let sound = Arc::new(ActiveSoundData {
+            id: "loop-track".to_string(),
+            title: "Loop Track".to_string(),
+            samples: Arc::new(vec![0.25; frames * 2]),
+            frame_count: frames,
+            trim_start_frame: 0,
+            trim_end_frame: frames,
+            volume_trim: 1.0,
+        });
+        let grid = BeatGrid::new(120.0, 0.0).unwrap().with_downbeat(Some(0));
+        backend.deck_load(DeckId::A, sound);
+        backend.deck_set_grid(DeckId::A, grid);
+        backend.deck_play(DeckId::A);
+
+        let mut deck_a = StreamDeckState::new(TARGET_SAMPLE_RATE as f64);
+        let dsp = backend.shared.decks[0].dsp_params();
+
+        // Hit IN slightly off-beat at 1.08s -> snaps to beat 2 (1.0s).
+        backend.deck_seek(DeckId::A, 1.08);
+        deck_a.sync_from_shared(&backend.shared.decks[0]);
+        backend.deck_set_loop_in(DeckId::A);
+        let snap = backend.deck_snapshot(DeckId::A);
+        assert!((snap.loop_start_secs.unwrap() - 1.0).abs() < 0.005);
+        assert_eq!(snap.loop_end_secs, None);
+
+        // Hit OUT slightly late at 3.12s (4.24 beats past 1.0s) -> snaps to exact 4-beat loop [1.0, 3.0).
+        backend.deck_seek(DeckId::A, 3.12);
+        deck_a.sync_from_shared(&backend.shared.decks[0]);
+        backend.deck_set_loop_out(DeckId::A);
+        deck_a.sync_from_shared(&backend.shared.decks[0]);
+        let snap = backend.deck_snapshot(DeckId::A);
+        assert!(snap.loop_enabled);
+        assert_eq!(snap.loop_beats, Some(4.0));
+        assert!((snap.loop_start_secs.unwrap() - 1.0).abs() < 0.005);
+        assert!((snap.loop_end_secs.unwrap() - 3.0).abs() < 0.005);
+        // Late OUT wraps playhead seamlessly in-phase to ~1.12s inside [1.0, 3.0).
+        assert!(
+            (deck_a.pos_frames - 1.12 * sr as f64).abs() < 4.0,
+            "expected in-phase wrap near 1.12s, got {}s",
+            deck_a.pos_frames / sr as f64
+        );
+
+        // Halve loop to 2 beats [1.0, 2.0) -> still stays inside and processes cleanly.
+        backend.deck_scale_loop(DeckId::A, 0.5);
+        deck_a.sync_from_shared(&backend.shared.decks[0]);
+        let snap = backend.deck_snapshot(DeckId::A);
+        assert_eq!(snap.loop_beats, Some(2.0));
+        assert!((snap.loop_end_secs.unwrap() - 2.0).abs() < 0.005);
+        for _ in 0..256 {
+            let _ = deck_a.process_frame(1.0, true, true, false, 1.0, 1.0, &dsp);
+        }
+        assert!(deck_a.pos_frames >= sr as f64 && deck_a.pos_frames < 2.0 * sr as f64);
+
+        // Clear restores full trim bounds and preserves trim_start/end.
+        backend.deck_clear_custom_loop(DeckId::A);
+        deck_a.sync_from_shared(&backend.shared.decks[0]);
+        let snap = backend.deck_snapshot(DeckId::A);
+        assert!(!snap.loop_enabled);
+        assert_eq!(snap.loop_start_secs, None);
+        assert_eq!(snap.loop_end_secs, None);
+        assert_eq!(snap.loop_beats, None);
+        assert!((snap.trim_start_secs - 0.0).abs() < 1e-4);
+        assert!((snap.trim_end_secs - 12.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn custom_loop_with_beat_sync_keeps_master_and_follower_in_phase() {
+        let cfg = AudioRoutingConfig::default();
+        let backend = SoftwareMixerBackend::new(&cfg);
+        let sr = TARGET_SAMPLE_RATE as usize;
+        let frames = sr * 12;
+        let make_sound = |id: &str| {
+            Arc::new(ActiveSoundData {
+                id: id.to_string(),
+                title: id.to_string(),
+                samples: Arc::new(vec![0.2; frames * 2]),
+                frame_count: frames,
+                trim_start_frame: 0,
+                trim_end_frame: frames,
+                volume_trim: 1.0,
+            })
+        };
+        let grid = BeatGrid::new(120.0, 0.0).unwrap().with_downbeat(Some(0));
+        backend.deck_load(DeckId::A, make_sound("a"));
+        backend.deck_load(DeckId::B, make_sound("b"));
+        backend.deck_set_grid(DeckId::A, grid);
+        backend.deck_set_grid(DeckId::B, grid);
+
+        // Deck A loops a 4-beat bar [2.0s, 4.0s).
+        backend.deck_set_custom_loop_range(DeckId::A, 2.05, 3.92);
+        backend.deck_seek(DeckId::A, 2.25);
+        backend.deck_seek(DeckId::B, 4.25);
+        assert!(backend.deck_sync_to_other(DeckId::B));
+        backend.deck_play(DeckId::A);
+        backend.deck_play(DeckId::B);
+
+        let mut decks = [
+            StreamDeckState::new(TARGET_SAMPLE_RATE as f64),
+            StreamDeckState::new(TARGET_SAMPLE_RATE as f64),
+        ];
+        decks[0].sync_from_shared(&backend.shared.decks[0]);
+        decks[1].sync_from_shared(&backend.shared.decks[1]);
+        decks[0].was_playing = true;
+        decks[1].was_playing = true;
+        decks[0].transport_gain = 1.0;
+        decks[1].transport_gain = 1.0;
+        sync_deck_pair(&mut decks, &backend.shared, [true, true], [true, false], 1.0);
+
+        let pa = beat_phase(grid, decks[0].pos_frames);
+        let pb = beat_phase(grid, decks[1].pos_frames);
+        let diff = (pa - pb) - (pa - pb).round();
+        assert!(diff.abs() < 1e-3, "master/follower beat phase drifted: {diff}");
+
+        // Sub-beat loop (0.5 beat) on follower stays inside its slice without phase-jumping out.
+        backend.deck_clear_custom_loop(DeckId::A);
+        backend.deck_set_custom_loop_range(DeckId::B, 2.0, 2.25);
+        backend.deck_seek(DeckId::A, 0.37);
+        decks[0].sync_from_shared(&backend.shared.decks[0]);
+        decks[1].sync_from_shared(&backend.shared.decks[1]);
+        let before_b = decks[1].pos_frames;
+        sync_deck_pair(&mut decks, &backend.shared, [false, true], [false, true], 1.0);
+        assert!((decks[1].pos_frames - before_b).abs() < 1e-3);
     }
 }
 

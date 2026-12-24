@@ -629,6 +629,26 @@
     border-color: var(--deck-accent);
     color: var(--deck-fg);
   }
+  .loop-grid {
+    flex: 1;
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 4px;
+  }
+  .cloop-btn {
+    height: 25px;
+    border-radius: 6px;
+    border: 1px solid rgba(148, 163, 184, 0.22);
+    background: var(--bg-toolbar);
+    color: var(--pad-text);
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 0.66rem;
+    font-weight: 800;
+  }
+  .cloop-btn:disabled { opacity: 0.35; }
+  .cloop-btn.pending { background: #FBBF24; border-color: #FCD34D; color: #0B111A; }
+  .cloop-btn.active { background: #34D399; border-color: #6EE7B7; color: #0B111A; }
+  .cloop-btn.clr { color: #F87171; }
 
   .transport-row {
     display: grid;
@@ -1804,6 +1824,16 @@
               <button class="roll-btn touch-ctrl" data-beats="4" type="button">4</button>
             </div>
           </div>
+          <div class="perf-row">
+            <span class="perf-lbl">LOOP</span>
+            <div class="loop-grid">
+              <button class="cloop-btn" data-act="loop-in" type="button">IN</button>
+              <button class="cloop-btn" data-act="loop-out" type="button">OUT</button>
+              <button class="cloop-btn" data-act="loop-half" type="button">&divide;2</button>
+              <button class="cloop-btn" data-act="loop-double" type="button">&times;2</button>
+              <button class="cloop-btn clr" data-act="loop-clear" type="button">&times;</button>
+            </div>
+          </div>
           <div class="transport-row">
             <button class="tr-btn" data-act="play" type="button">Play</button>
             <button class="tr-btn" data-act="delay" type="button">Delay 3s</button>
@@ -1846,6 +1876,11 @@
       hcBtns: Array.from(root.querySelectorAll('.hc-btn')),
       hcClearBtn: root.querySelector('[data-act="hc-clear"]'),
       rollBtns: Array.from(root.querySelectorAll('.roll-btn')),
+      loopInBtn: root.querySelector('[data-act="loop-in"]'),
+      loopOutBtn: root.querySelector('[data-act="loop-out"]'),
+      loopHalfBtn: root.querySelector('[data-act="loop-half"]'),
+      loopDoubleBtn: root.querySelector('[data-act="loop-double"]'),
+      loopClearBtn: root.querySelector('[data-act="loop-clear"]'),
       playBtn: root.querySelector('[data-act="play"]'),
       delayBtn: root.querySelector('[data-act="delay"]'),
       cueBtn: root.querySelector('[data-act="cue"]'),
@@ -1916,6 +1951,11 @@
         () => { btn.classList.remove('active'); sendCmd({ cmd: 'dj_loop_roll', deck, beats: null }); }
       );
     });
+    refs.loopInBtn.addEventListener('click', () => sendCmd({ cmd: 'dj_loop_in', deck }));
+    refs.loopOutBtn.addEventListener('click', () => sendCmd({ cmd: 'dj_loop_out', deck }));
+    refs.loopHalfBtn.addEventListener('click', () => sendCmd({ cmd: 'dj_loop_scale', deck, factor: 0.5 }));
+    refs.loopDoubleBtn.addEventListener('click', () => sendCmd({ cmd: 'dj_loop_scale', deck, factor: 2.0 }));
+    refs.loopClearBtn.addEventListener('click', () => sendCmd({ cmd: 'dj_loop_clear', deck }));
 
     bindMomentaryHold(refs.nudgeMinus,
       () => { refs.nudgeMinus.classList.add('held'); sendCmd({ cmd: 'dj_nudge', deck, dir: -1 }); },
@@ -2479,6 +2519,21 @@
         ctx.fillRect(px, cy - hh, Math.max(0, w - px), hh * 2);
       }
 
+      if (ds.loop_start_sec !== null && ds.loop_start_sec !== undefined && ds.loop_end_sec !== null && ds.loop_end_sec !== undefined) {
+        const lx0 = (Math.max(0, ds.loop_start_sec) / dur) * w;
+        const lx1 = (Math.min(dur, ds.loop_end_sec) / dur) * w;
+        if (lx1 > lx0 + 0.5) {
+          ctx.fillStyle = ds.loop_enabled ? 'rgba(52,211,153,0.24)' : 'rgba(52,211,153,0.10)';
+          ctx.fillRect(lx0, 0, lx1 - lx0, h);
+          ctx.strokeStyle = ds.loop_enabled ? '#34D399' : 'rgba(52,211,153,0.55)'; ctx.lineWidth = 1.5;
+          ctx.beginPath(); ctx.moveTo(lx0, 0); ctx.lineTo(lx0, h); ctx.moveTo(lx1, 0); ctx.lineTo(lx1, h); ctx.stroke();
+        }
+      } else if (ds.loop_start_sec !== null && ds.loop_start_sec !== undefined) {
+        const lx = (Math.max(0, Math.min(dur, ds.loop_start_sec)) / dur) * w;
+        ctx.strokeStyle = '#FBBF24'; ctx.lineWidth = 1.5;
+        ctx.beginPath(); ctx.moveTo(lx, 0); ctx.lineTo(lx, h); ctx.stroke();
+      }
+
       if (!isFit) {
         const x0 = (Math.max(0, viewStart) / dur) * w;
         const x1 = (Math.min(dur, viewEnd) / dur) * w;
@@ -2583,6 +2638,40 @@
       ctx.fillText(String(idx + 1), hx + 5, 8);
     });
 
+    // Custom Loop region / pending IN marker on zoomed canvas
+    if (ds.loop_start_sec !== null && ds.loop_start_sec !== undefined && ds.loop_end_sec !== null && ds.loop_end_sec !== undefined) {
+      const lx0 = timeToX(ds.loop_start_sec);
+      const lx1 = timeToX(ds.loop_end_sec);
+      if (lx1 > 0 && lx0 < w) {
+        const cx0 = Math.max(0, lx0);
+        const cx1 = Math.min(w, lx1);
+        ctx.fillStyle = ds.loop_enabled ? 'rgba(52,211,153,0.20)' : 'rgba(52,211,153,0.08)';
+        ctx.fillRect(cx0, 0, Math.max(0, cx1 - cx0), h);
+        ctx.strokeStyle = ds.loop_enabled ? '#34D399' : 'rgba(52,211,153,0.55)';
+        ctx.lineWidth = 2;
+        if (lx0 >= -1 && lx0 <= w + 1) { ctx.beginPath(); ctx.moveTo(lx0, 0); ctx.lineTo(lx0, h); ctx.stroke(); }
+        if (lx1 >= -1 && lx1 <= w + 1) { ctx.beginPath(); ctx.moveTo(lx1, 0); ctx.lineTo(lx1, h); ctx.stroke(); }
+        const bTxt = ds.loop_beats ? fmtLoopBeats(ds.loop_beats) : 'LOOP';
+        const bw = bTxt.length >= 4 ? 32 : 24;
+        const bx = Math.max(2, lx0 + 2);
+        if (bx + bw <= cx1 + 2 && bx + bw <= w) {
+          ctx.fillStyle = ds.loop_enabled ? '#34D399' : 'rgba(52,211,153,0.65)';
+          ctx.fillRect(bx, 3, bw, 13);
+          ctx.fillStyle = '#0B111A'; ctx.font = 'bold 8.5px ui-monospace, monospace'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+          ctx.fillText(bTxt, bx + bw / 2, 9.5);
+        }
+      }
+    } else if (ds.loop_start_sec !== null && ds.loop_start_sec !== undefined) {
+      const lx = timeToX(ds.loop_start_sec);
+      if (lx >= -1 && lx <= w + 1) {
+        ctx.strokeStyle = '#FBBF24'; ctx.lineWidth = 2;
+        ctx.beginPath(); ctx.moveTo(lx, 0); ctx.lineTo(lx, h); ctx.stroke();
+        ctx.fillStyle = '#FBBF24'; ctx.fillRect(lx + 2, 3, 18, 12);
+        ctx.fillStyle = '#0B111A'; ctx.font = 'bold 8px ui-monospace, monospace'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+        ctx.fillText('IN', lx + 11, 9);
+      }
+    }
+
     // Clean crisp playhead (centered when zoomed) without harsh thick white glow.
     const px = isFit ? Math.min(w - 1.5, Math.max(1.5, playFrac * w)) : w / 2;
     ctx.strokeStyle = 'rgba(245,248,255,0.92)'; ctx.lineWidth = 1.75;
@@ -2591,6 +2680,12 @@
       ctx.fillStyle = 'rgba(245,248,255,0.92)';
       ctx.beginPath(); ctx.moveTo(px - 3.5, 1); ctx.lineTo(px + 3.5, 1); ctx.lineTo(px, 5.5); ctx.closePath(); ctx.fill();
     }
+  }
+
+  function fmtLoopBeats(beats) {
+    if (Math.abs(beats - 0.25) < 0.01) return '1/4B';
+    if (Math.abs(beats - 0.5) < 0.01) return '1/2B';
+    return `${Math.round(beats)}B`;
   }
 
   function renderDeckFromState(deck, ds) {
@@ -2611,7 +2706,19 @@
     refs.keyLockBtn.classList.toggle('active', Boolean(ds.key_lock));
     refs.playBtn.textContent = ds.is_playing ? 'Pause' : 'Play';
     refs.playBtn.classList.toggle('active', Boolean(ds.is_playing));
+    const hasLoopIn = ds.loop_start_sec !== null && ds.loop_start_sec !== undefined;
+    const hasCustomLoop = hasLoopIn && ds.loop_end_sec !== null && ds.loop_end_sec !== undefined;
+    const loopPending = hasLoopIn && !hasCustomLoop;
     refs.loopBtn.classList.toggle('active', Boolean(ds.loop_enabled));
+    refs.loopBtn.textContent = ds.loop_beats ? `Loop ${fmtLoopBeats(ds.loop_beats)}` : 'Loop';
+    refs.loopInBtn.disabled = !loaded;
+    refs.loopOutBtn.disabled = !loaded;
+    refs.loopHalfBtn.disabled = !loaded;
+    refs.loopDoubleBtn.disabled = !loaded;
+    refs.loopClearBtn.disabled = !hasLoopIn;
+    refs.loopInBtn.classList.toggle('pending', loopPending);
+    refs.loopInBtn.classList.toggle('active', hasCustomLoop && Boolean(ds.loop_enabled));
+    refs.loopOutBtn.classList.toggle('active', hasCustomLoop && Boolean(ds.loop_enabled));
 
     if (ds.delay_countdown_sec !== null && ds.delay_countdown_sec !== undefined) {
       refs.delayBtn.textContent = Number(ds.delay_countdown_sec).toFixed(1) + 's';

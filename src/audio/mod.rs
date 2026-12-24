@@ -87,6 +87,9 @@ pub struct DeckSnapshot {
     pub trim_end_secs: f32,
     pub is_playing: bool,
     pub loop_enabled: bool,
+    pub loop_start_secs: Option<f32>,
+    pub loop_end_secs: Option<f32>,
+    pub loop_beats: Option<f32>,
     pub pitch: f32,
     pub gain: f32,
     pub peak_level: f32,
@@ -156,6 +159,9 @@ impl Default for DeckSnapshot {
             trim_end_secs: 0.0,
             is_playing: false,
             loop_enabled: false,
+            loop_start_secs: None,
+            loop_end_secs: None,
+            loop_beats: None,
             pitch: 1.0,
             gain: 1.0,
             peak_level: 0.0,
@@ -308,6 +314,11 @@ pub trait AudioBackend: Send + Sync {
     fn deck_set_cue_point(&self, _deck: DeckId) {}
     fn deck_jump_to_cue(&self, _deck: DeckId) {}
     fn deck_toggle_loop(&self, _deck: DeckId) {}
+    fn deck_set_loop_in(&self, _deck: DeckId) {}
+    fn deck_set_loop_out(&self, _deck: DeckId) {}
+    fn deck_set_custom_loop_range(&self, _deck: DeckId, _start_secs: f32, _end_secs: f32) {}
+    fn deck_scale_loop(&self, _deck: DeckId, _factor: f32) {}
+    fn deck_clear_custom_loop(&self, _deck: DeckId) {}
     fn deck_set_pitch(&self, _deck: DeckId, _pitch: f32) {}
     fn deck_set_gain(&self, _deck: DeckId, _gain: f32) {}
     fn deck_set_base_bpm(&self, _deck: DeckId, _bpm: Option<f32>) {}
@@ -701,6 +712,27 @@ impl AudioEngine {
 
     pub fn deck_toggle_loop(&self, deck: DeckId) {
         self.backend.deck_toggle_loop(deck);
+    }
+
+    pub fn deck_set_loop_in(&self, deck: DeckId) {
+        self.backend.deck_set_loop_in(deck);
+    }
+
+    pub fn deck_set_loop_out(&self, deck: DeckId) {
+        self.backend.deck_set_loop_out(deck);
+    }
+
+    pub fn deck_set_custom_loop_range(&self, deck: DeckId, start_secs: f32, end_secs: f32) {
+        self.backend
+            .deck_set_custom_loop_range(deck, start_secs, end_secs);
+    }
+
+    pub fn deck_scale_loop(&self, deck: DeckId, factor: f32) {
+        self.backend.deck_scale_loop(deck, factor);
+    }
+
+    pub fn deck_clear_custom_loop(&self, deck: DeckId) {
+        self.backend.deck_clear_custom_loop(deck);
     }
 
     pub fn deck_set_pitch(&self, deck: DeckId, pitch: f32) {
