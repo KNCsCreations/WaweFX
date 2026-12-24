@@ -3356,35 +3356,18 @@ fn rebuild_streams(shared: &Arc<SharedMixerState>, cfg: &AudioRoutingConfig) -> 
         warnings.push(w);
     }
 
-    let headphones_stream = hp_dev.and_then(|dev| {
-        // The system default may itself be the cable. Keep normal monitoring
-        // intact, but never send private previews to that same endpoint.
-        let shares_cable = vmic_dev.as_ref().is_some_and(|cable| {
-            match (dev.id(), cable.id()) {
-                (Ok(a), Ok(b)) => a == b,
-                _ => device_display_name(&dev) == device_display_name(cable),
-            }
-        });
-        if shares_cable {
-            warnings.push(
-                "PFL is muted because both outputs use the same device. Select a separate Headphones Output in Settings.".into(),
-            );
-        }
-        let role = OutputRole::Headphones { shares_cable };
-        match open_output_stream(&dev, Arc::clone(shared), role) {
-            Ok((stream, rate, ch, fmt)) => {
-                if let Some(ref mut label) = hp_label {
-                    *label = format!("{label} ({rate} Hz, {ch} ch, {fmt})");
-                }
-                Some(stream)
-            }
-            Err(err) => {
-                warnings.push(format!("Failed to open Headphones output: {err}"));
-                hp_label = None;
-                None
-            }
+    // Check before opening output streams so we never open two competing streams on the same device.
+    let shares_cable = hp_dev.as_ref().zip(vmic_dev.as_ref()).is_some_and(|(hp, cable)| {
+        match (hp.id(), cable.id()) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => device_display_name(hp) == device_display_name(cable),
         }
     });
+    if shares_cable {
+        warnings.push(
+            "Both outputs share one device: using a single combined stream to avoid choppy/doubled audio. PFL is disabled; select a separate Headphones Output in Settings.".into(),
+        );
+    }
 
     // Open Physical Mic input BEFORE Virtual Mic output so `shared.mic_sample_rate` is set first.
     let mic_input_stream = if need_mic_input {
@@ -3407,7 +3390,7 @@ fn rebuild_streams(shared: &Arc<SharedMixerState>, cfg: &AudioRoutingConfig) -> 
     };
 
     let virtual_mic_stream = vmic_dev.and_then(|dev| {
-        match open_output_stream(&dev, Arc::clone(shared), OutputRole::VirtualMic) {
+        match open_output_stream(&dev, Arc::clone(shared), OutputRole::VirtualMic, shares_cable) {
             Ok((stream, rate, ch, fmt)) => {
                 if let Some(ref mut label) = vmic_label {
                     *label = format!("{label} ({rate} Hz, {ch} ch, {fmt})");
@@ -3421,6 +3404,28 @@ fn rebuild_streams(shared: &Arc<SharedMixerState>, cfg: &AudioRoutingConfig) -> 
             }
         }
     });
+
+    let headphones_stream = if shares_cable && virtual_mic_stream.is_some() {
+        hp_label = vmic_label.as_ref().map(|l| format!("{l} (Combined)"));
+        None
+    } else {
+        hp_dev.and_then(|dev| {
+            let role = OutputRole::Headphones { shares_cable };
+            match open_output_stream(&dev, Arc::clone(shared), role, false) {
+                Ok((stream, rate, ch, fmt)) => {
+                    if let Some(ref mut label) = hp_label {
+                        *label = format!("{label} ({rate} Hz, {ch} ch, {fmt})");
+                    }
+                    Some(stream)
+                }
+                Err(err) => {
+                    warnings.push(format!("Failed to open Headphones output: {err}"));
+                    hp_label = None;
+                    None
+                }
+            }
+        })
+    };
 
     let leader = if headphones_stream.is_some() {
         LEADER_HEADPHONES
@@ -3540,31 +3545,125 @@ where
     Ok(stream)
 }
 
+/// Selects a stable ~21 ms output buffer size clamped to driver bounds (`None` when fixed sizes aren't supported).
+fn preferred_output_buffer_frames_from_range(sample_rate: u32, min: u32, max: u32) -> u32 {
+    let target = if sample_rate >= 88_200 { 2048 } else { 1024 };
+    target.clamp(min.min(max), max)
+}
+
+fn preferred_output_buffer_frames(supported: &cpal::SupportedStreamConfig) -> Option<u32> {
+    match supported.buffer_size() {
+        cpal::SupportedBufferSize::Range { min, max } => Some(
+            preferred_output_buffer_frames_from_range(supported.sample_rate(), *min, *max),
+        ),
+        cpal::SupportedBufferSize::Unknown => None,
+    }
+}
+
+/// Combines Virtual Mic and Headphones volume on a single shared endpoint without doubling gain.
+#[inline]
+fn combined_stream_gain(mic_on: bool, mic_vol: f32, hp_on: bool, hp_vol: f32) -> (bool, f32) {
+    match (mic_on, hp_on) {
+        (true, true) => (true, mic_vol.max(hp_vol)),
+        (true, false) => (true, mic_vol),
+        (false, true) => (true, hp_vol),
+        (false, false) => (false, 0.0),
+    }
+}
+
+fn open_output_stream_with_cfg(
+    device: &cpal::Device,
+    stream_cfg: &StreamConfig,
+    sample_format: SampleFormat,
+    shared: Arc<SharedMixerState>,
+    role: OutputRole,
+    combine_hp_gain: bool,
+) -> anyhow::Result<Stream> {
+    match sample_format {
+        SampleFormat::F32 => {
+            build_output_typed::<f32>(device, stream_cfg, shared, role, combine_hp_gain)
+        }
+        SampleFormat::I16 => {
+            build_output_typed::<i16>(device, stream_cfg, shared, role, combine_hp_gain)
+        }
+        SampleFormat::U16 => {
+            build_output_typed::<u16>(device, stream_cfg, shared, role, combine_hp_gain)
+        }
+        SampleFormat::I24 => {
+            build_output_typed::<cpal::I24>(device, stream_cfg, shared, role, combine_hp_gain)
+        }
+        SampleFormat::U24 => {
+            build_output_typed::<cpal::U24>(device, stream_cfg, shared, role, combine_hp_gain)
+        }
+        SampleFormat::I32 => {
+            build_output_typed::<i32>(device, stream_cfg, shared, role, combine_hp_gain)
+        }
+        SampleFormat::U32 => {
+            build_output_typed::<u32>(device, stream_cfg, shared, role, combine_hp_gain)
+        }
+        SampleFormat::F64 => {
+            build_output_typed::<f64>(device, stream_cfg, shared, role, combine_hp_gain)
+        }
+        SampleFormat::I8 => {
+            build_output_typed::<i8>(device, stream_cfg, shared, role, combine_hp_gain)
+        }
+        SampleFormat::U8 => {
+            build_output_typed::<u8>(device, stream_cfg, shared, role, combine_hp_gain)
+        }
+        other => anyhow::bail!("unsupported output sample format: {other:?}"),
+    }
+}
+
 fn open_output_stream(
     device: &cpal::Device,
     shared: Arc<SharedMixerState>,
     role: OutputRole,
+    combine_hp_gain: bool,
 ) -> anyhow::Result<(Stream, u32, u16, SampleFormat)> {
     let supported = device
         .default_output_config()
         .context("failed to query default output format")?;
     let sample_format = supported.sample_format();
-    let stream_cfg: StreamConfig = supported.into();
+    let preferred_buf = preferred_output_buffer_frames(&supported);
+    let mut stream_cfg: StreamConfig = supported.into();
     let rate = stream_cfg.sample_rate.max(1);
     let ch = stream_cfg.channels.max(1);
 
-    let stream = match sample_format {
-        SampleFormat::F32 => build_output_typed::<f32>(device, &stream_cfg, shared, role)?,
-        SampleFormat::I16 => build_output_typed::<i16>(device, &stream_cfg, shared, role)?,
-        SampleFormat::U16 => build_output_typed::<u16>(device, &stream_cfg, shared, role)?,
-        SampleFormat::I24 => build_output_typed::<cpal::I24>(device, &stream_cfg, shared, role)?,
-        SampleFormat::U24 => build_output_typed::<cpal::U24>(device, &stream_cfg, shared, role)?,
-        SampleFormat::I32 => build_output_typed::<i32>(device, &stream_cfg, shared, role)?,
-        SampleFormat::U32 => build_output_typed::<u32>(device, &stream_cfg, shared, role)?,
-        SampleFormat::F64 => build_output_typed::<f64>(device, &stream_cfg, shared, role)?,
-        SampleFormat::I8 => build_output_typed::<i8>(device, &stream_cfg, shared, role)?,
-        SampleFormat::U8 => build_output_typed::<u8>(device, &stream_cfg, shared, role)?,
-        other => anyhow::bail!("unsupported output sample format: {other:?}"),
+    let stream = if let Some(frames) = preferred_buf {
+        stream_cfg.buffer_size = cpal::BufferSize::Fixed(frames);
+        match open_output_stream_with_cfg(
+            device,
+            &stream_cfg,
+            sample_format,
+            Arc::clone(&shared),
+            role,
+            combine_hp_gain,
+        ) {
+            Ok(s) => s,
+            Err(err) => {
+                tracing::debug!(
+                    "Driver rejected fixed output buffer ({frames} frames): {err}; falling back to default"
+                );
+                stream_cfg.buffer_size = cpal::BufferSize::Default;
+                open_output_stream_with_cfg(
+                    device,
+                    &stream_cfg,
+                    sample_format,
+                    shared,
+                    role,
+                    combine_hp_gain,
+                )?
+            }
+        }
+    } else {
+        open_output_stream_with_cfg(
+            device,
+            &stream_cfg,
+            sample_format,
+            shared,
+            role,
+            combine_hp_gain,
+        )?
     };
     stream.play().context("failed to start output stream")?;
     Ok((stream, rate, ch, sample_format))
@@ -3618,6 +3717,7 @@ fn build_output_typed<T>(
     config: &StreamConfig,
     shared: Arc<SharedMixerState>,
     role: OutputRole,
+    combine_hp_gain: bool,
 ) -> anyhow::Result<Stream>
 where
     T: SizedSample + FromSample<f32>,
@@ -3687,6 +3787,12 @@ where
 
                 let (stream_enabled, stream_vol) = match role {
                     OutputRole::Headphones { .. } => (
+                        shared.headphones_enabled.load(Ordering::Relaxed),
+                        shared.headphones_volume(),
+                    ),
+                    OutputRole::VirtualMic if combine_hp_gain => combined_stream_gain(
+                        shared.mic_enabled.load(Ordering::Relaxed),
+                        shared.mic_volume(),
                         shared.headphones_enabled.load(Ordering::Relaxed),
                         shared.headphones_volume(),
                     ),
@@ -5390,6 +5496,20 @@ mod tests {
         let before_b = decks[1].pos_frames;
         sync_deck_pair(&mut decks, &backend.shared, [false, true], [false, true], 1.0);
         assert!((decks[1].pos_frames - before_b).abs() < 1e-3);
+    }
+
+    #[test]
+    fn preferred_buffer_and_combined_endpoint_gain_stay_safe() {
+        assert_eq!(preferred_output_buffer_frames_from_range(44_100, 64, 4096), 1024);
+        assert_eq!(preferred_output_buffer_frames_from_range(48_000, 128, 2048), 1024);
+        assert_eq!(preferred_output_buffer_frames_from_range(96_000, 256, 4096), 2048);
+        assert_eq!(preferred_output_buffer_frames_from_range(48_000, 128, 512), 512);
+        assert_eq!(preferred_output_buffer_frames_from_range(48_000, 2048, 4096), 2048);
+
+        assert_eq!(combined_stream_gain(true, 0.8, true, 1.1), (true, 1.1));
+        assert_eq!(combined_stream_gain(true, 0.9, false, 1.5), (true, 0.9));
+        assert_eq!(combined_stream_gain(false, 0.9, true, 0.7), (true, 0.7));
+        assert_eq!(combined_stream_gain(false, 0.9, false, 0.7), (false, 0.0));
     }
 }
 

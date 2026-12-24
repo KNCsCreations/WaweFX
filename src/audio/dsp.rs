@@ -66,6 +66,15 @@ impl BiquadCoeffs {
         }
     }
 
+    #[inline]
+    fn is_identity(&self) -> bool {
+        (self.b0 - 1.0).abs() < 1e-9
+            && self.b1.abs() < 1e-9
+            && self.b2.abs() < 1e-9
+            && self.a1.abs() < 1e-9
+            && self.a2.abs() < 1e-9
+    }
+
     fn low_shelf(sr: f64, freq_hz: f64, db_gain: f64) -> Self {
         if db_gain.abs() < 0.01 {
             return Self::identity();
@@ -188,11 +197,13 @@ impl BiquadCoeffs {
     }
 }
 
-/// Stereo Direct Form I biquad with per-sample smooth coefficient interpolation.
+/// Stereo Direct Form I biquad with per-sample smooth coefficient interpolation,
+/// denormal flushing, and automatic flat-state bypass.
 struct StereoBiquad {
     cur: BiquadCoeffs,
     target: BiquadCoeffs,
     smooth_coeff: f64,
+    bypass: bool,
     x1_l: f64,
     x2_l: f64,
     y1_l: f64,
@@ -210,6 +221,7 @@ impl StereoBiquad {
             cur: BiquadCoeffs::identity(),
             target: BiquadCoeffs::identity(),
             smooth_coeff: 1.0 / ramp_samples,
+            bypass: true,
             x1_l: 0.0,
             x2_l: 0.0,
             y1_l: 0.0,
@@ -223,6 +235,7 @@ impl StereoBiquad {
 
     fn reset(&mut self) {
         self.cur = self.target;
+        self.bypass = self.target.is_identity();
         self.x1_l = 0.0;
         self.x2_l = 0.0;
         self.y1_l = 0.0;
@@ -236,10 +249,21 @@ impl StereoBiquad {
     #[inline]
     fn set_target(&mut self, next: BiquadCoeffs) {
         self.target = next;
+        if !next.is_identity() {
+            self.bypass = false;
+        }
+    }
+
+    #[inline]
+    fn flush_denormal(x: f64) -> f64 {
+        if x.abs() < 1e-18 { 0.0 } else { x }
     }
 
     #[inline]
     fn process(&mut self, l: f64, r: f64) -> (f64, f64) {
+        if self.bypass {
+            return (l, r);
+        }
         let s = self.smooth_coeff;
         self.cur.b0 += s * (self.target.b0 - self.cur.b0);
         self.cur.b1 += s * (self.target.b1 - self.cur.b1);
@@ -247,17 +271,42 @@ impl StereoBiquad {
         self.cur.a1 += s * (self.target.a1 - self.cur.a1);
         self.cur.a2 += s * (self.target.a2 - self.cur.a2);
 
-        let out_l = self.cur.b0 * l + self.cur.b1 * self.x1_l + self.cur.b2 * self.x2_l
-            - self.cur.a1 * self.y1_l
-            - self.cur.a2 * self.y2_l;
+        if (self.target.b0 - self.cur.b0).abs() < 1e-9
+            && (self.target.b1 - self.cur.b1).abs() < 1e-9
+            && (self.target.b2 - self.cur.b2).abs() < 1e-9
+            && (self.target.a1 - self.cur.a1).abs() < 1e-9
+            && (self.target.a2 - self.cur.a2).abs() < 1e-9
+        {
+            self.cur = self.target;
+            if self.cur.is_identity() {
+                self.x1_l = 0.0;
+                self.x2_l = 0.0;
+                self.y1_l = 0.0;
+                self.y2_l = 0.0;
+                self.x1_r = 0.0;
+                self.x2_r = 0.0;
+                self.y1_r = 0.0;
+                self.y2_r = 0.0;
+                self.bypass = true;
+                return (l, r);
+            }
+        }
+
+        let out_l = Self::flush_denormal(
+            self.cur.b0 * l + self.cur.b1 * self.x1_l + self.cur.b2 * self.x2_l
+                - self.cur.a1 * self.y1_l
+                - self.cur.a2 * self.y2_l,
+        );
         self.x2_l = self.x1_l;
         self.x1_l = l;
         self.y2_l = self.y1_l;
         self.y1_l = out_l;
 
-        let out_r = self.cur.b0 * r + self.cur.b1 * self.x1_r + self.cur.b2 * self.x2_r
-            - self.cur.a1 * self.y1_r
-            - self.cur.a2 * self.y2_r;
+        let out_r = Self::flush_denormal(
+            self.cur.b0 * r + self.cur.b1 * self.x1_r + self.cur.b2 * self.x2_r
+                - self.cur.a1 * self.y1_r
+                - self.cur.a2 * self.y2_r,
+        );
         self.x2_r = self.x1_r;
         self.x1_r = r;
         self.y2_r = self.y1_r;
@@ -339,6 +388,20 @@ impl StereoEchoOut {
 
     #[inline]
     fn process(&mut self, in_l: f32, in_r: f32, echo_out: bool, delay_secs: f32) -> (f32, f32) {
+        // Fast pass-through while inactive, keeping the circular buffer primed for Echo Out.
+        if !echo_out && self.wet_gain <= 1e-5 && (self.dry_gain - 1.0).abs() <= 1e-5 {
+            self.dry_gain = 1.0;
+            self.wet_gain = 0.0;
+            self.damp_l = 0.0;
+            self.damp_r = 0.0;
+            self.tail_peak = 0.0;
+            let wbase = self.write_idx * 2;
+            self.buffer[wbase] = in_l;
+            self.buffer[wbase + 1] = in_r;
+            self.write_idx = (self.write_idx + 1) % self.capacity_frames;
+            return (in_l, in_r);
+        }
+
         let target_dry = if echo_out { 0.0f32 } else { 1.0f32 };
         let target_wet = if echo_out { 0.80f32 } else { 0.0f32 };
         self.dry_gain += (target_dry - self.dry_gain).clamp(-self.smooth_step, self.smooth_step);
@@ -349,6 +412,12 @@ impl StereoEchoOut {
 
         self.damp_l += self.damp_alpha * (dl - self.damp_l);
         self.damp_r += self.damp_alpha * (dr - self.damp_r);
+        if self.damp_l.abs() < 1e-15 {
+            self.damp_l = 0.0;
+        }
+        if self.damp_r.abs() < 1e-15 {
+            self.damp_r = 0.0;
+        }
 
         // When Echo Out is active, mute incoming dry send into the delay buffer while recirculating tail.
         let dry_feed_l = in_l * self.dry_gain;
@@ -369,6 +438,9 @@ impl StereoEchoOut {
         } else {
             self.tail_peak * 0.999 + peak * 0.001
         };
+        if self.tail_peak < 1e-15 {
+            self.tail_peak = 0.0;
+        }
 
         (in_l * self.dry_gain + wet_l, in_r * self.dry_gain + wet_r)
     }
@@ -616,5 +688,29 @@ mod tests {
         }
         assert!(muted_dry_sample < 0.05, "dry should mute rapidly, got {muted_dry_sample}");
         assert!(tail_peak > 0.10, "echo tail should ring out clearly, got {tail_peak}");
+    }
+
+    #[test]
+    fn flat_eq_settles_to_denormal_free_bypass() {
+        let mut dsp = DeckDspChain::new(48_000.0);
+        assert!(dsp.eq_low.bypass && dsp.eq_mid.bypass && dsp.eq_high.bypass);
+
+        // Move low EQ to -12 dB and process some signal.
+        dsp.update_targets(&DeckDspParams {
+            eq_low_db: -12.0,
+            ..Default::default()
+        });
+        assert!(!dsp.eq_low.bypass);
+        for _ in 0..2_000 {
+            let _ = dsp.process_pre_fader(0.4, -0.4);
+        }
+
+        // Return to flat 0 dB and confirm coefficients settle to exact bypass.
+        dsp.update_targets(&DeckDspParams::default());
+        for _ in 0..16_000 {
+            let _ = dsp.process_pre_fader(0.25, -0.25);
+        }
+        assert!(dsp.eq_low.bypass, "low EQ should settle back to flat bypass");
+        assert_eq!(dsp.process_pre_fader(0.3125, -0.625), (0.3125, -0.625));
     }
 }
