@@ -84,18 +84,25 @@ pub fn render_dj_mode(
     let tier_gap = 8.0;
     let col_gap = 8.0;
 
-    let top_wf_h = (avail.height() * 0.28).clamp(158.0, 250.0);
-    let dock_h = (avail.height() * 0.20).clamp(112.0, 146.0);
-    let mid_h = (avail.height() - top_wf_h - dock_h - tier_gap * 2.0).max(268.0);
+    let dock_h = (avail.height() * 0.145).clamp(120.0, 140.0);
+    let base_wf_h = (avail.height() * 0.30).clamp(165.0, 340.0);
+    let raw_mid_h = (avail.height() - base_wf_h - dock_h - tier_gap * 2.0).max(276.0);
+    let mid_h = raw_mid_h.min(424.0);
+    let surplus = (raw_mid_h - mid_h).max(0.0);
+    let max_wf_h = (avail.height() * 0.40).clamp(240.0, 420.0);
+    let wf_extra = surplus.min((max_wf_h - base_wf_h).max(0.0));
+    let top_wf_h = base_wf_h + wf_extra;
+    let remaining_surplus = (surplus - wf_extra).max(0.0);
 
     let top_wf_rect = Rect::from_min_size(avail.min, Vec2::new(avail.width(), top_wf_h));
-    let mid_rect = Rect::from_min_size(
-        Pos2::new(avail.min.x, top_wf_rect.max.y + tier_gap),
-        Vec2::new(avail.width(), mid_h),
-    );
-    let dock_rect = Rect::from_min_max(
-        Pos2::new(avail.min.x, mid_rect.max.y + tier_gap),
-        Pos2::new(avail.max.x, (mid_rect.max.y + tier_gap + dock_h).max(avail.max.y)),
+    let mid_w = avail.width().min(1560.0);
+    let mid_x = avail.min.x + (avail.width() - mid_w) * 0.5;
+    let mid_y = top_wf_rect.max.y + tier_gap + remaining_surplus * 0.5;
+    let mid_rect = Rect::from_min_size(Pos2::new(mid_x, mid_y), Vec2::new(mid_w, mid_h));
+    let dock_y = (avail.max.y - dock_h).max(mid_rect.max.y + tier_gap);
+    let dock_rect = Rect::from_min_size(
+        Pos2::new(avail.min.x, dock_y),
+        Vec2::new(avail.width(), (avail.max.y - dock_y).max(dock_h)),
     );
 
     let wf_inner = top_wf_rect.shrink(6.0);
@@ -107,7 +114,7 @@ pub fn render_dj_mode(
         wf_inner.max,
     );
 
-    let mixer_w = (mid_rect.width() * 0.25).clamp(248.0, 316.0);
+    let mixer_w = (mid_rect.width() * 0.245).clamp(256.0, 356.0);
     let deck_w = ((mid_rect.width() - mixer_w - col_gap * 2.0) * 0.5).max(240.0);
 
     let deck_a_rect = Rect::from_min_size(mid_rect.min, Vec2::new(deck_w, mid_rect.height()));
@@ -543,7 +550,7 @@ fn render_deck_panel(
     );
 
     // Split body into left main deck controls and right vertical PITCH strip
-    let pitch_strip_w = 58.0;
+    let pitch_strip_w = (rect.width() * 0.115).clamp(56.0, 66.0);
     let pitch_rect = Rect::from_min_max(
         Pos2::new((body_rect.max.x - pitch_strip_w).max(body_rect.min.x + 120.0), body_rect.min.y),
         body_rect.max,
@@ -554,13 +561,14 @@ fn render_deck_panel(
     );
 
     // Proportioned vertical stack inside main_rect: FX Unit | 4 Large Hot Cues + × | ROLL | LOOP | Transport
-    let row_gap = 6.0;
-    let roll_h = 22.0;
-    let loop_h = 22.0;
-    let transport_h = (main_rect.height() * 0.125).clamp(26.0, 32.0);
-    let remaining_for_fx_hc = (main_rect.height() - roll_h - loop_h - transport_h - row_gap * 4.0).max(100.0);
-    let hc_h = (remaining_for_fx_hc * 0.34).clamp(36.0, 46.0);
-    let fx_h = (remaining_for_fx_hc - hc_h).clamp(72.0, 108.0);
+    // Fills main_rect cleanly with zero empty void below the transport row.
+    let body_h = main_rect.height().max(200.0);
+    let row_gap = (body_h * 0.025).clamp(5.0, 9.0);
+    let transport_h = (body_h * 0.115).clamp(28.0, 40.0);
+    let roll_h = (body_h * 0.095).clamp(24.0, 34.0);
+    let loop_h = roll_h;
+    let hc_h = (body_h * 0.155).clamp(36.0, 54.0);
+    let fx_h = (body_h - transport_h - roll_h - loop_h - hc_h - row_gap * 4.0).max(68.0);
 
     let fx_rect = Rect::from_min_size(main_rect.min, Vec2::new(main_rect.width(), fx_h));
     let hc_rect = Rect::from_min_size(
@@ -577,7 +585,7 @@ fn render_deck_panel(
     );
     let transport_rect = Rect::from_min_max(
         Pos2::new(main_rect.min.x, loop_rect.max.y + row_gap),
-        main_rect.max,
+        Pos2::new(main_rect.max.x, (loop_rect.max.y + row_gap + transport_h).max(main_rect.max.y)),
     );
 
     render_fx_unit_card(
@@ -734,10 +742,35 @@ fn render_fx_unit_card(
         rx += w + route_gap;
     }
 
-    // Body: [ON] toggle | [REVERB/ECHO] dropdown | [WET knob] | [DECAY or BEAT knob]
-    let knob_diam = (body_rect.height() - 16.0).clamp(26.0, 36.0);
-    let on_w = (body_rect.width() * 0.17).clamp(40.0, 52.0);
-    let on_h = (body_rect.height() * 0.56).clamp(22.0, 28.0);
+    // Body: left-to-right grouped layout [ON] [Effect Dropdown]   (WET knob)  (DECAY/BEAT knob)
+    let spacious = body_rect.width() >= 340.0;
+    let knob_diam = (body_rect.height() - 24.0).clamp(28.0, 44.0);
+    let mut on_w = if spacious { 52.0 } else { 42.0 };
+    let on_h = (body_rect.height() * 0.48).clamp(24.0, 32.0);
+    let mut combo_w = if spacious { 104.0 } else { 82.0 };
+    let mut ctrl_gap = if spacious { 14.0 } else { 8.0 };
+    let mut knob_lead_gap = if spacious { 20.0 } else { 10.0 };
+    let mut knob_gap = if spacious { 16.0 } else { 8.0 };
+    let mut wet_slot_w = (knob_diam + 22.0).max(54.0);
+    let mut param2_slot_w = if params.effect == FxEffectType::Echo {
+        (knob_diam + 34.0).max(66.0)
+    } else {
+        wet_slot_w
+    };
+
+    // Compress spacing smoothly on narrow windows so nothing ever overflows body_rect.
+    let needed = on_w + ctrl_gap + combo_w + knob_lead_gap + wet_slot_w + knob_gap + param2_slot_w;
+    if needed > body_rect.width() && needed > 1.0 {
+        let scale = (body_rect.width() / needed).clamp(0.65, 1.0);
+        on_w = (on_w * scale).max(34.0);
+        combo_w = (combo_w * scale).max(66.0);
+        ctrl_gap = (ctrl_gap * scale).max(5.0);
+        knob_lead_gap = (knob_lead_gap * scale).max(6.0);
+        knob_gap = (knob_gap * scale).max(5.0);
+        wet_slot_w = (wet_slot_w * scale).max(42.0);
+        param2_slot_w = (param2_slot_w * scale).max(48.0);
+    }
+
     let on_rect = Rect::from_center_size(
         Pos2::new(body_rect.min.x + on_w * 0.5, body_rect.center().y),
         Vec2::new(on_w, on_h),
@@ -779,11 +812,10 @@ fn render_fx_unit_card(
     }
 
     // Effect type dropdown
-    let combo_x = on_rect.max.x + 8.0;
-    let combo_w = (body_rect.width() * 0.28).clamp(74.0, 96.0);
+    let combo_x = on_rect.max.x + ctrl_gap;
     let combo_rect = Rect::from_center_size(
         Pos2::new(combo_x + combo_w * 0.5, body_rect.center().y),
-        Vec2::new(combo_w, 22.0),
+        Vec2::new(combo_w, 24.0),
     );
     ui.allocate_new_ui(egui::UiBuilder::new().max_rect(combo_rect), |ui| {
         egui::ComboBox::from_id_salt(("dj_fx_effect_combo", unit.index()))
@@ -801,14 +833,16 @@ fn render_fx_unit_card(
             });
     });
 
-    // Two rotary knobs occupying the right portion of the FX card
-    let knobs_x0 = (combo_rect.max.x + 8.0).min(body_rect.max.x - 84.0);
-    let knobs_area = Rect::from_min_max(Pos2::new(knobs_x0, body_rect.min.y), body_rect.max);
-    let slot_w = knobs_area.width() * 0.5;
-    let wet_slot = Rect::from_min_size(knobs_area.min, Vec2::new(slot_w, knobs_area.height()));
+    // Two rotary knobs grouped cleanly right after the dropdown
+    let wet_x = combo_rect.max.x + knob_lead_gap;
+    let wet_slot = Rect::from_min_size(
+        Pos2::new(wet_x, body_rect.min.y),
+        Vec2::new(wet_slot_w.min((body_rect.max.x - wet_x).max(0.0)), body_rect.height()),
+    );
+    let param2_x = wet_slot.max.x + knob_gap;
     let param2_slot = Rect::from_min_size(
-        Pos2::new(wet_slot.max.x, knobs_area.min.y),
-        Vec2::new(slot_w, knobs_area.height()),
+        Pos2::new(param2_x, body_rect.min.y),
+        Vec2::new(param2_slot_w.min((body_rect.max.x - param2_x).max(0.0)), body_rect.height()),
     );
 
     let mut cur_wet = params.wet;
@@ -2814,77 +2848,92 @@ fn render_performance_pads(
         ui.data_mut(|d| d.insert_temp(clear_mode_id, !clear_mode));
     }
 
-    // Row 2: Momentary Beat-Synced Loop Roll (1/4, 1/2, 1, 4 beats)
+    // Row 2: Momentary Beat-Synced Loop Roll (1/4, 1/2, 1, 4 beats) — full deck width
     let mut held_roll: Option<f32> = None;
-    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(roll_row), |ui| {
-        ui.horizontal_centered(|ui| {
-            ui.spacing_mut().item_spacing.x = 5.0;
-            ui.add_sized(
-                [32.0, roll_row.height()],
-                egui::Label::new(
-                    egui::RichText::new("ROLL")
-                        .size(9.0)
-                        .strong()
-                        .color(dim_color(text_col, 0.65)),
-                ),
-            );
-            let btn_w = ((roll_row.width() - 37.0 - 15.0) / 4.0).clamp(28.0, 62.0);
-            for (slot_idx, &(label, beats)) in LOOP_ROLL_BEATS.iter().enumerate() {
-                let (btn_rect, resp) =
-                    ui.allocate_exact_size(Vec2::new(btn_w, roll_row.height().min(22.0)), Sense::click_and_drag());
-                let held = !midi_learn.active && loaded && resp.is_pointer_button_down_on();
-                if held {
-                    held_roll = Some(beats);
-                }
-                let remote_active = loaded
-                    && snap
-                        .loop_roll_beats
-                        .is_some_and(|b| (b - beats).abs() <= 1e-3);
-                let active = held || remote_active;
-                let fill = if active {
-                    deck_accent
-                } else if resp.hovered() && loaded {
-                    dim_color(deck_accent, 0.30)
-                } else {
-                    surface
-                };
-                let fg = if active {
-                    contrast_fg(deck_accent)
-                } else if loaded {
-                    text_col
-                } else {
-                    dim_color(text_col, 0.35)
-                };
-                ui.painter().rect_filled(btn_rect, CornerRadius::same(4), fill);
-                ui.painter().text(
-                    btn_rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    label,
-                    egui::FontId::monospace(9.5),
-                    fg,
-                );
-                let r = resp.on_hover_text(format!(
-                    "Hold for {label}-beat Slip Loop Roll (resumes in-time on release)"
-                ));
-                if midi_learn::handle_learn_response(
-                    ui,
-                    btn_rect,
-                    &r,
-                    MidiTarget::DeckLoopRoll {
-                        deck: m_deck,
-                        slot: slot_idx as u8,
-                    },
-                    midi_learn,
-                    &mut action.midi_learn,
-                ) {
-                    continue;
-                }
-                if loaded {
-                    r.on_hover_cursor(egui::CursorIcon::PointingHand);
-                }
-            }
-        });
-    });
+    let lbl_w = 34.0;
+    let lbl_gap = 6.0;
+    let row_btn_gap = 6.0;
+    let row_border = Stroke::new(1.0_f32, Color32::from_white_alpha(18));
+
+    ui.painter().text(
+        Pos2::new(roll_row.min.x, roll_row.center().y),
+        egui::Align2::LEFT_CENTER,
+        "ROLL",
+        egui::FontId::proportional(9.5),
+        dim_color(text_col, 0.68),
+    );
+    let roll_x0 = roll_row.min.x + lbl_w + lbl_gap;
+    let roll_btns_w = (roll_row.max.x - roll_x0).max(80.0);
+    let roll_btn_w = ((roll_btns_w - row_btn_gap * 3.0) / 4.0).max(24.0);
+    let roll_btn_h = roll_row.height().clamp(22.0, 34.0);
+    let roll_font_sz = if roll_btn_h >= 28.0 { 10.5 } else { 9.5 };
+    let roll_y = roll_row.center().y - roll_btn_h * 0.5;
+    let mut rx = roll_x0;
+
+    for (slot_idx, &(label, beats)) in LOOP_ROLL_BEATS.iter().enumerate() {
+        let w = if slot_idx == 3 {
+            (roll_row.max.x - rx).max(roll_btn_w)
+        } else {
+            roll_btn_w
+        };
+        let btn_rect = Rect::from_min_size(Pos2::new(rx, roll_y), Vec2::new(w, roll_btn_h));
+        let resp = ui.interact(
+            btn_rect,
+            ui.id().with(("dj_roll_btn", deck.index(), slot_idx)),
+            Sense::click_and_drag(),
+        );
+        let held = !midi_learn.active && loaded && resp.is_pointer_button_down_on();
+        if held {
+            held_roll = Some(beats);
+        }
+        let remote_active = loaded
+            && snap
+                .loop_roll_beats
+                .is_some_and(|b| (b - beats).abs() <= 1e-3);
+        let active = held || remote_active;
+        let fill = if active {
+            deck_accent
+        } else if resp.hovered() && loaded {
+            dim_color(deck_accent, 0.30)
+        } else {
+            surface
+        };
+        let fg = if active {
+            contrast_fg(deck_accent)
+        } else if loaded {
+            text_col
+        } else {
+            dim_color(text_col, 0.35)
+        };
+        ui.painter().rect_filled(btn_rect, CornerRadius::same(5), fill);
+        ui.painter()
+            .rect_stroke(btn_rect, CornerRadius::same(5), row_border, StrokeKind::Inside);
+        ui.painter().text(
+            btn_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            label,
+            egui::FontId::monospace(roll_font_sz),
+            fg,
+        );
+        let r = resp.on_hover_text(format!(
+            "Hold for {label}-beat Slip Loop Roll (resumes in-time on release)"
+        ));
+        if !midi_learn::handle_learn_response(
+            ui,
+            btn_rect,
+            &r,
+            MidiTarget::DeckLoopRoll {
+                deck: m_deck,
+                slot: slot_idx as u8,
+            },
+            midi_learn,
+            &mut action.midi_learn,
+        ) && loaded
+        {
+            r.on_hover_cursor(egui::CursorIcon::PointingHand);
+        }
+        rx += w + row_btn_gap;
+    }
 
     let cur_local_roll = if loaded { held_roll } else { None };
     let local_roll_key = Id::new(("dj_local_roll_held", deck.index()));
@@ -2901,172 +2950,193 @@ fn render_performance_pads(
         audio.deck_set_loop_roll(deck, cur_local_roll);
     }
 
-    // Row 3: Beat-Quantized Custom Loop (IN / OUT / ÷2 / ×2 / Active Beat Badge)
+    // Row 3: Beat-Quantized Custom Loop (IN / OUT / ÷2 / ×2 / Active Beat Badge) — full deck width
     let loop_emerald = Color32::from_rgb(52, 211, 153);
     let loop_amber = Color32::from_rgb(251, 191, 36);
     let has_in = snap.loop_start_secs.is_some();
     let has_custom = has_in && snap.loop_end_secs.is_some();
     let in_pending = has_in && !has_custom;
-    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(loop_row), |ui| {
-        ui.horizontal_centered(|ui| {
-            ui.spacing_mut().item_spacing.x = 5.0;
-            ui.add_sized(
-                [32.0, loop_row.height()],
-                egui::Label::new(
-                    egui::RichText::new("LOOP")
-                        .size(9.0)
-                        .strong()
-                        .color(dim_color(text_col, 0.65)),
-                ),
-            );
-            let avail_w = (loop_row.width() - 37.0 - 20.0).max(110.0);
-            let btn_w = (avail_w / 5.0).clamp(24.0, 52.0);
-            let btn_h = loop_row.height().min(22.0);
-            let draw_loop_btn = |ui: &mut egui::Ui, label: &str, w: f32, enabled: bool, fill: Color32, fg: Color32, tip: &str| {
-                let (btn_rect, resp) =
-                    ui.allocate_exact_size(Vec2::new(w, btn_h), Sense::click());
-                ui.painter().rect_filled(btn_rect, CornerRadius::same(4), fill);
-                ui.painter().text(
-                    btn_rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    label,
-                    egui::FontId::monospace(9.5),
-                    fg,
-                );
-                let resp = resp.on_hover_text(tip);
-                if enabled {
-                    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-                } else {
-                    resp
-                }
-            };
 
-            let in_fill = if has_custom && snap.loop_enabled {
-                loop_emerald
-            } else if in_pending {
-                loop_amber
-            } else {
-                surface
-            };
-            let in_fg = if (has_custom && snap.loop_enabled) || in_pending {
-                contrast_fg(in_fill)
-            } else if loaded {
-                text_col
-            } else {
-                dim_color(text_col, 0.35)
-            };
-            if draw_loop_btn(
-                ui,
-                "IN",
-                btn_w,
-                loaded,
-                in_fill,
-                in_fg,
-                "Set beat-snapped loop IN point at playhead",
-            )
-            .clicked()
-                && loaded
-            {
-                audio.deck_set_loop_in(deck);
-            }
+    ui.painter().text(
+        Pos2::new(loop_row.min.x, loop_row.center().y),
+        egui::Align2::LEFT_CENTER,
+        "LOOP",
+        egui::FontId::proportional(9.5),
+        dim_color(text_col, 0.68),
+    );
+    let loop_x0 = loop_row.min.x + lbl_w + lbl_gap;
+    let loop_btns_w = (loop_row.max.x - loop_x0).max(80.0);
+    let loop_btn_w = ((loop_btns_w - row_btn_gap * 4.0) / 5.0).max(22.0);
+    let loop_btn_h = loop_row.height().clamp(22.0, 34.0);
+    let loop_font_sz = if loop_btn_h >= 28.0 { 10.5 } else { 9.5 };
+    let loop_y = loop_row.center().y - loop_btn_h * 0.5;
 
-            let out_fill = if has_custom && snap.loop_enabled {
-                loop_emerald
-            } else {
-                surface
-            };
-            let out_fg = if has_custom && snap.loop_enabled {
-                contrast_fg(loop_emerald)
-            } else if loaded {
-                text_col
-            } else {
-                dim_color(text_col, 0.35)
-            };
-            if draw_loop_btn(
-                ui,
-                "OUT",
-                btn_w,
-                loaded,
-                out_fill,
-                out_fg,
-                "Lock beat-quantized loop OUT point and start looping",
-            )
-            .clicked()
-                && loaded
-            {
-                audio.deck_set_loop_out(deck);
-            }
+    let draw_loop_btn = |ui: &mut egui::Ui, idx: usize, x: f32, w: f32, label: &str, enabled: bool, fill: Color32, fg: Color32, tip: &str| {
+        let btn_rect = Rect::from_min_size(Pos2::new(x, loop_y), Vec2::new(w, loop_btn_h));
+        let resp = ui.interact(
+            btn_rect,
+            ui.id().with(("dj_loop_row_btn", deck.index(), idx)),
+            Sense::click(),
+        );
+        ui.painter().rect_filled(btn_rect, CornerRadius::same(5), fill);
+        ui.painter()
+            .rect_stroke(btn_rect, CornerRadius::same(5), row_border, StrokeKind::Inside);
+        ui.painter().text(
+            btn_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            label,
+            egui::FontId::monospace(loop_font_sz),
+            fg,
+        );
+        let resp = resp.on_hover_text(tip);
+        if enabled {
+            resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        } else {
+            resp
+        }
+    };
 
-            let scale_fg = if loaded {
-                text_col
-            } else {
-                dim_color(text_col, 0.35)
-            };
-            if draw_loop_btn(
-                ui,
-                "÷2",
-                btn_w,
-                loaded,
-                surface,
-                scale_fg,
-                "Halve beat-quantized loop length (or start a 2-beat loop)",
-            )
-            .clicked()
-                && loaded
-            {
-                audio.deck_scale_loop(deck, 0.5);
-            }
-            if draw_loop_btn(
-                ui,
-                "×2",
-                btn_w,
-                loaded,
-                surface,
-                scale_fg,
-                "Double beat-quantized loop length (or start a 4-beat loop)",
-            )
-            .clicked()
-                && loaded
-            {
-                audio.deck_scale_loop(deck, 2.0);
-            }
+    let mut lx = loop_x0;
+    let in_fill = if has_custom && snap.loop_enabled {
+        loop_emerald
+    } else if in_pending {
+        loop_amber
+    } else {
+        surface
+    };
+    let in_fg = if (has_custom && snap.loop_enabled) || in_pending {
+        contrast_fg(in_fill)
+    } else if loaded {
+        text_col
+    } else {
+        dim_color(text_col, 0.35)
+    };
+    if draw_loop_btn(
+        ui,
+        0,
+        lx,
+        loop_btn_w,
+        "IN",
+        loaded,
+        in_fill,
+        in_fg,
+        "Set beat-snapped loop IN point at playhead",
+    )
+    .clicked()
+        && loaded
+    {
+        audio.deck_set_loop_in(deck);
+    }
+    lx += loop_btn_w + row_btn_gap;
 
-            let badge_txt = snap
-                .loop_beats
-                .map(format_loop_beats)
-                .unwrap_or_else(|| if in_pending { "IN" } else { "--" }.to_string());
-            let badge_fill = if has_custom && snap.loop_enabled {
-                dim_color(loop_emerald, 0.30)
-            } else if in_pending {
-                dim_color(loop_amber, 0.25)
-            } else {
-                surface
-            };
-            let badge_fg = if has_custom && snap.loop_enabled {
-                loop_emerald
-            } else if in_pending {
-                loop_amber
-            } else {
-                dim_color(text_col, 0.55)
-            };
-            let badge_resp = draw_loop_btn(
-                ui,
-                &badge_txt,
-                btn_w,
-                has_in,
-                badge_fill,
-                badge_fg,
-                if has_in {
-                    "Active loop beats — click or right-click to clear custom loop"
-                } else {
-                    "No custom loop set"
-                },
-            );
-            if has_in && (badge_resp.clicked() || badge_resp.secondary_clicked()) {
-                audio.deck_clear_custom_loop(deck);
-            }
-        });
-    });
+    let out_fill = if has_custom && snap.loop_enabled {
+        loop_emerald
+    } else {
+        surface
+    };
+    let out_fg = if has_custom && snap.loop_enabled {
+        contrast_fg(loop_emerald)
+    } else if loaded {
+        text_col
+    } else {
+        dim_color(text_col, 0.35)
+    };
+    if draw_loop_btn(
+        ui,
+        1,
+        lx,
+        loop_btn_w,
+        "OUT",
+        loaded,
+        out_fill,
+        out_fg,
+        "Lock beat-quantized loop OUT point and start looping",
+    )
+    .clicked()
+        && loaded
+    {
+        audio.deck_set_loop_out(deck);
+    }
+    lx += loop_btn_w + row_btn_gap;
+
+    let scale_fg = if loaded {
+        text_col
+    } else {
+        dim_color(text_col, 0.35)
+    };
+    if draw_loop_btn(
+        ui,
+        2,
+        lx,
+        loop_btn_w,
+        "÷2",
+        loaded,
+        surface,
+        scale_fg,
+        "Halve beat-quantized loop length (or start a 2-beat loop)",
+    )
+    .clicked()
+        && loaded
+    {
+        audio.deck_scale_loop(deck, 0.5);
+    }
+    lx += loop_btn_w + row_btn_gap;
+
+    if draw_loop_btn(
+        ui,
+        3,
+        lx,
+        loop_btn_w,
+        "×2",
+        loaded,
+        surface,
+        scale_fg,
+        "Double beat-quantized loop length (or start a 4-beat loop)",
+    )
+    .clicked()
+        && loaded
+    {
+        audio.deck_scale_loop(deck, 2.0);
+    }
+    lx += loop_btn_w + row_btn_gap;
+
+    let badge_txt = snap
+        .loop_beats
+        .map(format_loop_beats)
+        .unwrap_or_else(|| if in_pending { "IN" } else { "--" }.to_string());
+    let badge_fill = if has_custom && snap.loop_enabled {
+        dim_color(loop_emerald, 0.30)
+    } else if in_pending {
+        dim_color(loop_amber, 0.25)
+    } else {
+        surface
+    };
+    let badge_fg = if has_custom && snap.loop_enabled {
+        loop_emerald
+    } else if in_pending {
+        loop_amber
+    } else {
+        dim_color(text_col, 0.55)
+    };
+    let badge_w = (loop_row.max.x - lx).max(loop_btn_w);
+    let badge_resp = draw_loop_btn(
+        ui,
+        4,
+        lx,
+        badge_w,
+        &badge_txt,
+        has_in,
+        badge_fill,
+        badge_fg,
+        if has_in {
+            "Active loop beats — click or right-click to clear custom loop"
+        } else {
+            "No custom loop set"
+        },
+    );
+    if has_in && (badge_resp.clicked() || badge_resp.secondary_clicked()) {
+        audio.deck_clear_custom_loop(deck);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3087,7 +3157,8 @@ fn render_deck_transport(
     let countdown_rem = audio.deck_delay_countdown_secs(deck);
     let gap = 5.0;
     let btn_w = ((rect.width() - gap * 4.0) / 5.0).max(36.0);
-    let btn_h = rect.height().clamp(24.0, 32.0);
+    let btn_h = rect.height().clamp(26.0, 40.0);
+    let font_sz = if btn_h >= 34.0 { 11.5 } else { 10.5 };
     let mut x = rect.min.x;
 
     // 1. Play / Pause
@@ -3098,7 +3169,7 @@ fn render_deck_transport(
     let play_resp = ui.interact(play_rect, ui.id().with(("dj_play", deck.index())), Sense::click());
     ui.painter().rect_filled(play_rect, CornerRadius::same(6), if play_resp.hovered() && loaded && !snap.is_playing { dim_color(deck_accent, 0.25) } else { play_fill });
     ui.painter().rect_stroke(play_rect, CornerRadius::same(6), Stroke::new(1.0_f32, Color32::from_white_alpha(20)), StrokeKind::Inside);
-    ui.painter().text(play_rect.center(), egui::Align2::CENTER_CENTER, play_label, egui::FontId::proportional(11.0), play_fg);
+    ui.painter().text(play_rect.center(), egui::Align2::CENTER_CENTER, play_label, egui::FontId::proportional(font_sz + 0.5), play_fg);
     if !midi_learn::handle_learn_response(
         ui,
         play_rect,
@@ -3143,7 +3214,7 @@ fn render_deck_transport(
         Stroke::new(1.0_f32, if delay_active { Color32::from_rgb(253, 224, 71) } else { Color32::from_white_alpha(20) }),
         StrokeKind::Inside,
     );
-    ui.painter().text(delay_rect.center(), egui::Align2::CENTER_CENTER, delay_label, egui::FontId::proportional(10.5), delay_fg);
+    ui.painter().text(delay_rect.center(), egui::Align2::CENTER_CENTER, delay_label, egui::FontId::proportional(font_sz), delay_fg);
     if !midi_learn::handle_learn_response(
         ui,
         delay_rect,
@@ -3166,7 +3237,7 @@ fn render_deck_transport(
         .on_hover_text("Jump immediately to stored Cue point");
     ui.painter().rect_filled(cue_rect, CornerRadius::same(6), if cue_resp.hovered() && loaded { brighten_color(surface, 14) } else { surface });
     ui.painter().rect_stroke(cue_rect, CornerRadius::same(6), Stroke::new(1.0_f32, Color32::from_white_alpha(20)), StrokeKind::Inside);
-    ui.painter().text(cue_rect.center(), egui::Align2::CENTER_CENTER, "Cue", egui::FontId::proportional(10.5), if loaded { text_col } else { dim_color(text_col, 0.4) });
+    ui.painter().text(cue_rect.center(), egui::Align2::CENTER_CENTER, "Cue", egui::FontId::proportional(font_sz), if loaded { text_col } else { dim_color(text_col, 0.4) });
     if !midi_learn::handle_learn_response(
         ui,
         cue_rect,
@@ -3188,7 +3259,7 @@ fn render_deck_transport(
         .on_hover_text("Save current playhead as Cue point");
     ui.painter().rect_filled(set_rect, CornerRadius::same(6), if set_resp.hovered() && loaded { brighten_color(surface, 14) } else { surface });
     ui.painter().rect_stroke(set_rect, CornerRadius::same(6), Stroke::new(1.0_f32, Color32::from_white_alpha(20)), StrokeKind::Inside);
-    ui.painter().text(set_rect.center(), egui::Align2::CENTER_CENTER, if btn_w < 54.0 { "Set" } else { "Set Cue" }, egui::FontId::proportional(10.5), if loaded { text_col } else { dim_color(text_col, 0.4) });
+    ui.painter().text(set_rect.center(), egui::Align2::CENTER_CENTER, if btn_w < 54.0 { "Set" } else { "Set Cue" }, egui::FontId::proportional(font_sz), if loaded { text_col } else { dim_color(text_col, 0.4) });
     if loaded && set_resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
         audio.deck_set_cue_point(deck);
     }
@@ -3222,7 +3293,7 @@ fn render_deck_transport(
         .on_hover_text(loop_tip);
     ui.painter().rect_filled(loop_rect, CornerRadius::same(6), loop_fill);
     ui.painter().rect_stroke(loop_rect, CornerRadius::same(6), Stroke::new(1.0_f32, Color32::from_white_alpha(20)), StrokeKind::Inside);
-    ui.painter().text(loop_rect.center(), egui::Align2::CENTER_CENTER, "Loop", egui::FontId::proportional(10.5), loop_fg);
+    ui.painter().text(loop_rect.center(), egui::Align2::CENTER_CENTER, "Loop", egui::FontId::proportional(font_sz), loop_fg);
     if !midi_learn::handle_learn_response(
         ui,
         loop_rect,
@@ -3267,16 +3338,17 @@ fn render_vertical_pitch_strip(
         dim_color(text_col, 0.72),
     );
 
-    let reset_h = 18.0;
-    let nudge_h = 18.0;
-    let nudge_gap = 3.0;
+    let btn_h = (rect.height() * 0.072).clamp(18.0, 24.0);
+    let reset_h = btn_h;
+    let nudge_h = btn_h;
+    let nudge_gap = 4.0;
     let reset_rect = Rect::from_min_max(
         Pos2::new(rect.min.x + 1.0, rect.max.y - reset_h),
         Pos2::new(rect.max.x - 1.0, rect.max.y),
     );
     let nudge_plus_rect = Rect::from_min_max(
-        Pos2::new(rect.min.x + 1.0, reset_rect.min.y - 4.0 - nudge_h),
-        Pos2::new(rect.max.x - 1.0, reset_rect.min.y - 4.0),
+        Pos2::new(rect.min.x + 1.0, reset_rect.min.y - nudge_gap - nudge_h),
+        Pos2::new(rect.max.x - 1.0, reset_rect.min.y - nudge_gap),
     );
     let nudge_minus_rect = Rect::from_min_max(
         Pos2::new(rect.min.x + 1.0, nudge_plus_rect.min.y - nudge_gap - nudge_h),
@@ -3486,7 +3558,7 @@ fn render_mixer_panel(
         dim_color(text_col, 0.78),
     );
 
-    let xfade_h = 46.0;
+    let xfade_h = (inner.height() * 0.135).clamp(46.0, 54.0);
     let xfade_block_rect = Rect::from_min_max(
         Pos2::new(inner.min.x, (inner.max.y - xfade_h).max(header_rect.max.y + 80.0)),
         inner.max,
@@ -3580,7 +3652,7 @@ fn render_mixer_channel_strip(
     let inner = rect.shrink(6.0);
 
     // 1. Full-width PFL Headphone button at top
-    let top_btn_h = 22.0;
+    let top_btn_h = (inner.height() * 0.085).clamp(22.0, 28.0);
     let pfl_rect = Rect::from_min_size(inner.min, Vec2::new(inner.width(), top_btn_h));
     paint_pfl_button(
         ui,
@@ -3596,23 +3668,27 @@ fn render_mixer_channel_strip(
     );
 
     // 2. Below PFL: Left rotary knob column (HI+K, MID+K, LOW+K, FLT) | Right VOL fader + Peak meter
+    // Both columns share the exact same capped height so faders stay balanced with the knob stack.
     let body_top = pfl_rect.max.y + 8.0;
-    let body_rect = Rect::from_min_max(
-        Pos2::new(inner.min.x, body_top),
-        inner.max,
+    let avail_body_h = (inner.max.y - body_top).max(140.0);
+    let rows = 4usize;
+    let row_h = (avail_body_h / rows as f32).clamp(34.0, 62.0);
+    let knob_diam = (row_h - 15.0).clamp(22.0, 38.0);
+    let controls_h = (row_h * rows as f32).min(avail_body_h);
+    let controls_top = body_top + (avail_body_h - controls_h) * 0.5;
+    let controls_rect = Rect::from_min_size(
+        Pos2::new(inner.min.x, controls_top),
+        Vec2::new(inner.width(), controls_h),
     );
     let col_gap = 6.0;
-    let knobs_w = (body_rect.width() * 0.56).clamp(56.0, 74.0);
-    let knobs_rect = Rect::from_min_size(body_rect.min, Vec2::new(knobs_w, body_rect.height()));
+    let knobs_w = (controls_rect.width() * 0.58).clamp(58.0, 92.0);
+    let knobs_rect = Rect::from_min_size(controls_rect.min, Vec2::new(knobs_w, controls_rect.height()));
     let fader_area = Rect::from_min_max(
-        Pos2::new(knobs_rect.max.x + col_gap, body_rect.min.y),
-        body_rect.max,
+        Pos2::new(knobs_rect.max.x + col_gap, controls_rect.min.y),
+        controls_rect.max,
     );
 
     let m_deck = deck_id_to_midi_deck(deck);
-    let rows = 4usize;
-    let row_h = (knobs_rect.height() / rows as f32).max(34.0);
-    let knob_diam = (row_h - 14.0).clamp(22.0, 30.0);
     let kill_sz = Vec2::new(18.0, 17.0);
     let kill_red = Color32::from_rgb(220, 60, 60);
 
@@ -4236,8 +4312,8 @@ fn render_library_dock(
         return;
     }
 
-    let tile_h = (scroll_rect.height() - 10.0).clamp(56.0, 78.0);
-    let tile_w = 104.0;
+    let tile_h = (scroll_rect.height() - 8.0).clamp(58.0, 92.0);
+    let tile_w = (tile_h * 1.35).clamp(104.0, 124.0);
     let active_jingle_id = audio.active_sound_id();
 
     ui.allocate_new_ui(egui::UiBuilder::new().max_rect(scroll_rect), |ui| {
