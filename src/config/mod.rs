@@ -617,18 +617,41 @@ impl MidiDeck {
     }
 }
 
+/// Identifies which DJ FX unit a MIDI binding controls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MidiFxUnit {
+    Fx1,
+    Fx2,
+}
+
+impl MidiFxUnit {
+    pub fn label(self) -> &'static str {
+        match self {
+            MidiFxUnit::Fx1 => "FX 1",
+            MidiFxUnit::Fx2 => "FX 2",
+        }
+    }
+}
+
 /// Logical WaweFX parameter or button controlled by an incoming MIDI message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum MidiTarget {
     DeckPlayPause(MidiDeck),
     DeckDelayPlay(MidiDeck),
     DeckCue(MidiDeck),
+    DeckSetCue(MidiDeck),
     DeckLoop(MidiDeck),
+    DeckLoopIn(MidiDeck),
+    DeckLoopOut(MidiDeck),
+    DeckLoopHalve(MidiDeck),
+    DeckLoopDouble(MidiDeck),
+    DeckLoopClear(MidiDeck),
     DeckSync(MidiDeck),
     DeckKeyLock(MidiDeck),
     DeckPfl(MidiDeck),
     DeckEchoOut(MidiDeck),
     DeckPitch(MidiDeck),
+    DeckPitchReset(MidiDeck),
     DeckNudgeDown(MidiDeck),
     DeckNudgeUp(MidiDeck),
     DeckEqHigh(MidiDeck),
@@ -641,6 +664,13 @@ pub enum MidiTarget {
     DeckVolume(MidiDeck),
     DeckHotCue { deck: MidiDeck, slot: u8 },
     DeckLoopRoll { deck: MidiDeck, slot: u8 },
+    FxToggle(MidiFxUnit),
+    FxCycleEffect(MidiFxUnit),
+    FxRouteA(MidiFxUnit),
+    FxRouteB(MidiFxUnit),
+    FxRouteMaster(MidiFxUnit),
+    FxWet(MidiFxUnit),
+    FxParam2(MidiFxUnit),
     Crossfader,
     MasterPitch,
     StopAll,
@@ -658,6 +688,8 @@ impl MidiTarget {
                 | Self::DeckEqLow(_)
                 | Self::DeckFilter(_)
                 | Self::DeckVolume(_)
+                | Self::FxWet(_)
+                | Self::FxParam2(_)
                 | Self::Crossfader
                 | Self::MasterPitch
         )
@@ -677,12 +709,19 @@ impl MidiTarget {
             Self::DeckPlayPause(d) => format!("{} Play/Pause", d.label()),
             Self::DeckDelayPlay(d) => format!("{} Delay 3s", d.label()),
             Self::DeckCue(d) => format!("{} Cue", d.label()),
+            Self::DeckSetCue(d) => format!("{} Set Cue", d.label()),
             Self::DeckLoop(d) => format!("{} Loop", d.label()),
+            Self::DeckLoopIn(d) => format!("{} Loop IN", d.label()),
+            Self::DeckLoopOut(d) => format!("{} Loop OUT", d.label()),
+            Self::DeckLoopHalve(d) => format!("{} Loop ÷2", d.label()),
+            Self::DeckLoopDouble(d) => format!("{} Loop ×2", d.label()),
+            Self::DeckLoopClear(d) => format!("{} Loop Clear", d.label()),
             Self::DeckSync(d) => format!("{} Sync", d.label()),
             Self::DeckKeyLock(d) => format!("{} Key Lock", d.label()),
             Self::DeckPfl(d) => format!("{} PFL", d.label()),
             Self::DeckEchoOut(d) => format!("{} Echo Out", d.label()),
             Self::DeckPitch(d) => format!("{} Pitch", d.label()),
+            Self::DeckPitchReset(d) => format!("{} Pitch Reset", d.label()),
             Self::DeckNudgeDown(d) => format!("{} Nudge -", d.label()),
             Self::DeckNudgeUp(d) => format!("{} Nudge +", d.label()),
             Self::DeckEqHigh(d) => format!("{} EQ High", d.label()),
@@ -703,6 +742,13 @@ impl MidiTarget {
                 };
                 format!("{} Roll {beats}", deck.label())
             }
+            Self::FxToggle(u) => format!("{} ON", u.label()),
+            Self::FxCycleEffect(u) => format!("{} Effect", u.label()),
+            Self::FxRouteA(u) => format!("{} Route A", u.label()),
+            Self::FxRouteB(u) => format!("{} Route B", u.label()),
+            Self::FxRouteMaster(u) => format!("{} Route MST", u.label()),
+            Self::FxWet(u) => format!("{} Wet", u.label()),
+            Self::FxParam2(u) => format!("{} Decay / Beat", u.label()),
             Self::Crossfader => "Crossfader".to_string(),
             Self::MasterPitch => "Soundboard Pitch".to_string(),
             Self::StopAll => "Stop Soundboard".to_string(),
@@ -2026,8 +2072,28 @@ mod tests {
             kind: MidiMessageKind::Note,
             number: 11,
         };
+        let key_fx_on = MidiBindingKey {
+            channel: 1,
+            kind: MidiMessageKind::Note,
+            number: 60,
+        };
+        let key_fx_wet = MidiBindingKey {
+            channel: 1,
+            kind: MidiMessageKind::Cc,
+            number: 21,
+        };
+        let key_loop_in = MidiBindingKey {
+            channel: 0,
+            kind: MidiMessageKind::Note,
+            number: 70,
+        };
         cfg.bind_midi(key_xfade, MidiTarget::Crossfader);
         cfg.bind_midi(key_play, MidiTarget::DeckPlayPause(MidiDeck::A));
+        cfg.bind_midi(key_fx_on, MidiTarget::FxToggle(MidiFxUnit::Fx1));
+        cfg.bind_midi(key_fx_wet, MidiTarget::FxWet(MidiFxUnit::Fx2));
+        cfg.bind_midi(key_loop_in, MidiTarget::DeckLoopIn(MidiDeck::B));
+        assert!(MidiTarget::FxWet(MidiFxUnit::Fx1).is_continuous());
+        assert!(MidiTarget::FxParam2(MidiFxUnit::Fx2).is_continuous());
 
         // Rebinding Play/Pause to a new key replaces the old key cleanly.
         let key_play_new = MidiBindingKey {
@@ -2051,6 +2117,18 @@ mod tests {
         assert_eq!(
             loaded.midi_mappings.get(&key_play_new),
             Some(&MidiTarget::DeckPlayPause(MidiDeck::A))
+        );
+        assert_eq!(
+            loaded.midi_mappings.get(&key_fx_on),
+            Some(&MidiTarget::FxToggle(MidiFxUnit::Fx1))
+        );
+        assert_eq!(
+            loaded.midi_mappings.get(&key_fx_wet),
+            Some(&MidiTarget::FxWet(MidiFxUnit::Fx2))
+        );
+        assert_eq!(
+            loaded.midi_mappings.get(&key_loop_in),
+            Some(&MidiTarget::DeckLoopIn(MidiDeck::B))
         );
         let _ = fs::remove_dir_all(&dir);
     }

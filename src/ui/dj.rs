@@ -18,7 +18,7 @@ use crate::audio::{
 use crate::config::{
     AppConfig, MAX_PLAYBACK_SPEED, MIN_PLAYBACK_SPEED, MidiTarget, SoundItem, rgb_to_color32,
 };
-use crate::midi::deck_id_to_midi_deck;
+use crate::midi::{deck_id_to_midi_deck, fx_unit_id_to_midi_fx_unit};
 use crate::ui::ThumbnailLoader;
 use crate::ui::midi_learn::{self, MidiLearnAction, MidiLearnContext};
 
@@ -598,6 +598,8 @@ fn render_deck_panel(
         divider,
         track_col,
         text_col,
+        midi_learn,
+        &mut action.midi_learn,
     );
 
     render_performance_pads(
@@ -657,7 +659,10 @@ fn render_fx_unit_card(
     divider: Color32,
     track_col: Color32,
     text_col: Color32,
+    midi_learn: &MidiLearnContext,
+    learn_out: &mut MidiLearnAction,
 ) {
+    let m_fx = fx_unit_id_to_midi_fx_unit(unit);
     let params = audio.fx_snapshot(unit);
     let inset_bg = Color32::from_rgba_unmultiplied(
         (surface.r() as u16 * 82 / 100) as u8,
@@ -736,7 +741,20 @@ fn render_fx_unit_card(
             egui::FontId::proportional(9.0),
             fg,
         );
-        if resp.clicked() {
+        let route_target = match route {
+            FxRoute::DeckA => MidiTarget::FxRouteA(m_fx),
+            FxRoute::DeckB => MidiTarget::FxRouteB(m_fx),
+            FxRoute::Master => MidiTarget::FxRouteMaster(m_fx),
+        };
+        if !midi_learn::handle_learn_response(
+            ui,
+            btn_rect,
+            &resp,
+            route_target,
+            midi_learn,
+            learn_out,
+        ) && resp.clicked()
+        {
             audio.fx_set_route(unit, route);
         }
         rx += w + route_gap;
@@ -807,31 +825,75 @@ fn render_fx_unit_card(
         egui::FontId::proportional(10.5),
         on_fg,
     );
-    if on_resp.clicked() {
+    if !midi_learn::handle_learn_response(
+        ui,
+        on_rect,
+        &on_resp,
+        MidiTarget::FxToggle(m_fx),
+        midi_learn,
+        learn_out,
+    ) && on_resp.clicked()
+    {
         audio.fx_toggle_enabled(unit);
     }
 
-    // Effect type dropdown
+    // Effect type dropdown (becomes a direct learnable button during MIDI Learn mode)
     let combo_x = on_rect.max.x + ctrl_gap;
     let combo_rect = Rect::from_center_size(
         Pos2::new(combo_x + combo_w * 0.5, body_rect.center().y),
         Vec2::new(combo_w, 24.0),
     );
-    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(combo_rect), |ui| {
-        egui::ComboBox::from_id_salt(("dj_fx_effect_combo", unit.index()))
-            .width(combo_w)
-            .selected_text(egui::RichText::new(params.effect.label()).size(9.5).strong())
-            .show_ui(ui, |ui| {
-                for eff in [FxEffectType::Reverb, FxEffectType::Echo] {
-                    if ui
-                        .selectable_label(params.effect == eff, eff.label())
-                        .clicked()
-                    {
-                        audio.fx_set_effect(unit, eff);
+    if midi_learn.active {
+        let combo_resp = ui
+            .interact(combo_rect, ui.id().with(("dj_fx_effect_learn", unit.index())), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(format!("Map MIDI button to cycle {} effect (REVERB / ECHO)", unit.label()));
+        ui.painter().rect_filled(combo_rect, CornerRadius::same(4), surface);
+        ui.painter().rect_stroke(
+            combo_rect,
+            CornerRadius::same(4),
+            Stroke::new(1.0_f32, dim_color(divider, 0.9)),
+            StrokeKind::Inside,
+        );
+        ui.painter().text(
+            Pos2::new(combo_rect.min.x + 8.0, combo_rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            params.effect.label(),
+            egui::FontId::proportional(9.5),
+            text_col,
+        );
+        ui.painter().text(
+            Pos2::new(combo_rect.max.x - 8.0, combo_rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            "▾",
+            egui::FontId::proportional(9.5),
+            dim_color(text_col, 0.7),
+        );
+        midi_learn::handle_learn_response(
+            ui,
+            combo_rect,
+            &combo_resp,
+            MidiTarget::FxCycleEffect(m_fx),
+            midi_learn,
+            learn_out,
+        );
+    } else {
+        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(combo_rect), |ui| {
+            egui::ComboBox::from_id_salt(("dj_fx_effect_combo", unit.index()))
+                .width(combo_w)
+                .selected_text(egui::RichText::new(params.effect.label()).size(9.5).strong())
+                .show_ui(ui, |ui| {
+                    for eff in [FxEffectType::Reverb, FxEffectType::Echo] {
+                        if ui
+                            .selectable_label(params.effect == eff, eff.label())
+                            .clicked()
+                        {
+                            audio.fx_set_effect(unit, eff);
+                        }
                     }
-                }
-            });
-    });
+                });
+        });
+    }
 
     // Two rotary knobs grouped cleanly right after the dropdown
     let wet_x = combo_rect.max.x + knob_lead_gap;
@@ -864,7 +926,7 @@ fn render_fx_unit_card(
         track_col,
         text_col,
         &wet_tip,
-        None,
+        Some((MidiTarget::FxWet(m_fx), midi_learn, learn_out)),
     ) {
         audio.fx_set_wet(unit, cur_wet);
     }
@@ -894,7 +956,7 @@ fn render_fx_unit_card(
                 track_col,
                 text_col,
                 &decay_tip,
-                None,
+                Some((MidiTarget::FxParam2(m_fx), midi_learn, learn_out)),
             ) {
                 audio.fx_set_decay(unit, cur_decay);
             }
@@ -912,6 +974,7 @@ fn render_fx_unit_card(
                 track_col,
                 text_col,
                 &format!("{} Echo Beat Division (click or drag to step, double-click for 1/2)", unit.label()),
+                Some((MidiTarget::FxParam2(m_fx), midi_learn, learn_out)),
             ) {
                 audio.fx_set_echo_beats(unit, cur_beats);
             }
@@ -1068,6 +1131,7 @@ fn paint_stepped_beat_knob(
     track_col: Color32,
     text_col: Color32,
     tooltip: &str,
+    midi: Option<(MidiTarget, &MidiLearnContext, &mut MidiLearnAction)>,
 ) -> bool {
     const LABELS: [&str; 4] = ["1/4", "1/2", "3/4", "1/1"];
     let mut cur_idx = 0usize;
@@ -1094,22 +1158,25 @@ fn paint_stepped_beat_knob(
     );
 
     let mut next_idx = cur_idx;
-    if resp.double_clicked() {
-        next_idx = 1; // 1/2 beat default
-    } else if resp.clicked() {
-        next_idx = (cur_idx + 1) % FX_ECHO_BEAT_DIVISIONS.len();
-    } else if resp.dragged() {
-        let accum_key = ui.id().with("dj_fx_beat_drag_accum");
-        let mut accum: f32 = ui.data(|d| d.get_temp(accum_key)).unwrap_or(0.0);
-        accum -= resp.drag_delta().y;
-        if accum > 18.0 {
-            next_idx = (cur_idx + 1).min(FX_ECHO_BEAT_DIVISIONS.len() - 1);
-            accum = 0.0;
-        } else if accum < -18.0 {
-            next_idx = cur_idx.saturating_sub(1);
-            accum = 0.0;
+    let learn_active = midi.as_ref().is_some_and(|(_, ctx, _)| ctx.active);
+    if !learn_active {
+        if resp.double_clicked() {
+            next_idx = 1; // 1/2 beat default
+        } else if resp.clicked() {
+            next_idx = (cur_idx + 1) % FX_ECHO_BEAT_DIVISIONS.len();
+        } else if resp.dragged() {
+            let accum_key = ui.id().with("dj_fx_beat_drag_accum");
+            let mut accum: f32 = ui.data(|d| d.get_temp(accum_key)).unwrap_or(0.0);
+            accum -= resp.drag_delta().y;
+            if accum > 18.0 {
+                next_idx = (cur_idx + 1).min(FX_ECHO_BEAT_DIVISIONS.len() - 1);
+                accum = 0.0;
+            } else if accum < -18.0 {
+                next_idx = cur_idx.saturating_sub(1);
+                accum = 0.0;
+            }
+            ui.data_mut(|d| d.insert_temp(accum_key, accum));
         }
-        ui.data_mut(|d| d.insert_temp(accum_key, accum));
     }
 
     let start_ang = std::f32::consts::FRAC_PI_2 + std::f32::consts::FRAC_PI_4;
@@ -1176,8 +1243,14 @@ fn paint_stepped_beat_knob(
         dim_color(text_col, 0.78),
     );
 
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    let resp = resp
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(tooltip);
+    if let Some((target, midi_learn, learn_out)) = midi
+        && midi_learn::handle_learn_response(ui, knob_rect.expand(2.0), &resp, target, midi_learn, learn_out)
+    {
+        return false;
+    }
 
     if next_idx != cur_idx {
         *beats = FX_ECHO_BEAT_DIVISIONS[next_idx];
@@ -2971,7 +3044,7 @@ fn render_performance_pads(
     let loop_font_sz = if loop_btn_h >= 28.0 { 10.5 } else { 9.5 };
     let loop_y = loop_row.center().y - loop_btn_h * 0.5;
 
-    let draw_loop_btn = |ui: &mut egui::Ui, idx: usize, x: f32, w: f32, label: &str, enabled: bool, fill: Color32, fg: Color32, tip: &str| {
+    let draw_loop_btn = |ui: &mut egui::Ui, idx: usize, x: f32, w: f32, label: &str, enabled: bool, fill: Color32, fg: Color32, tip: &str, target: MidiTarget, learn_out: &mut MidiLearnAction| {
         let btn_rect = Rect::from_min_size(Pos2::new(x, loop_y), Vec2::new(w, loop_btn_h));
         let resp = ui.interact(
             btn_rect,
@@ -2989,10 +3062,13 @@ fn render_performance_pads(
             fg,
         );
         let resp = resp.on_hover_text(tip);
+        if midi_learn::handle_learn_response(ui, btn_rect, &resp, target, midi_learn, learn_out) {
+            return None;
+        }
         if enabled {
-            resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+            Some(resp.on_hover_cursor(egui::CursorIcon::PointingHand))
         } else {
-            resp
+            Some(resp)
         }
     };
 
@@ -3011,7 +3087,7 @@ fn render_performance_pads(
     } else {
         dim_color(text_col, 0.35)
     };
-    if draw_loop_btn(
+    if let Some(resp) = draw_loop_btn(
         ui,
         0,
         lx,
@@ -3021,9 +3097,10 @@ fn render_performance_pads(
         in_fill,
         in_fg,
         "Set beat-snapped loop IN point at playhead",
-    )
-    .clicked()
-        && loaded
+        MidiTarget::DeckLoopIn(m_deck),
+        &mut action.midi_learn,
+    ) && loaded
+        && resp.clicked()
     {
         audio.deck_set_loop_in(deck);
     }
@@ -3041,7 +3118,7 @@ fn render_performance_pads(
     } else {
         dim_color(text_col, 0.35)
     };
-    if draw_loop_btn(
+    if let Some(resp) = draw_loop_btn(
         ui,
         1,
         lx,
@@ -3051,9 +3128,10 @@ fn render_performance_pads(
         out_fill,
         out_fg,
         "Lock beat-quantized loop OUT point and start looping",
-    )
-    .clicked()
-        && loaded
+        MidiTarget::DeckLoopOut(m_deck),
+        &mut action.midi_learn,
+    ) && loaded
+        && resp.clicked()
     {
         audio.deck_set_loop_out(deck);
     }
@@ -3064,7 +3142,7 @@ fn render_performance_pads(
     } else {
         dim_color(text_col, 0.35)
     };
-    if draw_loop_btn(
+    if let Some(resp) = draw_loop_btn(
         ui,
         2,
         lx,
@@ -3074,15 +3152,16 @@ fn render_performance_pads(
         surface,
         scale_fg,
         "Halve beat-quantized loop length (or start a 2-beat loop)",
-    )
-    .clicked()
-        && loaded
+        MidiTarget::DeckLoopHalve(m_deck),
+        &mut action.midi_learn,
+    ) && loaded
+        && resp.clicked()
     {
         audio.deck_scale_loop(deck, 0.5);
     }
     lx += loop_btn_w + row_btn_gap;
 
-    if draw_loop_btn(
+    if let Some(resp) = draw_loop_btn(
         ui,
         3,
         lx,
@@ -3092,9 +3171,10 @@ fn render_performance_pads(
         surface,
         scale_fg,
         "Double beat-quantized loop length (or start a 4-beat loop)",
-    )
-    .clicked()
-        && loaded
+        MidiTarget::DeckLoopDouble(m_deck),
+        &mut action.midi_learn,
+    ) && loaded
+        && resp.clicked()
     {
         audio.deck_scale_loop(deck, 2.0);
     }
@@ -3119,7 +3199,7 @@ fn render_performance_pads(
         dim_color(text_col, 0.55)
     };
     let badge_w = (loop_row.max.x - lx).max(loop_btn_w);
-    let badge_resp = draw_loop_btn(
+    if let Some(badge_resp) = draw_loop_btn(
         ui,
         4,
         lx,
@@ -3133,8 +3213,11 @@ fn render_performance_pads(
         } else {
             "No custom loop set"
         },
-    );
-    if has_in && (badge_resp.clicked() || badge_resp.secondary_clicked()) {
+        MidiTarget::DeckLoopClear(m_deck),
+        &mut action.midi_learn,
+    ) && has_in
+        && (badge_resp.clicked() || badge_resp.secondary_clicked())
+    {
         audio.deck_clear_custom_loop(deck);
     }
 }
@@ -3260,7 +3343,16 @@ fn render_deck_transport(
     ui.painter().rect_filled(set_rect, CornerRadius::same(6), if set_resp.hovered() && loaded { brighten_color(surface, 14) } else { surface });
     ui.painter().rect_stroke(set_rect, CornerRadius::same(6), Stroke::new(1.0_f32, Color32::from_white_alpha(20)), StrokeKind::Inside);
     ui.painter().text(set_rect.center(), egui::Align2::CENTER_CENTER, if btn_w < 54.0 { "Set" } else { "Set Cue" }, egui::FontId::proportional(font_sz), if loaded { text_col } else { dim_color(text_col, 0.4) });
-    if loaded && set_resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+    if !midi_learn::handle_learn_response(
+        ui,
+        set_rect,
+        &set_resp,
+        MidiTarget::DeckSetCue(m_deck),
+        midi_learn,
+        &mut action.midi_learn,
+    ) && loaded
+        && set_resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+    {
         audio.deck_set_cue_point(deck);
     }
     x += btn_w + gap;
@@ -3455,7 +3547,15 @@ fn render_vertical_pitch_strip(
         egui::FontId::monospace(9.5),
         reset_fg,
     );
-    if reset_resp.clicked() {
+    if !midi_learn::handle_learn_response(
+        ui,
+        reset_rect,
+        &reset_resp,
+        MidiTarget::DeckPitchReset(m_deck),
+        midi_learn,
+        &mut action.midi_learn,
+    ) && reset_resp.clicked()
+    {
         audio.deck_set_pitch(deck, 1.0);
     }
 }

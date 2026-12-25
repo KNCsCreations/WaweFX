@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use midir::{Ignore, MidiInput, MidiInputConnection, MidiOutput, MidiOutputConnection};
 
-use crate::audio::DeckId;
-use crate::config::{MidiBindingKey, MidiDeck, MidiMessageKind, MidiTarget};
+use crate::audio::{DeckId, FxUnitId};
+use crate::config::{MidiBindingKey, MidiDeck, MidiFxUnit, MidiMessageKind, MidiTarget};
 
 const RECONNECT_POLL_INTERVAL: Duration = Duration::from_secs(3);
 const PICKUP_TOLERANCE: f32 = 0.035;
@@ -111,6 +111,20 @@ pub fn deck_id_to_midi_deck(deck: DeckId) -> MidiDeck {
     }
 }
 
+pub fn midi_fx_unit_to_fx_unit_id(unit: MidiFxUnit) -> FxUnitId {
+    match unit {
+        MidiFxUnit::Fx1 => FxUnitId::Fx1,
+        MidiFxUnit::Fx2 => FxUnitId::Fx2,
+    }
+}
+
+pub fn fx_unit_id_to_midi_fx_unit(unit: FxUnitId) -> MidiFxUnit {
+    match unit {
+        FxUnitId::Fx1 => MidiFxUnit::Fx1,
+        FxUnitId::Fx2 => MidiFxUnit::Fx2,
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 struct TakeoverEntry {
     picked_up: bool,
@@ -180,6 +194,8 @@ impl SoftTakeover {
 pub struct DeckLedState {
     pub playing: bool,
     pub loop_enabled: bool,
+    pub custom_loop_in: bool,
+    pub custom_loop_active: bool,
     pub synced: bool,
     pub key_lock: bool,
     pub pfl: bool,
@@ -190,11 +206,22 @@ pub struct DeckLedState {
     pub hot_cues: [bool; 4],
 }
 
-/// Complete LED feedback state across Deck A and Deck B.
+/// Per-FX-unit toggle & routing states reflected back to mapped controller LEDs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FxLedState {
+    pub enabled: bool,
+    pub route_a: bool,
+    pub route_b: bool,
+    pub route_master: bool,
+}
+
+/// Complete LED feedback state across Deck A, Deck B, FX 1, and FX 2.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct MidiLedSnapshot {
     pub deck_a: DeckLedState,
     pub deck_b: DeckLedState,
+    pub fx_1: FxLedState,
+    pub fx_2: FxLedState,
 }
 
 impl MidiLedSnapshot {
@@ -202,6 +229,13 @@ impl MidiLedSnapshot {
         match deck {
             MidiDeck::A => &self.deck_a,
             MidiDeck::B => &self.deck_b,
+        }
+    }
+
+    fn fx(&self, unit: MidiFxUnit) -> &FxLedState {
+        match unit {
+            MidiFxUnit::Fx1 => &self.fx_1,
+            MidiFxUnit::Fx2 => &self.fx_2,
         }
     }
 }
@@ -212,6 +246,8 @@ pub fn led_state_for_target(snapshot: &MidiLedSnapshot, target: MidiTarget) -> O
     match target {
         MidiTarget::DeckPlayPause(d) => Some(snapshot.deck(d).playing),
         MidiTarget::DeckLoop(d) => Some(snapshot.deck(d).loop_enabled),
+        MidiTarget::DeckLoopIn(d) => Some(snapshot.deck(d).custom_loop_in),
+        MidiTarget::DeckLoopOut(d) => Some(snapshot.deck(d).custom_loop_active),
         MidiTarget::DeckSync(d) => Some(snapshot.deck(d).synced),
         MidiTarget::DeckKeyLock(d) => Some(snapshot.deck(d).key_lock),
         MidiTarget::DeckPfl(d) => Some(snapshot.deck(d).pfl),
@@ -224,6 +260,10 @@ pub fn led_state_for_target(snapshot: &MidiLedSnapshot, target: MidiTarget) -> O
             .hot_cues
             .get(slot as usize)
             .copied(),
+        MidiTarget::FxToggle(u) => Some(snapshot.fx(u).enabled),
+        MidiTarget::FxRouteA(u) => Some(snapshot.fx(u).route_a),
+        MidiTarget::FxRouteB(u) => Some(snapshot.fx(u).route_b),
+        MidiTarget::FxRouteMaster(u) => Some(snapshot.fx(u).route_master),
         _ => None,
     }
 }
@@ -594,11 +634,24 @@ mod tests {
     fn led_feedback_mapping_and_encoding_match_midi_spec() {
         let mut snap = MidiLedSnapshot::default();
         snap.deck_a.playing = true;
+        snap.deck_a.custom_loop_in = true;
+        snap.deck_a.custom_loop_active = true;
         snap.deck_a.hot_cues[2] = true;
         snap.deck_b.echo_out = true;
+        snap.fx_1.enabled = true;
+        snap.fx_1.route_master = true;
+        snap.fx_2.route_b = true;
 
         assert_eq!(
             led_state_for_target(&snap, MidiTarget::DeckPlayPause(MidiDeck::A)),
+            Some(true)
+        );
+        assert_eq!(
+            led_state_for_target(&snap, MidiTarget::DeckLoopIn(MidiDeck::A)),
+            Some(true)
+        );
+        assert_eq!(
+            led_state_for_target(&snap, MidiTarget::DeckLoopOut(MidiDeck::A)),
             Some(true)
         );
         assert_eq!(
@@ -608,6 +661,22 @@ mod tests {
         assert_eq!(
             led_state_for_target(&snap, MidiTarget::DeckEchoOut(MidiDeck::B)),
             Some(true)
+        );
+        assert_eq!(
+            led_state_for_target(&snap, MidiTarget::FxToggle(MidiFxUnit::Fx1)),
+            Some(true)
+        );
+        assert_eq!(
+            led_state_for_target(&snap, MidiTarget::FxRouteMaster(MidiFxUnit::Fx1)),
+            Some(true)
+        );
+        assert_eq!(
+            led_state_for_target(&snap, MidiTarget::FxRouteB(MidiFxUnit::Fx2)),
+            Some(true)
+        );
+        assert_eq!(
+            led_state_for_target(&snap, MidiTarget::FxWet(MidiFxUnit::Fx1)),
+            None
         );
         assert_eq!(
             led_state_for_target(&snap, MidiTarget::Crossfader),

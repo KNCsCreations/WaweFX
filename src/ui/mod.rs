@@ -26,7 +26,10 @@ const FALLBACK_GIF_DELAY: Duration = Duration::from_millis(50);
 pub const LOGO_PNG_BYTES: &[u8] = include_bytes!("../../assets/logo.png");
 
 use crate::audio::bpm;
-use crate::audio::dsp::{EQ_MAX_DB, EQ_MIN_DB};
+use crate::audio::dsp::{
+    EQ_MAX_DB, EQ_MIN_DB, FX_ECHO_BEAT_DIVISIONS, FX_REVERB_MAX_DECAY, FX_REVERB_MIN_DECAY,
+    FxEffectType, FxRoute, FxUnitId,
+};
 use crate::audio::yt_downloader::{self, YoutubeDownloadEvent};
 use crate::audio::{
     AudioDeviceList, AudioEngine, DECK_MAX_GAIN, DECK_MIN_GAIN, DECK_NUDGE_DOWN_MULTIPLIER,
@@ -39,7 +42,8 @@ use crate::config::{
 };
 use crate::hotkeys::{HotkeyAction, HotkeyService};
 use crate::midi::{
-    DeckLedState, MidiEvent, MidiLedSnapshot, MidiManager, midi_deck_to_deck_id,
+    DeckLedState, FxLedState, MidiEvent, MidiLedSnapshot, MidiManager, midi_deck_to_deck_id,
+    midi_fx_unit_to_fx_unit_id,
 };
 use crate::sync::{DesktopSyncNotice, SyncServerHandle};
 use crate::ui::midi_learn::{MidiLearnAction, MidiLearnContext};
@@ -1735,8 +1739,36 @@ impl WaweFxApp {
                 self.audio.deck_jump_to_cue(midi_deck_to_deck_id(d));
                 sync_dirty = true;
             }
+            MidiTarget::DeckSetCue(d) if pressed_edge => {
+                self.audio.deck_set_cue_point(midi_deck_to_deck_id(d));
+                sync_dirty = true;
+            }
             MidiTarget::DeckLoop(d) if pressed_edge => {
                 self.audio.deck_toggle_loop(midi_deck_to_deck_id(d));
+                sync_dirty = true;
+            }
+            MidiTarget::DeckLoopIn(d) if pressed_edge => {
+                self.audio.deck_set_loop_in(midi_deck_to_deck_id(d));
+                sync_dirty = true;
+            }
+            MidiTarget::DeckLoopOut(d) if pressed_edge => {
+                self.audio.deck_set_loop_out(midi_deck_to_deck_id(d));
+                sync_dirty = true;
+            }
+            MidiTarget::DeckLoopHalve(d) if pressed_edge => {
+                self.audio.deck_scale_loop(midi_deck_to_deck_id(d), 0.5);
+                sync_dirty = true;
+            }
+            MidiTarget::DeckLoopDouble(d) if pressed_edge => {
+                self.audio.deck_scale_loop(midi_deck_to_deck_id(d), 2.0);
+                sync_dirty = true;
+            }
+            MidiTarget::DeckLoopClear(d) if pressed_edge => {
+                self.audio.deck_clear_custom_loop(midi_deck_to_deck_id(d));
+                sync_dirty = true;
+            }
+            MidiTarget::DeckPitchReset(d) if pressed_edge => {
+                self.audio.deck_set_pitch(midi_deck_to_deck_id(d), 1.0);
                 sync_dirty = true;
             }
             MidiTarget::DeckSync(d) if pressed_edge => {
@@ -1823,6 +1855,76 @@ impl WaweFxApp {
                     .find_map(|(i, &down)| down.then_some(ROLL_BEATS[i]));
                 self.audio.deck_set_loop_roll(deck, active_beats);
                 sync_dirty = true;
+            }
+            MidiTarget::FxToggle(u) if pressed_edge => {
+                self.audio.fx_toggle_enabled(midi_fx_unit_to_fx_unit_id(u));
+                sync_dirty = true;
+            }
+            MidiTarget::FxCycleEffect(u) if pressed_edge => {
+                let unit = midi_fx_unit_to_fx_unit_id(u);
+                let next = match self.audio.fx_snapshot(unit).effect {
+                    FxEffectType::Reverb => FxEffectType::Echo,
+                    FxEffectType::Echo => FxEffectType::Reverb,
+                };
+                self.audio.fx_set_effect(unit, next);
+                sync_dirty = true;
+            }
+            MidiTarget::FxRouteA(u) if pressed_edge => {
+                self.audio
+                    .fx_set_route(midi_fx_unit_to_fx_unit_id(u), FxRoute::DeckA);
+                sync_dirty = true;
+            }
+            MidiTarget::FxRouteB(u) if pressed_edge => {
+                self.audio
+                    .fx_set_route(midi_fx_unit_to_fx_unit_id(u), FxRoute::DeckB);
+                sync_dirty = true;
+            }
+            MidiTarget::FxRouteMaster(u) if pressed_edge => {
+                self.audio
+                    .fx_set_route(midi_fx_unit_to_fx_unit_id(u), FxRoute::Master);
+                sync_dirty = true;
+            }
+            MidiTarget::FxWet(u) => {
+                let unit = midi_fx_unit_to_fx_unit_id(u);
+                let cur = self.audio.fx_snapshot(unit).wet.clamp(0.0, 1.0);
+                if let Some(norm) = self.midi.takeover_process(target, midi_norm, cur) {
+                    self.audio.fx_set_wet(unit, norm);
+                    sync_dirty = true;
+                }
+            }
+            MidiTarget::FxParam2(u) => {
+                let unit = midi_fx_unit_to_fx_unit_id(u);
+                let params = self.audio.fx_snapshot(unit);
+                match params.effect {
+                    FxEffectType::Reverb => {
+                        let span = (FX_REVERB_MAX_DECAY - FX_REVERB_MIN_DECAY).max(1e-4);
+                        let sw_norm = (params.decay - FX_REVERB_MIN_DECAY) / span;
+                        if let Some(norm) = self.midi.takeover_process(target, midi_norm, sw_norm) {
+                            let next = (FX_REVERB_MIN_DECAY + norm * span)
+                                .clamp(FX_REVERB_MIN_DECAY, FX_REVERB_MAX_DECAY);
+                            self.audio.fx_set_decay(unit, next);
+                            sync_dirty = true;
+                        }
+                    }
+                    FxEffectType::Echo => {
+                        let mut cur_idx = 0usize;
+                        let mut best_d = f32::MAX;
+                        for (i, &div) in FX_ECHO_BEAT_DIVISIONS.iter().enumerate() {
+                            let d = (params.echo_beats - div).abs();
+                            if d < best_d {
+                                best_d = d;
+                                cur_idx = i;
+                            }
+                        }
+                        let sw_norm = cur_idx as f32 / 3.0;
+                        if let Some(norm) = self.midi.takeover_process(target, midi_norm, sw_norm) {
+                            let next_idx = ((norm * 3.0).round() as usize).min(3);
+                            self.audio
+                                .fx_set_echo_beats(unit, FX_ECHO_BEAT_DIVISIONS[next_idx]);
+                            sync_dirty = true;
+                        }
+                    }
+                }
             }
             MidiTarget::Crossfader => {
                 let sw_norm = (self.audio.crossfader() + 1.0) * 0.5;
@@ -1942,10 +2044,21 @@ impl WaweFxApp {
                 .map(|s| s.hot_cues.map(|c| c.is_some()))
                 .unwrap_or([false; 4])
         };
+        let fx_led = |unit: FxUnitId| -> FxLedState {
+            let p = self.audio.fx_snapshot(unit);
+            FxLedState {
+                enabled: p.enabled,
+                route_a: p.route == FxRoute::DeckA,
+                route_b: p.route == FxRoute::DeckB,
+                route_master: p.route == FxRoute::Master,
+            }
+        };
         let led_snap = MidiLedSnapshot {
             deck_a: DeckLedState {
                 playing: snap_a.is_playing,
                 loop_enabled: snap_a.loop_enabled,
+                custom_loop_in: snap_a.loop_start_secs.is_some(),
+                custom_loop_active: snap_a.loop_end_secs.is_some() && snap_a.loop_enabled,
                 synced: snap_a.synced,
                 key_lock: snap_a.key_lock,
                 pfl: snap_a.pfl_cue,
@@ -1958,6 +2071,8 @@ impl WaweFxApp {
             deck_b: DeckLedState {
                 playing: snap_b.is_playing,
                 loop_enabled: snap_b.loop_enabled,
+                custom_loop_in: snap_b.loop_start_secs.is_some(),
+                custom_loop_active: snap_b.loop_end_secs.is_some() && snap_b.loop_enabled,
                 synced: snap_b.synced,
                 key_lock: snap_b.key_lock,
                 pfl: snap_b.pfl_cue,
@@ -1967,6 +2082,8 @@ impl WaweFxApp {
                 kill_low: snap_b.kill_low,
                 hot_cues: hot_cues_flags(snap_b.sound_id.as_deref()),
             },
+            fx_1: fx_led(FxUnitId::Fx1),
+            fx_2: fx_led(FxUnitId::Fx2),
         };
         self.midi.sync_leds(&self.config.midi_mappings, &led_snap);
     }
