@@ -143,18 +143,24 @@ impl HotkeyService {
         };
 
         if !self.registered_hotkeys.is_empty() {
-            let _ = manager.unregister_all(&self.registered_hotkeys);
-            self.registered_hotkeys.clear();
+            for hk in self.registered_hotkeys.drain(..) {
+                let _ = manager.unregister(hk);
+            }
         }
         self.id_to_action.clear();
+        while self.event_rx.try_recv().is_ok() {}
 
         let mut warnings = Vec::new();
         self.status.macos_accessibility_trusted = query_macos_accessibility_trusted();
         let mut has_any_shortcut = false;
 
         let mut register_binding = |raw: &str, owner_label: &str, action: HotkeyAction| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return;
+            }
             has_any_shortcut = true;
-            match parse_shortcut(raw) {
+            match parse_shortcut(trimmed) {
                 Ok(hotkey) => {
                     if self.id_to_action.contains_key(&hotkey.id()) {
                         warnings.push(format!(
@@ -222,6 +228,16 @@ impl HotkeyService {
     /// Current hotkey registration and permission diagnostics.
     pub fn status(&self) -> &HotkeyStatus {
         &self.status
+    }
+}
+
+impl Drop for HotkeyService {
+    fn drop(&mut self) {
+        if let Some(ref manager) = self.manager {
+            for hk in self.registered_hotkeys.drain(..) {
+                let _ = manager.unregister(hk);
+            }
+        }
     }
 }
 
@@ -324,23 +340,36 @@ pub fn capture_egui_shortcut(ctx: &egui::Context) -> ShortcutCapture {
         for event in &i.events {
             if let egui::Event::Key {
                 key,
+                physical_key,
                 pressed: true,
                 repeat: false,
                 modifiers,
                 ..
             } = event
             {
-                if *key == egui::Key::Escape && !any_egui_mod(*modifiers) {
-                    return ShortcutCapture::Cancelled;
-                }
-                if let Some(code) = egui_key_to_code(*key) {
-                    let hk_mods = egui_mods_to_hotkey_mods(*modifiers);
-                    return ShortcutCapture::Captured(format_hotkey(hk_mods, code));
+                let capture = capture_key_event(*key, *physical_key, *modifiers);
+                if capture != ShortcutCapture::Idle {
+                    return capture;
                 }
             }
         }
         ShortcutCapture::Idle
     })
+}
+
+fn capture_key_event(
+    key: egui::Key,
+    physical_key: Option<egui::Key>,
+    modifiers: egui::Modifiers,
+) -> ShortcutCapture {
+    if key == egui::Key::Escape && !any_egui_mod(modifiers) {
+        return ShortcutCapture::Cancelled;
+    }
+    if let Some(code) = egui_key_to_code(key).or_else(|| physical_key.and_then(egui_key_to_code)) {
+        let hk_mods = egui_mods_to_hotkey_mods(modifiers);
+        return ShortcutCapture::Captured(format_hotkey(hk_mods, code));
+    }
+    ShortcutCapture::Idle
 }
 
 fn any_egui_mod(m: egui::Modifiers) -> bool {
@@ -499,7 +528,7 @@ fn parse_key_token(token: &str) -> Option<Code> {
         "left" | "arrowleft" => Some(Code::ArrowLeft),
         "right" | "arrowright" => Some(Code::ArrowRight),
         "minus" => Some(Code::Minus),
-        "equal" | "equals" => Some(Code::Equal),
+        "equal" | "equals" | "plus" => Some(Code::Equal),
         "backquote" | "backtick" | "grave" => Some(Code::Backquote),
         "openbracket" | "bracketleft" => Some(Code::BracketLeft),
         "closebracket" | "bracketright" => Some(Code::BracketRight),
@@ -593,14 +622,14 @@ fn egui_key_to_code(key: egui::Key) -> Option<Code> {
         K::Minus => Code::Minus,
         K::Equals | K::Plus => Code::Equal,
         K::Backtick => Code::Backquote,
-        K::OpenBracket => Code::BracketLeft,
-        K::CloseBracket => Code::BracketRight,
-        K::Backslash => Code::Backslash,
-        K::Semicolon => Code::Semicolon,
+        K::OpenBracket | K::OpenCurlyBracket => Code::BracketLeft,
+        K::CloseBracket | K::CloseCurlyBracket => Code::BracketRight,
+        K::Backslash | K::Pipe => Code::Backslash,
+        K::Semicolon | K::Colon => Code::Semicolon,
         K::Quote => Code::Quote,
         K::Comma => Code::Comma,
         K::Period => Code::Period,
-        K::Slash => Code::Slash,
+        K::Slash | K::Questionmark => Code::Slash,
         _ => return None,
     })
 }
@@ -823,5 +852,52 @@ mod tests {
 
         assert_eq!(super::egui_key_to_code(eframe::egui::Key::F13), Some(Code::F13));
         assert_eq!(super::egui_key_to_code(eframe::egui::Key::F24), Some(Code::F24));
+    }
+
+    #[test]
+    fn captures_shifted_punctuation_and_physical_key_fallbacks() {
+        use eframe::egui::{Key, Modifiers as EguiMods};
+        use super::{ShortcutCapture, capture_key_event};
+
+        let shift = EguiMods {
+            shift: true,
+            ..Default::default()
+        };
+        let ctrl_shift = EguiMods {
+            ctrl: true,
+            shift: true,
+            ..Default::default()
+        };
+
+        assert_eq!(
+            capture_key_event(Key::Colon, None, shift),
+            ShortcutCapture::Captured("Shift+;".to_string())
+        );
+        assert_eq!(
+            capture_key_event(Key::Questionmark, None, ctrl_shift),
+            ShortcutCapture::Captured("Ctrl+Shift+/".to_string())
+        );
+        assert_eq!(
+            capture_key_event(Key::Pipe, None, shift),
+            ShortcutCapture::Captured("Shift+\\".to_string())
+        );
+        assert_eq!(
+            capture_key_event(Key::OpenCurlyBracket, None, shift),
+            ShortcutCapture::Captured("Shift+[".to_string())
+        );
+        assert_eq!(
+            capture_key_event(Key::CloseCurlyBracket, None, shift),
+            ShortcutCapture::Captured("Shift+]".to_string())
+        );
+        // Physical key fallback handles unmapped logical keys (e.g. non-US layouts / shifted digits).
+        assert_eq!(
+            capture_key_event(Key::Exclamationmark, Some(Key::Num1), shift),
+            ShortcutCapture::Captured("Shift+1".to_string())
+        );
+        assert_eq!(
+            capture_key_event(Key::Escape, None, EguiMods::NONE),
+            ShortcutCapture::Cancelled
+        );
+        assert_eq!(parse_shortcut("Ctrl+Plus").unwrap().key, Code::Equal);
     }
 }

@@ -58,7 +58,9 @@ const MAX_WINDOW_POS_Y: f32 = 4320.0;
 /// Steps playback speed by `delta`, clamped to `[MIN_PLAYBACK_SPEED, MAX_PLAYBACK_SPEED]`
 /// and rounded to 4 decimal places to avoid floating-point drift across repeated presses.
 pub fn step_playback_speed(current: f32, delta: f32) -> f32 {
-    let next = (current + delta).clamp(MIN_PLAYBACK_SPEED, MAX_PLAYBACK_SPEED);
+    let base = if current.is_finite() { current } else { 1.0 };
+    let step = if delta.is_finite() { delta } else { 0.0 };
+    let next = (base + step).clamp(MIN_PLAYBACK_SPEED, MAX_PLAYBACK_SPEED);
     (next * 10_000.0).round() / 10_000.0
 }
 
@@ -162,7 +164,11 @@ impl SoundItem {
             title: title.into(),
             audio_path,
             image_path,
-            duration_secs: duration_secs.max(0.0),
+            duration_secs: if duration_secs.is_finite() {
+                duration_secs.max(0.0)
+            } else {
+                0.0
+            },
             volume_trim: 1.0,
             trim_start: 0.0,
             trim_end: 1.0,
@@ -936,23 +942,43 @@ impl AppConfig {
     fn import_asset_into_dir(base_dir: &Path, subdir: &str, source: &Path) -> anyhow::Result<PathBuf> {
         Self::ensure_data_dirs_in(base_dir)?;
 
-        // Already a stored relative managed path under `<base_dir>/<subdir>`
+        // Already a stored relative managed path directly under `<base_dir>/<subdir>`
         if source.is_relative()
-            && source.starts_with(subdir)
-            && let Some(file_name) = source.file_name()
+            && let Ok(rel_to_sub) = source.strip_prefix(subdir)
+            && rel_to_sub.components().count() == 1
+            && matches!(
+                rel_to_sub.components().next(),
+                Some(std::path::Component::Normal(_))
+            )
         {
-            let rel = PathBuf::from(subdir).join(file_name);
+            let rel = PathBuf::from(subdir).join(rel_to_sub);
             if base_dir.join(&rel).is_file() {
                 return Ok(rel);
             }
         }
 
         let target_dir = base_dir.join(subdir);
-        if let Ok(rel_to_sub) = source.strip_prefix(&target_dir)
-            && rel_to_sub.components().count() == 1
-            && source.is_file()
-        {
-            return Ok(PathBuf::from(subdir).join(rel_to_sub));
+        if source.is_file() {
+            if let Ok(rel_to_sub) = source.strip_prefix(&target_dir)
+                && rel_to_sub.components().count() == 1
+                && matches!(
+                    rel_to_sub.components().next(),
+                    Some(std::path::Component::Normal(_))
+                )
+            {
+                return Ok(PathBuf::from(subdir).join(rel_to_sub));
+            }
+            if let (Ok(canon_target), Ok(canon_source)) =
+                (fs::canonicalize(&target_dir), fs::canonicalize(source))
+                && let Ok(rel_to_sub) = canon_source.strip_prefix(&canon_target)
+                && rel_to_sub.components().count() == 1
+                && matches!(
+                    rel_to_sub.components().next(),
+                    Some(std::path::Component::Normal(_))
+                )
+            {
+                return Ok(PathBuf::from(subdir).join(rel_to_sub));
+            }
         }
 
         if !source.is_file() {
@@ -1051,26 +1077,41 @@ impl AppConfig {
             return;
         }
         let resolved_candidate = Self::resolve_asset_path_in(base_dir, candidate);
-        let in_sounds = resolved_candidate.starts_with(base_dir.join(SOUNDS_SUBDIR));
-        let in_covers = resolved_candidate.starts_with(base_dir.join(COVERS_SUBDIR));
-        if (!in_sounds && !in_covers) || !resolved_candidate.is_file() {
+        if !resolved_candidate.is_file() {
+            return;
+        }
+        let Ok(canon_candidate) = fs::canonicalize(&resolved_candidate) else {
+            return;
+        };
+        let in_sounds = fs::canonicalize(base_dir.join(SOUNDS_SUBDIR))
+            .is_ok_and(|dir| canon_candidate.starts_with(&dir) && canon_candidate != dir);
+        let in_covers = fs::canonicalize(base_dir.join(COVERS_SUBDIR))
+            .is_ok_and(|dir| canon_candidate.starts_with(&dir) && canon_candidate != dir);
+        if !in_sounds && !in_covers {
             return;
         }
 
+        let matches_candidate = |stored: &Path| -> bool {
+            let resolved = Self::resolve_asset_path_in(base_dir, stored);
+            if let Ok(canon) = fs::canonicalize(&resolved) {
+                canon == canon_candidate
+            } else {
+                resolved == resolved_candidate
+            }
+        };
+
         let still_referenced = self.sounds.iter().any(|s| {
-            Self::resolve_asset_path_in(base_dir, &s.audio_path) == resolved_candidate
-                || s.image_path
-                    .as_deref()
-                    .is_some_and(|p| Self::resolve_asset_path_in(base_dir, p) == resolved_candidate)
+            matches_candidate(&s.audio_path)
+                || s.image_path.as_deref().is_some_and(matches_candidate)
         });
         if still_referenced {
             return;
         }
 
-        if let Err(err) = fs::remove_file(&resolved_candidate) {
+        if let Err(err) = fs::remove_file(&canon_candidate) {
             tracing::warn!(
                 "Failed to remove orphaned asset {}: {err}",
-                resolved_candidate.display()
+                canon_candidate.display()
             );
         }
     }
@@ -1243,11 +1284,22 @@ impl AppConfig {
             })?;
             drop(file);
 
-            if path.is_file()
-                && fs::metadata(path).is_ok_and(|m| m.len() > 0)
-            {
+            if path.is_file() && Self::load_from_path(path).is_ok() {
                 let bak_path = backup_path_for(path);
-                if let Err(bak_err) = fs::copy(path, &bak_path) {
+                let bak_tmp_name = format!("{file_name}.bak.tmp.{}", Uuid::new_v4().simple());
+                let bak_tmp_path = match parent {
+                    Some(dir) => dir.join(bak_tmp_name),
+                    None => PathBuf::from(bak_tmp_name),
+                };
+                if let Err(bak_err) = fs::copy(path, &bak_tmp_path).and_then(|_| {
+                    if let Err(rename_err) = fs::rename(&bak_tmp_path, &bak_path) {
+                        fs::copy(&bak_tmp_path, &bak_path)?;
+                        let _ = fs::remove_file(&bak_tmp_path);
+                        let _ = rename_err;
+                    }
+                    Ok(())
+                }) {
+                    let _ = fs::remove_file(&bak_tmp_path);
                     tracing::warn!(
                         "Failed to update config backup {}: {bak_err}",
                         bak_path.display()
@@ -1354,15 +1406,25 @@ impl AppConfig {
         {
             self.midi_device = None;
         }
-        self.audio.mic_volume = self.audio.mic_volume.clamp(MIN_STREAM_VOLUME, MAX_STREAM_VOLUME);
-        self.audio.headphones_volume = self
-            .audio
-            .headphones_volume
-            .clamp(MIN_STREAM_VOLUME, MAX_STREAM_VOLUME);
-        self.audio.playback_speed = self
-            .audio
-            .playback_speed
-            .clamp(MIN_PLAYBACK_SPEED, MAX_PLAYBACK_SPEED);
+        self.audio.mic_volume = if self.audio.mic_volume.is_finite() {
+            self.audio.mic_volume.clamp(MIN_STREAM_VOLUME, MAX_STREAM_VOLUME)
+        } else {
+            1.0
+        };
+        self.audio.headphones_volume = if self.audio.headphones_volume.is_finite() {
+            self.audio
+                .headphones_volume
+                .clamp(MIN_STREAM_VOLUME, MAX_STREAM_VOLUME)
+        } else {
+            1.0
+        };
+        self.audio.playback_speed = if self.audio.playback_speed.is_finite() {
+            self.audio
+                .playback_speed
+                .clamp(MIN_PLAYBACK_SPEED, MAX_PLAYBACK_SPEED)
+        } else {
+            1.0
+        };
         if !self.audio.pitch_step.is_finite() {
             self.audio.pitch_step = DEFAULT_PITCH_STEP;
         }
@@ -1371,8 +1433,16 @@ impl AppConfig {
             self.audio.sync_port = 8765;
         }
         for sound in &mut self.sounds {
-            sound.duration_secs = sound.duration_secs.max(0.0);
-            sound.volume_trim = sound.volume_trim.clamp(0.0, 2.0);
+            sound.duration_secs = if sound.duration_secs.is_finite() {
+                sound.duration_secs.max(0.0)
+            } else {
+                0.0
+            };
+            sound.volume_trim = if sound.volume_trim.is_finite() {
+                sound.volume_trim.clamp(0.0, 2.0)
+            } else {
+                1.0
+            };
             let (trim_start, trim_end) = sanitize_trim_range(sound.trim_start, sound.trim_end);
             sound.trim_start = trim_start;
             sound.trim_end = trim_end;
@@ -2228,6 +2298,131 @@ mod tests {
             .collect();
         assert_eq!(corrupt_files_2.len(), 1);
         let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn recovery_and_save_never_overwrite_valid_backup_with_corrupt_config() {
+        let dir = std::env::temp_dir().join(format!("wawefx_bak_preserve_{}", Uuid::new_v4()));
+        let path = dir.join("wawefx_config.json");
+        let bak_path = backup_path_for(&path);
+        let data = dir.join("data");
+
+        let mut cfg = AppConfig::default();
+        cfg.sounds.push(SoundItem::new(
+            "Valid Track",
+            PathBuf::from("sounds/valid.wav"),
+            None,
+            4.2,
+        ));
+        cfg.save_to_path(&path).expect("save v1");
+        cfg.save_to_path(&path).expect("save v2 creates valid .bak");
+
+        // Corrupt the primary file while .bak remains valid.
+        fs::write(&path, "{ corrupt primary json").expect("corrupt primary");
+
+        let recovered = AppConfig::load_or_default_in(&data, &path);
+        assert_eq!(recovered.sounds.len(), 1);
+        assert_eq!(recovered.sounds[0].title, "Valid Track");
+
+        // Primary is restored AND .bak must STILL be a valid loadable config (never overwritten
+        // with the corrupted primary content).
+        let reloaded_cur = AppConfig::load_from_path(&path).expect("restored primary loads");
+        let reloaded_bak = AppConfig::load_from_path(&bak_path).expect("backup stays valid");
+        assert_eq!(reloaded_cur.sounds[0].title, "Valid Track");
+        assert_eq!(reloaded_bak.sounds[0].title, "Valid Track");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cleanup_rejects_path_traversal_and_honors_canonical_references() {
+        let root = std::env::temp_dir().join(format!("wawefx_cleanup_sec_{}", Uuid::new_v4()));
+        AppConfig::ensure_data_dirs_in(&root).unwrap();
+
+        let config_file = root.join("wawefx_config.json");
+        fs::write(&config_file, b"{\"keep\":true}").unwrap();
+
+        let clip = root.join(SOUNDS_SUBDIR).join("clip.wav");
+        fs::write(&clip, b"RIFFdata").unwrap();
+
+        let mut cfg = AppConfig::default();
+        cfg.sounds.push(SoundItem::new(
+            "Clip",
+            PathBuf::from("sounds").join(".").join("clip.wav"),
+            None,
+            1.0,
+        ));
+
+        // Path traversal starting with `sounds/` must NEVER delete files outside `sounds/`.
+        cfg.cleanup_managed_path_in(&root, Path::new("sounds/../wawefx_config.json"));
+        assert!(
+            config_file.is_file(),
+            "path traversal must not delete files outside sounds/"
+        );
+
+        // Canonical reference check must protect clip.wav even when candidate spelling differs.
+        cfg.cleanup_managed_path_in(&root, Path::new("sounds/clip.wav"));
+        assert!(
+            clip.is_file(),
+            "referenced managed file must not be deleted across non-canonical path spelling"
+        );
+
+        // Once unreferenced, cleanup removes the real managed file.
+        cfg.sounds.clear();
+        cfg.cleanup_managed_path_in(&root, Path::new("sounds/clip.wav"));
+        assert!(!clip.exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn import_asset_does_not_collapse_nested_relative_paths() {
+        let root = std::env::temp_dir().join(format!("wawefx_import_rel_{}", Uuid::new_v4()));
+        AppConfig::ensure_data_dirs_in(&root).unwrap();
+        let existing = root.join(SOUNDS_SUBDIR).join("foo.wav");
+        fs::write(&existing, b"EXISTING").unwrap();
+
+        // A nested relative path `sounds/nested/foo.wav` that does not exist must error
+        // rather than silently collapsing to `<base_dir>/sounds/foo.wav`.
+        let err = AppConfig::import_asset_into_dir(
+            &root,
+            SOUNDS_SUBDIR,
+            Path::new("sounds/nested/foo.wav"),
+        );
+        assert!(err.is_err());
+
+        // A direct relative managed path `sounds/foo.wav` still resolves cleanly without copying.
+        let ok = AppConfig::import_asset_into_dir(&root, SOUNDS_SUBDIR, Path::new("sounds/foo.wav"))
+            .expect("direct relative managed path");
+        assert_eq!(ok, PathBuf::from(SOUNDS_SUBDIR).join("foo.wav"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sanitize_replaces_non_finite_floats_so_json_roundtrips() {
+        let mut cfg = AppConfig::default();
+        cfg.audio.mic_volume = f32::NAN;
+        cfg.audio.headphones_volume = f32::INFINITY;
+        cfg.audio.playback_speed = f32::NEG_INFINITY;
+        let mut s = SoundItem::new("Weird", PathBuf::from("sounds/w.wav"), None, f32::INFINITY);
+        s.duration_secs = f32::INFINITY;
+        s.volume_trim = f32::NAN;
+        cfg.sounds.push(s);
+
+        assert_eq!(step_playback_speed(f32::NAN, 0.05), 1.05);
+        assert_eq!(step_playback_speed(1.0, f32::NAN), 1.0);
+
+        let path = std::env::temp_dir().join(format!("wawefx_nan_cfg_{}.json", Uuid::new_v4()));
+        cfg.save_to_path(&path).expect("save sanitized config");
+        let loaded = AppConfig::load_from_path(&path).expect("reload sanitized config");
+        let _ = fs::remove_file(&path);
+
+        assert_eq!(loaded.audio.mic_volume, 1.0);
+        assert_eq!(loaded.audio.headphones_volume, 1.0);
+        assert_eq!(loaded.audio.playback_speed, 1.0);
+        assert_eq!(loaded.sounds[0].duration_secs, 0.0);
+        assert_eq!(loaded.sounds[0].volume_trim, 1.0);
     }
 }
 

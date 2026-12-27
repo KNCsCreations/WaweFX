@@ -40,7 +40,11 @@ struct GitHubReleaseResponse {
     tag_name: String,
     html_url: String,
     #[serde(default)]
-    body: String,
+    body: Option<String>,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    prerelease: bool,
 }
 
 /// Thread-safe handle to the background GitHub Release update checker.
@@ -59,7 +63,7 @@ impl UpdateChecker {
         let latest_bg = Arc::clone(&latest);
         let state_bg = Arc::clone(&state);
 
-        let _ = thread::Builder::new()
+        let spawn_res = thread::Builder::new()
             .name("wawefx-update-checker".to_string())
             .spawn(move || {
                 match fetch_latest_release() {
@@ -70,7 +74,6 @@ impl UpdateChecker {
                         if let Ok(mut st) = state_bg.lock() {
                             *st = UpdateCheckState::UpdateAvailable(info);
                         }
-                        ctx.request_repaint();
                     }
                     Ok(None) => {
                         if let Ok(mut st) = state_bg.lock() {
@@ -84,7 +87,14 @@ impl UpdateChecker {
                         }
                     }
                 }
+                ctx.request_repaint();
             });
+
+        if spawn_res.is_err()
+            && let Ok(mut st) = state.lock()
+        {
+            *st = UpdateCheckState::OfflineOrUnavailable;
+        }
 
         Self { latest, state }
     }
@@ -122,12 +132,37 @@ fn fetch_latest_release() -> Result<Option<UpdateInfo>, ()> {
     evaluate_release_json(CURRENT_VERSION, &body)
 }
 
+/// Validates that a release URL uses `http://` or `https://` with a non-empty host and contains
+/// no whitespace, control characters, or shell-unsafe delimiters.
+pub fn is_valid_release_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    let rest = if let Some(r) = trimmed.strip_prefix("https://") {
+        r
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        r
+    } else {
+        return false;
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if host.is_empty() {
+        return false;
+    }
+    !trimmed.chars().any(|c| {
+        c.is_whitespace()
+            || c.is_control()
+            || matches!(c, '"' | '\'' | '<' | '>' | '\\' | '`' | '|' | '^' | ';')
+    })
+}
+
 /// Parses a GitHub Releases JSON payload and returns `Some(UpdateInfo)` when `tag_name` is
 /// strictly newer than `current_version`.
 pub fn evaluate_release_json(current_version: &str, body: &str) -> Result<Option<UpdateInfo>, ()> {
     let parsed: GitHubReleaseResponse = serde_json::from_str(body).map_err(|_| ())?;
+    if parsed.draft || parsed.prerelease {
+        return Ok(None);
+    }
     let trimmed_url = parsed.html_url.trim();
-    if !trimmed_url.starts_with("https://") && !trimmed_url.starts_with("http://") {
+    if !is_valid_release_url(trimmed_url) {
         return Err(());
     }
 
@@ -144,14 +179,32 @@ pub fn evaluate_release_json(current_version: &str, body: &str) -> Result<Option
     Ok(Some(UpdateInfo {
         version: clean_ver,
         url: trimmed_url.to_string(),
-        release_notes: parsed.body,
+        release_notes: parsed.body.unwrap_or_default(),
     }))
 }
 
-/// Parses `"v1.2.3"` / `"1.2.3-beta"` into `(major, minor, patch)`.
-pub fn parse_semver_triplet(raw: &str) -> Option<(u64, u64, u64)> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedSemver {
+    triplet: (u64, u64, u64),
+    prerelease: Option<String>,
+}
+
+fn parse_semver(raw: &str) -> Option<ParsedSemver> {
     let stripped = raw.trim().trim_start_matches(['v', 'V']);
-    let core = stripped.split(['-', '+']).next()?.trim();
+    let without_build = stripped.split('+').next()?.trim();
+    if without_build.is_empty() {
+        return None;
+    }
+    let (core, prerelease) = match without_build.split_once('-') {
+        Some((c, pre)) => {
+            let pre_trimmed = pre.trim();
+            if pre_trimmed.is_empty() {
+                return None;
+            }
+            (c.trim(), Some(pre_trimmed.to_string()))
+        }
+        None => (without_build, None),
+    };
     if core.is_empty() {
         return None;
     }
@@ -173,22 +226,63 @@ pub fn parse_semver_triplet(raw: &str) -> Option<(u64, u64, u64)> {
     if parts.next().is_some() {
         return None;
     }
-    Some((major, minor, patch))
+    Some(ParsedSemver {
+        triplet: (major, minor, patch),
+        prerelease,
+    })
 }
 
-/// Returns `true` strictly when `remote_tag` represents a higher `(major, minor, patch)` version
+fn compare_prerelease(a: &str, b: &str) -> std::cmp::Ordering {
+    let mut a_parts = a.split('.');
+    let mut b_parts = b.split('.');
+    loop {
+        match (a_parts.next(), b_parts.next()) {
+            (None, None) => return std::cmp::Ordering::Equal,
+            (None, Some(_)) => return std::cmp::Ordering::Less,
+            (Some(_), None) => return std::cmp::Ordering::Greater,
+            (Some(ap), Some(bp)) => {
+                let ord = match (ap.parse::<u64>(), bp.parse::<u64>()) {
+                    (Ok(an), Ok(bn)) => an.cmp(&bn),
+                    (Ok(_), Err(_)) => std::cmp::Ordering::Less,
+                    (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
+                    (Err(_), Err(_)) => ap.cmp(bp),
+                };
+                if ord != std::cmp::Ordering::Equal {
+                    return ord;
+                }
+            }
+        }
+    }
+}
+
+/// Parses `"v1.2.3"` / `"1.2.3-beta"` into `(major, minor, patch)`.
+pub fn parse_semver_triplet(raw: &str) -> Option<(u64, u64, u64)> {
+    parse_semver(raw).map(|v| v.triplet)
+}
+
+/// Returns `true` strictly when `remote_tag` represents a higher SemVer 2.0.0 version
 /// than `current`.
 pub fn is_version_newer(current: &str, remote_tag: &str) -> bool {
-    match (parse_semver_triplet(current), parse_semver_triplet(remote_tag)) {
-        (Some(cur), Some(rem)) => rem > cur,
-        _ => false,
+    let (Some(cur), Some(rem)) = (parse_semver(current), parse_semver(remote_tag)) else {
+        return false;
+    };
+    match rem.triplet.cmp(&cur.triplet) {
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Less => false,
+        std::cmp::Ordering::Equal => match (cur.prerelease.as_deref(), rem.prerelease.as_deref()) {
+            (Some(_), None) => true,
+            (None, Some(_)) | (None, None) => false,
+            (Some(cur_pre), Some(rem_pre)) => {
+                compare_prerelease(rem_pre, cur_pre) == std::cmp::Ordering::Greater
+            }
+        },
     }
 }
 
 /// Opens a GitHub Release URL in the user's default browser without blocking the UI thread.
 pub fn open_release_url(url: &str) {
     let trimmed = url.trim();
-    if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
+    if !is_valid_release_url(trimmed) {
         return;
     }
 
@@ -196,8 +290,10 @@ pub fn open_release_url(url: &str) {
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let _ = std::process::Command::new("cmd")
-            .args(["/C", "start", "", trimmed])
+        // Invoke url.dll directly rather than `cmd /C start` so shell metacharacters like `&`
+        // in query strings are never interpreted by cmd.exe.
+        let _ = std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", trimmed])
             .creation_flags(CREATE_NO_WINDOW)
             .spawn();
     }
@@ -252,5 +348,57 @@ mod tests {
         assert_eq!(evaluate_release_json("0.2.0", newer_json), Ok(None));
         assert_eq!(evaluate_release_json("0.3.0", newer_json), Ok(None));
         assert!(evaluate_release_json("0.1.0", "not json").is_err());
+    }
+
+    #[test]
+    fn evaluates_null_body_drafts_prereleases_and_validates_urls() {
+        let null_body_json = r#"{
+            "tag_name": "v1.1.0",
+            "html_url": "https://github.com/KNCsCreations/WaweFX/releases/tag/v1.1.0?ref=app&src=updater",
+            "body": null
+        }"#;
+        let info = evaluate_release_json("1.0.5", null_body_json)
+            .expect("null body should parse")
+            .expect("1.1.0 > 1.0.5");
+        assert_eq!(info.version, "1.1.0");
+        assert_eq!(info.release_notes, "");
+
+        let draft_json = r#"{
+            "tag_name": "v2.0.0",
+            "html_url": "https://github.com/KNCsCreations/WaweFX/releases/tag/v2.0.0",
+            "draft": true
+        }"#;
+        assert_eq!(evaluate_release_json("1.0.5", draft_json), Ok(None));
+
+        let pre_json = r#"{
+            "tag_name": "v2.0.0-rc.1",
+            "html_url": "https://github.com/KNCsCreations/WaweFX/releases/tag/v2.0.0-rc.1",
+            "prerelease": true
+        }"#;
+        assert_eq!(evaluate_release_json("1.0.5", pre_json), Ok(None));
+
+        // Shell-unsafe or malformed URLs must be rejected.
+        for bad in [
+            "javascript:alert(1)",
+            "https://",
+            "https://github.com/a b",
+            "https://github.com/a|calc",
+            "https://github.com/a\"calc",
+            "https://github.com/a>out",
+        ] {
+            assert!(!super::is_valid_release_url(bad), "expected reject: {bad}");
+        }
+        assert!(super::is_valid_release_url(
+            "https://github.com/KNCsCreations/WaweFX/releases/tag/v1.1.0?a=1&b=2"
+        ));
+    }
+
+    #[test]
+    fn compares_semver_prereleases_and_build_metadata() {
+        assert!(is_version_newer("1.0.5-rc.1", "v1.0.5"));
+        assert!(!is_version_newer("1.0.5", "v1.0.5-rc.1"));
+        assert!(is_version_newer("1.0.5-beta.2", "v1.0.5-beta.10"));
+        assert!(is_version_newer("1.0.5-alpha.1", "v1.0.5-beta.1"));
+        assert!(!is_version_newer("1.0.5+build.1", "v1.0.5+build.2"));
     }
 }

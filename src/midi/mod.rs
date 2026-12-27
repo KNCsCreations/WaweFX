@@ -10,7 +10,7 @@ use crate::config::{MidiBindingKey, MidiDeck, MidiFxUnit, MidiMessageKind, MidiT
 
 const RECONNECT_POLL_INTERVAL: Duration = Duration::from_secs(3);
 const PICKUP_TOLERANCE: f32 = 0.035;
-const EXTERNAL_DRIFT_TOLERANCE: f32 = 0.025;
+const EXTERNAL_DRIFT_TOLERANCE: f32 = 0.03;
 
 /// Parsed 3-byte channel voice MIDI event emitted by a controller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,10 +64,13 @@ pub fn parse_midi_bytes(bytes: &[u8]) -> Option<MidiEvent> {
         return None;
     }
     let status = bytes[0];
+    if (status & 0x80) == 0 || (bytes[1] & 0x80) != 0 || (bytes[2] & 0x80) != 0 {
+        return None;
+    }
     let msg_type = status & 0xF0;
     let channel = status & 0x0F;
-    let data1 = bytes[1] & 0x7F;
-    let data2 = bytes[2] & 0x7F;
+    let data1 = bytes[1];
+    let data2 = bytes[2];
 
     match msg_type {
         0x80 => Some(MidiEvent::NoteOff {
@@ -152,13 +155,26 @@ impl SoftTakeover {
         midi_norm: f32,
         current_sw_norm: f32,
     ) -> Option<f32> {
+        if !midi_norm.is_finite() || !current_sw_norm.is_finite() {
+            return None;
+        }
         let midi = midi_norm.clamp(0.0, 1.0);
         let sw = current_sw_norm.clamp(0.0, 1.0);
         let entry = self.entries.entry(target).or_default();
 
         // If software was moved externally (mouse / tablet remote / Sync), require fresh pickup.
-        if entry.picked_up && (sw - entry.last_applied_norm).abs() > EXTERNAL_DRIFT_TOLERANCE {
-            entry.picked_up = false;
+        // FxParam2 can also control discrete 4-step Echo beat divisions (0, 1/3, 2/3, 1), so
+        // allow the quantized software value corresponding to our last applied MIDI position.
+        if entry.picked_up {
+            let matches_continuous =
+                (sw - entry.last_applied_norm).abs() <= EXTERNAL_DRIFT_TOLERANCE;
+            let matches_quantized_fx = matches!(target, MidiTarget::FxParam2(_)) && {
+                let quantized = (entry.last_applied_norm * 3.0).round() / 3.0;
+                (sw - quantized).abs() <= EXTERNAL_DRIFT_TOLERANCE
+            };
+            if !matches_continuous && !matches_quantized_fx {
+                entry.picked_up = false;
+            }
         }
 
         if !entry.picked_up {
@@ -301,7 +317,7 @@ pub struct MidiManager {
     in_conn: Option<MidiInputConnection<()>>,
     out_conn: Option<MidiOutputConnection>,
     last_error: Option<String>,
-    last_reconnect_attempt: Instant,
+    last_reconnect_attempt: Option<Instant>,
     takeover: SoftTakeover,
     last_sent_leds: HashMap<MidiBindingKey, bool>,
 }
@@ -319,7 +335,7 @@ impl MidiManager {
             in_conn: None,
             out_conn: None,
             last_error: None,
-            last_reconnect_attempt: Instant::now() - RECONNECT_POLL_INTERVAL,
+            last_reconnect_attempt: None,
             takeover: SoftTakeover::new(),
             last_sent_leds: HashMap::new(),
         };
@@ -330,22 +346,30 @@ impl MidiManager {
         manager
     }
 
+    fn probe_input_ports() -> Result<Vec<String>, String> {
+        let midi_in =
+            MidiInput::new("WaweFX-Probe").map_err(|err| format!("MIDI enumeration error: {err}"))?;
+        let mut names = Vec::new();
+        for port in midi_in.ports() {
+            if let Ok(name) = midi_in.port_name(&port) {
+                names.push(name);
+            }
+        }
+        Ok(names)
+    }
+
     /// Re-enumerates available MIDI input ports from the OS backend.
     pub fn refresh_ports(&mut self) {
-        match MidiInput::new("WaweFX-Probe") {
-            Ok(midi_in) => {
-                let mut names = Vec::new();
-                for port in midi_in.ports() {
-                    if let Ok(name) = midi_in.port_name(&port) {
-                        names.push(name);
-                    }
-                }
+        match Self::probe_input_ports() {
+            Ok(names) => {
                 self.available_devices = names;
-                self.last_error = None;
+                if self.connected_device.is_some() || self.desired_device.is_none() {
+                    self.last_error = None;
+                }
             }
             Err(err) => {
                 self.available_devices.clear();
-                self.last_error = Some(format!("MIDI enumeration error: {err}"));
+                self.last_error = Some(err);
             }
         }
     }
@@ -358,6 +382,7 @@ impl MidiManager {
         self.connected_device = None;
         self.takeover.reset_all();
         self.last_sent_leds.clear();
+        while self.event_rx.try_recv().is_ok() {}
 
         let normalized = device_name
             .map(|s| s.trim().to_string())
@@ -369,7 +394,7 @@ impl MidiManager {
             return;
         };
 
-        self.last_reconnect_attempt = Instant::now();
+        self.last_reconnect_attempt = Some(Instant::now());
         self.refresh_ports();
 
         let mut midi_in = match MidiInput::new("WaweFX-MIDI-In") {
@@ -436,56 +461,57 @@ impl MidiManager {
             return;
         };
         let ports = midi_out.ports();
-        let input_lower = input_name.to_ascii_lowercase();
-
-        let matched = ports
+        let port_names: Vec<String> = ports
             .iter()
-            .find(|p| midi_out.port_name(p).ok().as_deref() == Some(input_name))
-            .or_else(|| {
-                ports.iter().find(|p| {
-                    midi_out
-                        .port_name(p)
-                        .ok()
-                        .is_some_and(|n| n.to_ascii_lowercase() == input_lower)
-                })
-            })
-            .or_else(|| {
-                // Controllers sometimes append distinct IN/OUT or MIDIIN2/MIDIOUT2 port suffixes.
-                let prefix = input_lower
-                    .split(['(', '['])
-                    .next()
-                    .unwrap_or(&input_lower)
-                    .trim();
-                (!prefix.is_empty()).then(|| {
-                    ports.iter().find(|p| {
-                        midi_out
-                            .port_name(p)
-                            .ok()
-                            .is_some_and(|n| n.to_ascii_lowercase().contains(prefix))
-                    })
-                })?
-            })
-            .cloned();
+            .map(|p| midi_out.port_name(p).unwrap_or_default())
+            .collect();
 
-        if let Some(port) = matched
-            && let Ok(conn) = midi_out.connect(&port, "wawefx-midi-output")
+        if let Some(idx) = match_output_port_index(input_name, &port_names)
+            && let Ok(conn) = midi_out.connect(&ports[idx], "wawefx-midi-output")
         {
             self.out_conn = Some(conn);
         }
     }
 
-    /// Periodically attempts to reconnect to `desired_device` if the user plugged it in after launch.
+    /// Periodically detects hot-unplugged controllers and reconnects to `desired_device` once
+    /// it reappears in the OS MIDI port list.
     pub fn maybe_auto_reconnect(&mut self) {
         let Some(target) = self.desired_device.clone() else {
             return;
         };
-        if self.connected_device.is_some()
-            || self.last_reconnect_attempt.elapsed() < RECONNECT_POLL_INTERVAL
+        if self
+            .last_reconnect_attempt
+            .is_some_and(|t| t.elapsed() < RECONNECT_POLL_INTERVAL)
         {
             return;
         }
-        self.last_reconnect_attempt = Instant::now();
-        self.refresh_ports();
+        self.last_reconnect_attempt = Some(Instant::now());
+
+        let Ok(ports) = Self::probe_input_ports() else {
+            return;
+        };
+        self.available_devices = ports;
+
+        if let Some(connected) = self.connected_device.clone() {
+            let connected_lower = connected.to_ascii_lowercase();
+            let still_present = self
+                .available_devices
+                .iter()
+                .any(|d| d == &connected || d.to_ascii_lowercase() == connected_lower);
+            if !still_present {
+                self.in_conn = None;
+                self.out_conn = None;
+                self.connected_device = None;
+                self.takeover.reset_all();
+                self.last_sent_leds.clear();
+                while self.event_rx.try_recv().is_ok() {}
+                self.last_error = Some(format!(
+                    "Controller '{connected}' disconnected. Waiting to reconnect..."
+                ));
+            }
+            return;
+        }
+
         let target_lower = target.to_ascii_lowercase();
         let present = self
             .available_devices
@@ -539,15 +565,17 @@ impl MidiManager {
             }
         }
 
-        // Turn off LEDs for keys that were previously lit and then unbound/cleared.
-        let removed_keys: Vec<MidiBindingKey> = self
+        // Turn off LEDs for keys that were previously tracked and then unbound/cleared.
+        let removed_keys: Vec<(MidiBindingKey, bool)> = self
             .last_sent_leds
             .iter()
-            .filter_map(|(k, was_on)| (*was_on && !desired.contains_key(k)).then_some(*k))
+            .filter_map(|(&k, &was_on)| (!desired.contains_key(&k)).then_some((k, was_on)))
             .collect();
-        for key in removed_keys {
-            let msg = encode_led_message(key, false);
-            let _ = out.send(&msg);
+        for (key, was_on) in removed_keys {
+            if was_on {
+                let msg = encode_led_message(key, false);
+                let _ = out.send(&msg);
+            }
             self.last_sent_leds.remove(&key);
         }
 
@@ -569,6 +597,82 @@ impl MidiManager {
             last_error: self.last_error.clone(),
         }
     }
+}
+
+/// Finds the best matching MIDI output port index for a given MIDI input port name,
+/// handling exact matches, Windows `MIDIIN2 (Device)` -> `MIDIOUT2 (Device)` pairs,
+/// `In` -> `Out` suffixes, and device-name prefixes without matching generic ports.
+fn match_output_port_index(input_name: &str, output_names: &[String]) -> Option<usize> {
+    let input_trimmed = input_name.trim();
+    if input_trimmed.is_empty() {
+        return None;
+    }
+    let input_lower = input_trimmed.to_ascii_lowercase();
+
+    // 1. Exact match
+    if let Some(idx) = output_names.iter().position(|n| n == input_trimmed) {
+        return Some(idx);
+    }
+    // 2. Case-insensitive exact match
+    if let Some(idx) = output_names
+        .iter()
+        .position(|n| n.to_ascii_lowercase() == input_lower)
+    {
+        return Some(idx);
+    }
+    // 3. Windows MIDIIN -> MIDIOUT pair (e.g. "MIDIIN2 (DDJ-FLX4)" -> "MIDIOUT2 (DDJ-FLX4)")
+    if input_lower.contains("midiin") {
+        let swapped = input_lower.replace("midiin", "midiout");
+        if let Some(idx) = output_names
+            .iter()
+            .position(|n| n.to_ascii_lowercase() == swapped)
+        {
+            return Some(idx);
+        }
+        // Fallback: match the device name inside parentheses if output has no MIDIOUT prefix
+        if let Some(start) = input_lower.find('(')
+            && let Some(end) = input_lower[start + 1..].rfind(')')
+        {
+            let inner = input_lower[start + 1..start + 1 + end].trim();
+            if !inner.is_empty()
+                && let Some(idx) = output_names
+                    .iter()
+                    .position(|n| n.to_ascii_lowercase().contains(inner))
+            {
+                return Some(idx);
+            }
+        }
+    }
+    // 4. Word-level "in" -> "out" swap (e.g. "Launchpad MIDI In" -> "Launchpad MIDI Out")
+    let tokens: Vec<&str> = input_lower.split_whitespace().collect();
+    if tokens.iter().any(|&t| t == "in") {
+        let swapped = tokens
+            .iter()
+            .map(|&t| if t == "in" { "out" } else { t })
+            .collect::<Vec<_>>()
+            .join(" ");
+        if let Some(idx) = output_names
+            .iter()
+            .position(|n| n.to_ascii_lowercase() == swapped)
+        {
+            return Some(idx);
+        }
+    }
+    // 5. Device prefix before '(' / '[', excluding generic prefixes like "midi" / "usb"
+    let prefix = input_lower
+        .split(['(', '['])
+        .next()
+        .unwrap_or(&input_lower)
+        .trim();
+    let is_generic = matches!(prefix, "" | "midi" | "midiin" | "usb" | "usb midi" | "input");
+    if !is_generic
+        && let Some(idx) = output_names
+            .iter()
+            .position(|n| n.to_ascii_lowercase().contains(prefix))
+    {
+        return Some(idx);
+    }
+    None
 }
 
 #[cfg(test)]
@@ -697,5 +801,66 @@ mod tests {
             number: 16,
         };
         assert_eq!(encode_led_message(cc_key, true), [0xB1, 16, 127]);
+    }
+
+    #[test]
+    fn parse_midi_bytes_rejects_malformed_status_or_data_bytes() {
+        assert_eq!(parse_midi_bytes(&[0x70, 60, 127]), None);
+        assert_eq!(parse_midi_bytes(&[0x90, 0x90, 60]), None);
+        assert_eq!(parse_midi_bytes(&[0xB0, 10, 0x80]), None);
+        assert_eq!(parse_midi_bytes(&[0x80, 0xFF, 0]), None);
+    }
+
+    #[test]
+    fn soft_takeover_tracks_quantized_fx_echo_beats_and_ignores_non_finite() {
+        let mut takeover = SoftTakeover::new();
+        let target = MidiTarget::FxParam2(MidiFxUnit::Fx1);
+
+        // Simulate 4-step quantized Echo beat divisions (0.0, 1/3, 2/3, 1.0).
+        let mut sw_step: usize = 0;
+        let sweep = [0.0_f32, 0.05, 0.10, 0.14, 0.20, 0.35, 0.55, 0.72, 0.90, 1.0];
+        for &midi in &sweep {
+            let sw_norm = sw_step as f32 / 3.0;
+            let out = takeover
+                .process(target, midi, sw_norm)
+                .expect("quantized FX Echo knob must stay picked up across sweep");
+            assert_eq!(out, midi);
+            sw_step = ((out * 3.0).round() as usize).min(3);
+        }
+        assert_eq!(sw_step, 3);
+
+        // External mouse jump back to step 0 must still disarm soft takeover.
+        assert_eq!(takeover.process(target, 0.95, 0.0), None);
+        assert_eq!(takeover.process(target, 0.02, 0.0), Some(0.02));
+
+        // Non-finite inputs must never poison takeover state.
+        assert_eq!(takeover.process(target, f32::NAN, 0.0), None);
+        assert_eq!(takeover.process(target, 0.02, f32::INFINITY), None);
+    }
+
+    #[test]
+    fn matches_windows_and_cross_platform_midi_output_ports() {
+        let win_outputs = vec![
+            "Microsoft GS Wavetable Synth".to_string(),
+            "MIDIOUT2 (DDJ-FLX4)".to_string(),
+            "Launchpad Mini MK3 MIDI Out".to_string(),
+        ];
+        assert_eq!(
+            match_output_port_index("MIDIIN2 (DDJ-FLX4)", &win_outputs),
+            Some(1)
+        );
+        assert_eq!(
+            match_output_port_index("Launchpad Mini MK3 MIDI In", &win_outputs),
+            Some(2)
+        );
+        // Generic "MIDI (...)" prefix must not falsely bind to an unrelated port.
+        let generic_outputs = vec![
+            "Microsoft GS Wavetable Synth".to_string(),
+            "LoopMIDI Virtual Port".to_string(),
+        ];
+        assert_eq!(
+            match_output_port_index("MIDI (Unrelated Device)", &generic_outputs),
+            None
+        );
     }
 }

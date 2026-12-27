@@ -50,17 +50,31 @@ mod windows_apo {
         }
     }
 
+    fn validate_endpoint_guid(endpoint_guid: &str) -> anyhow::Result<&str> {
+        let trimmed = endpoint_guid.trim();
+        if trimmed.is_empty()
+            || trimmed.contains(['\\', '/', '\0'])
+            || trimmed.contains("..")
+            || trimmed.chars().any(char::is_whitespace)
+        {
+            anyhow::bail!("Invalid Windows audio endpoint GUID: '{endpoint_guid}'.");
+        }
+        Ok(trimmed)
+    }
+
     /// Stub for registering the future WaweFX APO CLSID under a specific Windows capture endpoint GUID.
     pub fn install_apo_registry_hook_stub(endpoint_guid: &str) -> anyhow::Result<()> {
+        let guid = validate_endpoint_guid(endpoint_guid)?;
         anyhow::bail!(
-            "APO driver DLL ({WAWEFX_APO_CLSID}) is not bundled yet; cannot register HKLM\\{MMDEVICES_CAPTURE_KEY_PATH}\\{endpoint_guid}\\{FX_PROPERTIES_SUBKEY}."
+            "APO driver DLL ({WAWEFX_APO_CLSID}) is not bundled yet; cannot register HKLM\\{MMDEVICES_CAPTURE_KEY_PATH}\\{guid}\\{FX_PROPERTIES_SUBKEY}."
         )
     }
 
     /// Stub for removing WaweFX APO CLSID entries from a capture endpoint's `FxProperties`.
     pub fn uninstall_apo_registry_hook_stub(endpoint_guid: &str) -> anyhow::Result<()> {
+        let guid = validate_endpoint_guid(endpoint_guid)?;
         tracing::info!(
-            "APO uninstall stub called for HKLM\\{MMDEVICES_CAPTURE_KEY_PATH}\\{endpoint_guid}\\{FX_PROPERTIES_SUBKEY}"
+            "APO uninstall stub called for HKLM\\{MMDEVICES_CAPTURE_KEY_PATH}\\{guid}\\{FX_PROPERTIES_SUBKEY}"
         );
         Ok(())
     }
@@ -117,7 +131,11 @@ mod windows_apo {
         fn set_scrub_paused(&self, _paused: bool) {}
 
         fn set_speed(&self, speed: f32) {
-            let clamped = speed.clamp(MIN_PLAYBACK_SPEED, MAX_PLAYBACK_SPEED);
+            let clamped = if speed.is_nan() {
+                1.0
+            } else {
+                speed.clamp(MIN_PLAYBACK_SPEED, MAX_PLAYBACK_SPEED)
+            };
             self.speed_bits.store(clamped.to_bits(), Ordering::Relaxed);
         }
 
@@ -126,7 +144,11 @@ mod windows_apo {
         }
 
         fn set_mic_volume(&self, volume: f32) {
-            let clamped = volume.clamp(MIN_STREAM_VOLUME, MAX_STREAM_VOLUME);
+            let clamped = if volume.is_nan() {
+                1.0
+            } else {
+                volume.clamp(MIN_STREAM_VOLUME, MAX_STREAM_VOLUME)
+            };
             self.mic_volume_bits
                 .store(clamped.to_bits(), Ordering::Relaxed);
         }
@@ -136,7 +158,11 @@ mod windows_apo {
         }
 
         fn set_headphones_volume(&self, volume: f32) {
-            let clamped = volume.clamp(MIN_STREAM_VOLUME, MAX_STREAM_VOLUME);
+            let clamped = if volume.is_nan() {
+                1.0
+            } else {
+                volume.clamp(MIN_STREAM_VOLUME, MAX_STREAM_VOLUME)
+            };
             self.headphones_volume_bits
                 .store(clamped.to_bits(), Ordering::Relaxed);
         }
@@ -225,5 +251,45 @@ pub fn query_apo_status() -> ApoHookStatus {
         dll_present: false,
         registered_endpoints: Vec::new(),
         notes: "Using cross-platform Software Mixer backend.".to_string(),
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod tests {
+    use super::*;
+    use crate::audio::AudioBackend;
+    use crate::config::{
+        MAX_PLAYBACK_SPEED, MAX_STREAM_VOLUME, MIN_PLAYBACK_SPEED, MIN_STREAM_VOLUME,
+    };
+
+    #[test]
+    fn apo_backend_sanitizes_nan_and_clamps_bounds() {
+        let backend = ApoHookBackend::default();
+        backend.set_speed(f32::NAN);
+        assert_eq!(backend.speed(), 1.0);
+        backend.set_speed(99.0);
+        assert_eq!(backend.speed(), MAX_PLAYBACK_SPEED);
+        backend.set_speed(-5.0);
+        assert_eq!(backend.speed(), MIN_PLAYBACK_SPEED);
+
+        backend.set_mic_volume(f32::NAN);
+        assert_eq!(backend.mic_volume(), 1.0);
+        backend.set_mic_volume(5.0);
+        assert_eq!(backend.mic_volume(), MAX_STREAM_VOLUME);
+        backend.set_mic_volume(-1.0);
+        assert_eq!(backend.mic_volume(), MIN_STREAM_VOLUME);
+
+        backend.set_headphones_volume(f32::NAN);
+        assert_eq!(backend.headphones_volume(), 1.0);
+    }
+
+    #[test]
+    fn apo_registry_stubs_reject_invalid_or_traversal_endpoint_guids() {
+        for bad in ["", "   ", r"..\..\Evil", "foo/bar", "a b"] {
+            assert!(install_apo_registry_hook_stub(bad).is_err());
+            assert!(uninstall_apo_registry_hook_stub(bad).is_err());
+        }
+        assert!(uninstall_apo_registry_hook_stub("{12345678-1234-1234-1234-1234567890AB}").is_ok());
+        assert!(install_apo_registry_hook_stub("{12345678-1234-1234-1234-1234567890AB}").is_err());
     }
 }

@@ -4,7 +4,7 @@ use std::io::{self, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -19,6 +19,11 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const YT_DLP_TIMEOUT_SECS: u64 = 120;
 const FFMPEG_TIMEOUT_SECS: u64 = 300;
+const YT_DLP_OUTPUT_TEMPLATE: &str = "%(title).80B [%(id)s].%(ext)s";
+
+/// Serializes first-time helper downloads (`yt-dlp` / `ffmpeg`) so concurrent imports
+/// cannot corrupt each other's temporary `.part` files on Windows or Unix.
+static BINARY_SETUP_LOCK: Mutex<()> = Mutex::new(());
 
 /// Events emitted asynchronously from the background YouTube audio download worker.
 #[derive(Debug, Clone)]
@@ -51,18 +56,14 @@ pub fn validate_youtube_url(raw: &str) -> Result<String, String> {
         return Err("Invalid URL: URLs cannot contain spaces or newlines.".to_string());
     }
 
-    let normalized = if trimmed.contains("://") {
-        trimmed.to_string()
+    let (normalized, rest) = if let Some((scheme, after)) = trimmed.split_once("://") {
+        let scheme_lower = scheme.to_ascii_lowercase();
+        if scheme_lower != "https" && scheme_lower != "http" {
+            return Err("Unsupported URL scheme. Paste an https:// YouTube URL.".to_string());
+        }
+        (format!("{scheme_lower}://{after}"), after)
     } else {
-        format!("https://{trimmed}")
-    };
-
-    let rest = if let Some(r) = normalized.strip_prefix("https://") {
-        r
-    } else if let Some(r) = normalized.strip_prefix("http://") {
-        r
-    } else {
-        return Err("Unsupported URL scheme. Paste an https:// YouTube URL.".to_string());
+        (format!("https://{trimmed}"), trimmed)
     };
 
     let (authority, path_and_query) = match rest.find(['/', '?', '#']) {
@@ -85,7 +86,10 @@ pub fn validate_youtube_url(raw: &str) -> Result<String, String> {
     };
 
     let is_youtu_be = host == "youtu.be" || host == "www.youtu.be";
-    let is_youtube = host == "youtube.com" || host.ends_with(".youtube.com");
+    let is_youtube = host == "youtube.com"
+        || host
+            .strip_suffix(".youtube.com")
+            .is_some_and(|sub| !sub.is_empty() && !sub.starts_with('.') && !sub.ends_with('.'));
 
     if is_youtu_be {
         let video_id = path.trim_start_matches('/').split('/').next().unwrap_or("");
@@ -109,7 +113,8 @@ pub fn validate_youtube_url(raw: &str) -> Result<String, String> {
             return Ok(normalized);
         }
 
-        if lower_path == "/watch" || lower_path.is_empty() || lower_path == "/" {
+        let trimmed_path = lower_path.trim_end_matches('/');
+        if trimmed_path == "/watch" || trimmed_path.is_empty() {
             let has_v = query.split('&').any(|pair| {
                 pair.split_once('=')
                     .is_some_and(|(k, v)| k == "v" && !v.trim().is_empty())
@@ -218,16 +223,12 @@ fn download_youtube_audio_sync(
         .map_err(|err| format!("Failed to create staging directory: {err}"))?;
     let _guard = TempDirGuard(stage_dir.clone());
 
-    let output_template = stage_dir
-        .join("%(title).80B [%(id)s].%(ext)s")
-        .to_string_lossy()
-        .into_owned();
     let child_path = build_augmented_path(&AppConfig::bin_dir());
 
     let downloaded_file = stage_youtube_audio(
         &yt_dlp,
         &stage_dir,
-        &output_template,
+        YT_DLP_OUTPUT_TEMPLATE,
         &url,
         &child_path,
         on_progress,
@@ -457,7 +458,7 @@ fn stage_youtube_audio(
 ) -> Result<PathBuf, String> {
     if let Ok(ffmpeg_bin) = ensure_ffmpeg_binary(on_progress) {
         on_progress("Downloading & converting audio to MP3...".to_string());
-        if let Ok(out) = run_yt_dlp_mp3(yt_dlp, &ffmpeg_bin, output_template, url, child_path)
+        if let Ok(out) = run_yt_dlp_mp3(yt_dlp, &ffmpeg_bin, stage_dir, output_template, url, child_path)
             && out.status.success()
         {
             return find_first_file_in_dir(stage_dir);
@@ -487,7 +488,7 @@ fn stage_youtube_audio(
     let ffmpeg_bin = ensure_ffmpeg_binary(on_progress)?;
     on_progress("Downloading & converting audio to MP3...".to_string());
 
-    let out = run_yt_dlp_mp3(yt_dlp, &ffmpeg_bin, output_template, url, child_path)?;
+    let out = run_yt_dlp_mp3(yt_dlp, &ffmpeg_bin, stage_dir, output_template, url, child_path)?;
     if !out.status.success() {
         clear_dir_files(stage_dir);
         return Err(format_yt_dlp_error(&out));
@@ -551,7 +552,7 @@ fn run_macos_afconvert_fallback(
     on_progress: &dyn Fn(String),
 ) -> Result<PathBuf, String> {
     on_progress("Downloading audio & converting via macOS afconvert...".to_string());
-    let out = run_yt_dlp_m4a(yt_dlp, output_template, url, child_path)?;
+    let out = run_yt_dlp_m4a(yt_dlp, stage_dir, output_template, url, child_path)?;
     if !out.status.success() {
         clear_dir_files(stage_dir);
         return Err(format_yt_dlp_error(&out));
@@ -561,13 +562,25 @@ fn run_macos_afconvert_fallback(
     convert_audio_with_afconvert(&downloaded_m4a)
 }
 
+fn resolve_ffmpeg_location(ffmpeg_bin: &Path) -> &Path {
+    ffmpeg_bin
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(ffmpeg_bin)
+}
+
 fn run_yt_dlp_cmd(
     yt_dlp: &Path,
+    work_dir: &Path,
     args: &[&OsStr],
     child_path: &OsString,
 ) -> Result<Output, String> {
-    let mut cmd = Command::new(yt_dlp);
-    cmd.args(args).env("PATH", child_path);
+    let resolved_yt_dlp = fs::canonicalize(yt_dlp).unwrap_or_else(|_| yt_dlp.to_path_buf());
+    let mut cmd = Command::new(&resolved_yt_dlp);
+    cmd.args(args)
+        .current_dir(work_dir)
+        .stdin(Stdio::null())
+        .env("PATH", child_path);
     apply_no_window(&mut cmd);
 
     cmd.output()
@@ -577,13 +590,16 @@ fn run_yt_dlp_cmd(
 fn run_yt_dlp_mp3(
     yt_dlp: &Path,
     ffmpeg_bin: &Path,
+    stage_dir: &Path,
     output_template: &str,
     url: &str,
     child_path: &OsString,
 ) -> Result<Output, String> {
-    let ffmpeg_loc = ffmpeg_bin.parent().unwrap_or(ffmpeg_bin);
+    let resolved_ffmpeg = fs::canonicalize(ffmpeg_bin).unwrap_or_else(|_| ffmpeg_bin.to_path_buf());
+    let ffmpeg_loc = resolve_ffmpeg_location(&resolved_ffmpeg);
     run_yt_dlp_cmd(
         yt_dlp,
+        stage_dir,
         &[
             OsStr::new("--no-playlist"),
             OsStr::new("--no-progress"),
@@ -606,12 +622,14 @@ fn run_yt_dlp_mp3(
 #[cfg(target_os = "macos")]
 fn run_yt_dlp_m4a(
     yt_dlp: &Path,
+    stage_dir: &Path,
     output_template: &str,
     url: &str,
     child_path: &OsString,
 ) -> Result<Output, String> {
     run_yt_dlp_cmd(
         yt_dlp,
+        stage_dir,
         &[
             OsStr::new("--no-playlist"),
             OsStr::new("--no-progress"),
@@ -652,12 +670,14 @@ fn find_first_file_in_dir(dir: &Path) -> Result<PathBuf, String> {
     let mut files: Vec<PathBuf> = entries
         .flatten()
         .map(|e| e.path())
-        .filter(|p| p.is_file())
+        .filter(|p| p.is_file() && fs::metadata(p).map(|m| m.len()).unwrap_or(0) > 0)
         .filter(|p| {
-            !matches!(
-                p.extension().and_then(|e| e.to_str()),
-                Some("part" | "ytdl")
-            )
+            !p.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("part")
+                    || ext.eq_ignore_ascii_case("ytdl")
+                    || ext.eq_ignore_ascii_case("tmp")
+                    || ext.eq_ignore_ascii_case("temp")
+            })
         })
         .collect();
     files.sort_by_key(|p| {
@@ -688,7 +708,11 @@ fn move_or_copy_file(src: &Path, dst: &Path) -> io::Result<()> {
 fn binary_search_dirs() -> Vec<PathBuf> {
     let mut dirs = vec![AppConfig::bin_dir()];
     if let Some(path_var) = std::env::var_os("PATH") {
-        dirs.extend(std::env::split_paths(&path_var));
+        for p in std::env::split_paths(&path_var) {
+            if !p.as_os_str().is_empty() && !dirs.contains(&p) {
+                dirs.push(p);
+            }
+        }
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -703,7 +727,14 @@ fn binary_search_dirs() -> Vec<PathBuf> {
 }
 
 fn build_augmented_path(bin_dir: &Path) -> OsString {
-    let mut paths = vec![bin_dir.to_path_buf()];
+    build_augmented_path_from(bin_dir, std::env::var_os("PATH").as_deref())
+}
+
+fn build_augmented_path_from(bin_dir: &Path, existing: Option<&OsStr>) -> OsString {
+    let mut paths = Vec::new();
+    if !bin_dir.as_os_str().is_empty() {
+        paths.push(bin_dir.to_path_buf());
+    }
     #[cfg(not(target_os = "windows"))]
     {
         for extra in ["/opt/homebrew/bin", "/usr/local/bin"] {
@@ -713,26 +744,41 @@ fn build_augmented_path(bin_dir: &Path) -> OsString {
             }
         }
     }
-    if let Some(existing) = std::env::var_os("PATH") {
-        for p in std::env::split_paths(&existing) {
-            if !paths.contains(&p) {
+    if let Some(existing) = existing {
+        for p in std::env::split_paths(existing) {
+            if !p.as_os_str().is_empty() && !paths.contains(&p) {
                 paths.push(p);
             }
         }
     }
-    std::env::join_paths(paths).unwrap_or_default()
+    if let Ok(joined) = std::env::join_paths(&paths) {
+        return joined;
+    }
+    // Filter out malformed PATH entries (e.g. entries containing stray `"` on Windows)
+    // instead of wiping PATH to an empty string.
+    let valid: Vec<PathBuf> = paths
+        .into_iter()
+        .filter(|p| std::env::join_paths([p]).is_ok())
+        .collect();
+    std::env::join_paths(&valid)
+        .unwrap_or_else(|_| existing.map(OsStr::to_os_string).unwrap_or_default())
 }
 
 fn resolve_binary_in_dirs(names: &[&str], dirs: &[PathBuf]) -> Option<PathBuf> {
+    resolve_all_binaries_in_dirs(names, dirs).into_iter().next()
+}
+
+fn resolve_all_binaries_in_dirs(names: &[&str], dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let mut found = Vec::new();
     for dir in dirs {
         for name in names {
             let candidate = dir.join(name);
-            if candidate.is_file() {
-                return Some(candidate);
+            if candidate.is_file() && !found.contains(&candidate) {
+                found.push(candidate);
             }
         }
     }
-    None
+    found
 }
 
 /// Resolves an existing `yt-dlp` executable in `WaweFX/bin/` or `PATH`/Homebrew directories.
@@ -781,20 +827,35 @@ fn platform_yt_dlp_download_spec() -> (&'static str, &'static str) {
 
 /// Locates `yt-dlp` on the system or automatically downloads the official release into `WaweFX/bin/`.
 fn ensure_yt_dlp_binary(on_progress: &dyn Fn(String)) -> Result<PathBuf, String> {
-    if let Some(existing) = resolve_yt_dlp_binary() {
-        return Ok(existing);
-    }
+    let _setup_guard = BINARY_SETUP_LOCK
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+
+    let dirs = binary_search_dirs();
+    #[cfg(target_os = "windows")]
+    let names = &["yt-dlp.exe", "yt-dlp"];
+    #[cfg(not(target_os = "windows"))]
+    let names = &["yt-dlp", "yt-dlp_macos"];
 
     let bin_dir = AppConfig::bin_dir();
+    for candidate in resolve_all_binaries_in_dirs(names, &dirs) {
+        if fs::metadata(&candidate).map(|m| m.len()).unwrap_or(0) > 0 {
+            return Ok(candidate);
+        }
+        if candidate.starts_with(&bin_dir) {
+            let _ = fs::remove_file(&candidate);
+        }
+    }
+
     fs::create_dir_all(&bin_dir)
         .map_err(|err| format!("Failed to create '{}': {err}", bin_dir.display()))?;
 
     let (download_url, dest_name) = platform_yt_dlp_download_spec();
     let final_path = bin_dir.join(dest_name);
-    let part_path = bin_dir.join(format!("{dest_name}.part"));
+    let part_path = bin_dir.join(format!("{dest_name}.{}.part", Uuid::new_v4().simple()));
     let _ = fs::remove_file(&part_path);
 
-    on_progress("Downloading yt-dlp & ffmpeg (first-time setup)...".to_string());
+    on_progress("Downloading yt-dlp (first-time setup)...".to_string());
 
     let agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(YT_DLP_TIMEOUT_SECS))
@@ -827,6 +888,11 @@ fn ensure_yt_dlp_binary(on_progress: &dyn Fn(String)) -> Result<PathBuf, String>
         return Err(format!("Failed writing yt-dlp helper to disk: {err}"));
     }
 
+    if fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0) == 0 {
+        let _ = fs::remove_file(&part_path);
+        return Err("Downloaded yt-dlp helper was empty.".to_string());
+    }
+
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -836,6 +902,7 @@ fn ensure_yt_dlp_binary(on_progress: &dyn Fn(String)) -> Result<PathBuf, String>
         }
     }
 
+    let _ = fs::remove_file(&final_path);
     if let Err(err) = fs::rename(&part_path, &final_path) {
         let _ = fs::remove_file(&part_path);
         return Err(format!("Failed finalizing yt-dlp binary: {err}"));
@@ -978,7 +1045,10 @@ fn download_windows_ffmpeg_binary(
     agent: &ureq::Agent,
 ) -> Result<PathBuf, String> {
     let (urls, target_names, primary_name) = windows_ffmpeg_download_spec();
-    let zip_tmp = bin_dir.join("ffmpeg_download.zip.part");
+    let zip_tmp = bin_dir.join(format!(
+        "ffmpeg_download.{}.zip.part",
+        Uuid::new_v4().simple()
+    ));
     let mut last_err = String::from("no download URLs configured");
     let mut downloaded_ok = false;
 
@@ -1112,11 +1182,22 @@ fn download_macos_ffmpeg_binary(
 
 /// Locates `ffmpeg` in `WaweFX/bin/` or system `PATH`, or downloads a standalone static build into `WaweFX/bin/`.
 fn ensure_ffmpeg_binary(on_progress: &dyn Fn(String)) -> Result<PathBuf, String> {
-    if let Some(existing) = resolve_ffmpeg_binary() {
+    let _setup_guard = BINARY_SETUP_LOCK
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+
+    let dirs = binary_search_dirs();
+    #[cfg(target_os = "windows")]
+    let names = &["ffmpeg.exe", "ffmpeg"];
+    #[cfg(not(target_os = "windows"))]
+    let names = &["ffmpeg"];
+
+    let bin_dir = AppConfig::bin_dir();
+    for existing in resolve_all_binaries_in_dirs(names, &dirs) {
         if verify_ffmpeg_runs(&existing) {
             return Ok(existing);
         }
-        if existing.starts_with(AppConfig::bin_dir()) {
+        if existing.starts_with(&bin_dir) {
             let _ = fs::remove_file(&existing);
         }
     }
@@ -1132,11 +1213,10 @@ fn ensure_ffmpeg_binary(on_progress: &dyn Fn(String)) -> Result<PathBuf, String>
 
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     {
-        let bin_dir = AppConfig::bin_dir();
         fs::create_dir_all(&bin_dir)
             .map_err(|err| format!("Failed to create '{}': {err}", bin_dir.display()))?;
 
-        on_progress("Downloading yt-dlp & ffmpeg (first-time setup)...".to_string());
+        on_progress("Downloading ffmpeg (first-time setup)...".to_string());
 
         let agent = ureq::AgentBuilder::new()
             .timeout(Duration::from_secs(FFMPEG_TIMEOUT_SECS))
@@ -1402,5 +1482,57 @@ mod tests {
                 "C:/sounds/intro_1234abcd.mp3",
             ]
         );
+    }
+
+    #[test]
+    fn validates_uppercase_scheme_trailing_watch_slash_and_rejects_malformed_subdomains() {
+        assert_eq!(
+            validate_youtube_url("HTTPS://www.youtube.com/watch?v=dQw4w9WgXcQ"),
+            Ok("https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_string())
+        );
+        assert_eq!(
+            validate_youtube_url("https://www.youtube.com/watch/?v=dQw4w9WgXcQ"),
+            Ok("https://www.youtube.com/watch/?v=dQw4w9WgXcQ".to_string())
+        );
+        assert!(validate_youtube_url("https://.youtube.com/watch?v=dQw4w9WgXcQ").is_err());
+        assert!(validate_youtube_url("https://..youtube.com/watch?v=dQw4w9WgXcQ").is_err());
+    }
+
+    #[test]
+    fn resolve_ffmpeg_location_and_augmented_path_handle_edge_cases() {
+        assert_eq!(
+            super::resolve_ffmpeg_location(std::path::Path::new("ffmpeg.exe")),
+            std::path::Path::new("ffmpeg.exe")
+        );
+        assert_eq!(
+            super::resolve_ffmpeg_location(std::path::Path::new("C:/tools/ffmpeg.exe")),
+            std::path::Path::new("C:/tools")
+        );
+
+        let bin_dir = PathBuf::from("C:/WaweFX/bin");
+        let augmented = super::build_augmented_path_from(
+            &bin_dir,
+            Some(std::ffi::OsStr::new(";C:/Windows/System32;;C:/Bad\"Quote;")),
+        );
+        let parsed: Vec<PathBuf> = std::env::split_paths(&augmented).collect();
+        assert!(parsed.contains(&bin_dir));
+        assert!(parsed.contains(&PathBuf::from("C:/Windows/System32")));
+        assert!(!parsed.iter().any(|p| p.as_os_str().is_empty()));
+    }
+
+    #[test]
+    fn find_first_file_in_dir_skips_zero_byte_and_temp_files() {
+        let dir = std::env::temp_dir().join(format!("wawefx_stage_pick_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("clip.PART"), b"partial").unwrap();
+        fs::write(dir.join("clip.TMP"), b"temp").unwrap();
+        fs::write(dir.join("empty.mp3"), b"").unwrap();
+        assert!(super::find_first_file_in_dir(&dir).is_err());
+
+        let valid = dir.join("real.mp3");
+        fs::write(&valid, b"ID3audio").unwrap();
+        assert_eq!(super::find_first_file_in_dir(&dir), Ok(valid));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
