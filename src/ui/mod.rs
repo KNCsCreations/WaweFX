@@ -87,7 +87,7 @@ enum CachedCover {
 struct DecodedThumbnail {
     sound_id: String,
     path: PathBuf,
-    cover: DecodedCover,
+    cover: Option<DecodedCover>,
 }
 
 /// Non-blocking thumbnail loader that decodes and downscales images (and animated GIFs) on a worker thread.
@@ -109,18 +109,19 @@ impl ThumbnailLoader {
             .name("wawefx-thumbnail-loader".to_string())
             .spawn(move || {
                 while let Ok(req) = req_rx.recv() {
-                    if let Some(cover) = decode_cover_image(&req.path) {
-                        let ctx = req.ctx;
-                        if res_tx
-                            .send(DecodedThumbnail {
-                                sound_id: req.sound_id,
-                                path: req.path,
-                                cover,
-                            })
-                            .is_ok()
-                        {
-                            ctx.request_repaint();
-                        }
+                    let cover = decode_cover_image(&req.path);
+                    let decoded_ok = cover.is_some();
+                    let ctx = req.ctx;
+                    if res_tx
+                        .send(DecodedThumbnail {
+                            sound_id: req.sound_id,
+                            path: req.path,
+                            cover,
+                        })
+                        .is_ok()
+                        && decoded_ok
+                    {
+                        ctx.request_repaint();
                     }
                 }
             })
@@ -139,15 +140,23 @@ impl ThumbnailLoader {
     /// Drains completed background image decodes and uploads them as GPU textures.
     pub fn poll(&mut self, ctx: &egui::Context) {
         while let Ok(item) = self.res_rx.try_recv() {
-            self.pending.remove(&(item.sound_id.clone(), item.path.clone()));
-            self.generation = self.generation.wrapping_add(1);
-            let cached = upload_cover_texture(
-                ctx,
-                &format!("pad_thumb_{}", item.sound_id),
-                self.generation,
-                item.cover,
-            );
-            self.textures.insert(item.sound_id, (item.path, cached));
+            let key = (item.sound_id.clone(), item.path.clone());
+            // Drop stale results whose request was invalidated, superseded, or removed.
+            if !self.pending.remove(&key) {
+                continue;
+            }
+            if let Some(cover) = item.cover {
+                self.generation = self.generation.wrapping_add(1);
+                let cached = upload_cover_texture(
+                    ctx,
+                    &format!("pad_thumb_{}", item.sound_id),
+                    self.generation,
+                    cover,
+                );
+                self.textures.insert(item.sound_id, (item.path, cached));
+            } else {
+                self.failed.insert(key);
+            }
         }
     }
 
@@ -168,16 +177,25 @@ impl ThumbnailLoader {
             return Some(select_cover_texture(cached, ctx));
         }
         self.textures.remove(&sound.id);
+        self.pending
+            .retain(|(id, pending_path)| id != &sound.id || *pending_path == path);
 
         let key = (sound.id.clone(), path.clone());
         if !self.pending.contains(&key) && !self.failed.contains(&key) {
             if path.exists() {
-                self.pending.insert(key);
-                let _ = self.req_tx.send(DecodeRequest {
-                    sound_id: sound.id.clone(),
-                    path,
-                    ctx: ctx.clone(),
-                });
+                if self
+                    .req_tx
+                    .send(DecodeRequest {
+                        sound_id: sound.id.clone(),
+                        path,
+                        ctx: ctx.clone(),
+                    })
+                    .is_ok()
+                {
+                    self.pending.insert(key);
+                } else {
+                    self.failed.insert(key);
+                }
             } else {
                 self.failed.insert(key);
             }
@@ -416,15 +434,22 @@ pub struct WaweFxApp {
     midi_nudge_held: [[bool; 2]; 2],
     midi_roll_held: [[bool; 4]; 2],
     midi_cc_button_down: HashMap<MidiBindingKey, bool>,
+    was_midi_connected: bool,
     last_hovered_image_pad_id: Option<String>,
     last_valid_pointer_pos: Option<egui::Pos2>,
     pending_cover_drop: Option<PendingCoverDrop>,
     pending_video_drops: Vec<PendingVideoDrop>,
-    pending_bpm_jobs: Vec<Receiver<BpmAnalysisResult>>,
+    pending_bpm_jobs: Vec<PendingBpmJob>,
     status_toast: Option<(String, Instant)>,
     last_playback_state: (bool, Option<String>),
     applied_theme: Option<ThemeConfig>,
     window_geometry_dirty_since: Option<Instant>,
+}
+
+struct PendingBpmJob {
+    deck: DeckId,
+    sound_id: String,
+    rx: Receiver<BpmAnalysisResult>,
 }
 
 struct BpmAnalysisResult {
@@ -456,6 +481,7 @@ impl WaweFxApp {
         let mut hotkeys = HotkeyService::new(ctx);
         hotkeys.sync_bindings(&config);
         let midi = MidiManager::new(ctx.clone(), config.midi_device.clone());
+        let was_midi_connected = midi.status().connected_device.is_some();
         let updater = UpdateChecker::spawn(ctx.clone());
 
         Self {
@@ -476,6 +502,7 @@ impl WaweFxApp {
             midi_nudge_held: [[false; 2]; 2],
             midi_roll_held: [[false; 4]; 2],
             midi_cc_button_down: HashMap::new(),
+            was_midi_connected,
             last_hovered_image_pad_id: None,
             last_valid_pointer_pos: None,
             pending_cover_drop: None,
@@ -504,6 +531,7 @@ impl WaweFxApp {
         };
         self.audio.deck_set_bpm_analyzing(deck, true);
         let sound_id = sound.id.clone();
+        let job_sound_id = sound_id.clone();
         let path = sound.audio_path.clone();
         let previous = (sound.bpm, sound.beat_offset_secs);
         let ui_ctx = ctx.clone();
@@ -524,7 +552,11 @@ impl WaweFxApp {
             })
             .is_ok()
         {
-            self.pending_bpm_jobs.push(rx);
+            self.pending_bpm_jobs.push(PendingBpmJob {
+                deck,
+                sound_id: job_sound_id,
+                rx,
+            });
         } else {
             self.audio.deck_set_bpm_analyzing(deck, false);
         }
@@ -553,15 +585,22 @@ impl WaweFxApp {
         let mut remaining = Vec::with_capacity(self.pending_bpm_jobs.len());
         let jobs = std::mem::take(&mut self.pending_bpm_jobs);
 
-        for rx in jobs {
-            match rx.try_recv() {
+        for job in jobs {
+            match job.rx.try_recv() {
                 Ok(res) => {
                     let (d_cfg, d_sync) = self.apply_bpm_analysis_result(res);
                     config_dirty |= d_cfg;
                     sync_dirty |= d_sync;
                 }
-                Err(TryRecvError::Empty) => remaining.push(rx),
-                Err(TryRecvError::Disconnected) => {}
+                Err(TryRecvError::Empty) => remaining.push(job),
+                Err(TryRecvError::Disconnected) => {
+                    if self.audio.deck_snapshot(job.deck).sound_id.as_deref()
+                        == Some(job.sound_id.as_str())
+                    {
+                        self.audio.deck_set_bpm_analyzing(job.deck, false);
+                        sync_dirty = true;
+                    }
+                }
             }
         }
 
@@ -688,6 +727,8 @@ impl WaweFxApp {
         for deck in [DeckId::A, DeckId::B] {
             if self.audio.deck_snapshot(deck).sound_id.as_deref() == Some(sound_id) {
                 self.audio.unload_deck_track(deck);
+                self.midi_nudge_held[deck.index()] = [false; 2];
+                self.midi_roll_held[deck.index()] = [false; 4];
             }
         }
         let removed_assets = self
@@ -706,6 +747,14 @@ impl WaweFxApp {
         }
 
         if let Some((audio_path, image_path)) = removed_assets {
+            let audio_still_used = self
+                .config
+                .sounds
+                .iter()
+                .any(|s| s.audio_path == audio_path);
+            if !audio_still_used {
+                self.audio.invalidate_rgb_waveform(&audio_path);
+            }
             self.config.cleanup_managed_path(&audio_path);
             if let Some(img) = image_path {
                 self.config.cleanup_managed_path(&img);
@@ -781,6 +830,18 @@ impl WaweFxApp {
                     existing.beat_offset_secs = None;
                     existing.grid_source = crate::config::BeatGridSource::Legacy;
                     existing.hot_cues = [None; 4];
+                    if self.audio.active_sound_id().as_deref() == Some(edit_id.as_str()) {
+                        self.audio.stop();
+                    }
+                    for deck in [DeckId::A, DeckId::B] {
+                        if self.audio.deck_snapshot(deck).sound_id.as_deref()
+                            == Some(edit_id.as_str())
+                        {
+                            self.audio.unload_deck_track(deck);
+                            self.midi_nudge_held[deck.index()] = [false; 2];
+                            self.midi_roll_held[deck.index()] = [false; 4];
+                        }
+                    }
                     self.audio.invalidate_cached_sound(&edit_id);
                     if let Some((ref old_audio, _)) = old_paths {
                         self.audio.invalidate_rgb_waveform(old_audio);
@@ -837,6 +898,10 @@ fn apply_bpm_analysis_result_to_state(
         .iter_mut()
         .find(|s| s.id == res.sound_id && s.audio_path == res.path)
     else {
+        if same_track {
+            audio.deck_set_bpm_analyzing(res.deck, false);
+            return (false, true);
+        }
         return (false, false);
     };
     // A TAP, a manual grid correction or an audio replacement wins a race
@@ -939,6 +1004,7 @@ impl eframe::App for WaweFxApp {
 
         if self.midi_learn_active
             && self.active_modal.is_none()
+            && self.pending_cover_drop.is_none()
             && ctx.input(|i| i.key_pressed(egui::Key::Escape))
         {
             if self.midi_learn_armed.take().is_none() {
@@ -1016,7 +1082,11 @@ impl eframe::App for WaweFxApp {
         for notice in self.sync.poll_desktop_notices() {
             match notice {
                 DesktopSyncNotice::SelectSound(id) => {
-                    self.config.selected_sound_id = Some(id);
+                    if self.config.sounds.iter().any(|s| s.id == id) {
+                        self.config.selected_sound_id = Some(id);
+                    } else {
+                        continue;
+                    }
                 }
                 DesktopSyncNotice::SetPitch(speed) => {
                     self.config.audio.playback_speed = speed;
@@ -1082,6 +1152,12 @@ impl eframe::App for WaweFxApp {
         let is_any_modal_open = self.active_modal.is_some() || self.pending_cover_drop.is_some();
         let midi_status = self.midi.status();
         let midi_connected = midi_status.connected_device.is_some();
+        if self.was_midi_connected && !midi_connected {
+            if self.release_all_midi_holds() {
+                sync_dirty = true;
+            }
+        }
+        self.was_midi_connected = midi_connected;
         let learn_ctx = MidiLearnContext::new(
             self.midi_learn_active,
             self.midi_learn_armed,
@@ -1166,6 +1242,11 @@ impl eframe::App for WaweFxApp {
         }
 
         let is_dj_mode = self.config.active_mode == AppMode::DjMode;
+        if !is_dj_mode || is_any_modal_open || self.midi_learn_active {
+            if dj::release_local_hold_states(ctx, &self.audio) {
+                sync_dirty = true;
+            }
+        }
 
         // Right-Docked Vertical Pitch / Speed Slider (Soundboard mode only)
         if !is_dj_mode {
@@ -1266,9 +1347,10 @@ impl eframe::App for WaweFxApp {
         let (grid_action, dj_action) = panel_resp.inner;
         pending_learn_action.merge_from(grid_action.midi_learn);
         pending_learn_action.merge_from(dj_action.midi_learn);
-        if self.apply_midi_learn_ui_action(pending_learn_action) {
-            config_dirty = true;
-        }
+        let (learn_cfg_dirty, learn_sync_dirty) =
+            self.apply_midi_learn_ui_action(pending_learn_action);
+        config_dirty |= learn_cfg_dirty;
+        sync_dirty |= learn_sync_dirty;
 
         if let Some(jingle_id) = dj_action.play_jingle_id {
             self.play_sound_by_id(&jingle_id);
@@ -1317,13 +1399,21 @@ impl eframe::App for WaweFxApp {
         }
         if let Some((deck, slot, cue_secs)) = dj_action.set_hot_cue
             && slot < 4
-            && let Some(sound_id) = self.audio.deck_snapshot(deck).sound_id
+            && cue_secs.is_finite()
+            && let snap = self.audio.deck_snapshot(deck)
+            && let Some(sound_id) = snap.sound_id
             && let Some(item) = self.config.sounds.iter_mut().find(|s| s.id == sound_id)
         {
-            let clamped = if item.duration_secs > 0.0 {
-                cue_secs.clamp(0.0, item.duration_secs)
+            let max_dur = if item.duration_secs.is_finite() && item.duration_secs > 0.0 {
+                Some(item.duration_secs)
+            } else if snap.duration_secs.is_finite() && snap.duration_secs > 0.0 {
+                Some(snap.duration_secs)
             } else {
-                cue_secs.max(0.0)
+                None
+            };
+            let clamped = match max_dur {
+                Some(dur) => cue_secs.clamp(0.0, dur),
+                None => cue_secs.max(0.0),
             };
             item.hot_cues[slot] = Some(clamped);
             config_dirty = true;
@@ -1517,9 +1607,16 @@ impl eframe::App for WaweFxApp {
                 self.midi.refresh_ports();
             }
             if outcome.reconnect_midi {
+                if self.release_all_midi_holds() {
+                    sync_dirty = true;
+                }
                 self.midi.connect_device(self.config.midi_device.clone());
+                self.was_midi_connected = self.midi.status().connected_device.is_some();
             }
             if outcome.clear_all_midi_mappings {
+                if self.release_all_midi_holds() {
+                    sync_dirty = true;
+                }
                 self.config.midi_mappings.clear();
                 self.midi_learn_armed = None;
                 config_dirty = true;
@@ -1568,9 +1665,13 @@ impl eframe::App for WaweFxApp {
             } else {
                 if !saved_sound
                     && let ActiveModal::SoundEditor(ref draft) = modal
-                    && let Some(ref audio_path) = draft.audio_path
                 {
-                    self.config.cleanup_managed_path(audio_path);
+                    if let Some(ref audio_path) = draft.audio_path {
+                        self.config.cleanup_managed_path(audio_path);
+                    }
+                    if let Some(ref image_path) = draft.image_path {
+                        self.config.cleanup_managed_path(image_path);
+                    }
                 }
                 if self.audio.active_sound_id().as_deref() == Some(PREVIEW_SOUND_ID) {
                     self.audio.stop();
@@ -1636,9 +1737,48 @@ impl eframe::App for WaweFxApp {
 }
 
 impl WaweFxApp {
-    fn apply_midi_learn_ui_action(&mut self, action: MidiLearnAction) -> bool {
+    fn release_all_midi_holds(&mut self) -> bool {
+        let mut changed = false;
+        self.midi_cc_button_down.clear();
+        for deck in [DeckId::A, DeckId::B] {
+            let idx = deck.index();
+            if self.midi_nudge_held[idx].iter().any(|&b| b) {
+                self.midi_nudge_held[idx] = [false; 2];
+                self.audio.deck_set_nudge_multiplier(deck, 1.0);
+                changed = true;
+            }
+            if self.midi_roll_held[idx].iter().any(|&b| b) {
+                self.midi_roll_held[idx] = [false; 4];
+                self.audio.deck_set_loop_roll(deck, None);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn release_midi_hold_for_target(&mut self, target: MidiTarget) -> bool {
+        release_midi_hold_for_target_state(
+            &mut self.midi_nudge_held,
+            &mut self.midi_roll_held,
+            &self.audio,
+            target,
+        )
+    }
+
+    fn apply_midi_learn_ui_action(&mut self, action: MidiLearnAction) -> (bool, bool) {
         let mut config_dirty = false;
+        let mut sync_dirty = false;
         if let Some(target) = action.clear_target {
+            let removed_keys: Vec<MidiBindingKey> = self
+                .config
+                .midi_mappings
+                .iter()
+                .filter_map(|(k, v)| (*v == target).then_some(*k))
+                .collect();
+            for k in removed_keys {
+                self.midi_cc_button_down.remove(&k);
+            }
+            sync_dirty |= self.release_midi_hold_for_target(target);
             if self.config.clear_midi_bindings_for_target(target) {
                 config_dirty = true;
                 self.status_toast = Some((
@@ -1653,7 +1793,7 @@ impl WaweFxApp {
         if let Some(target) = action.arm_target {
             self.midi_learn_armed = Some(target);
         }
-        config_dirty
+        (config_dirty, sync_dirty)
     }
 
     fn poll_and_dispatch_midi(&mut self, ctx: &egui::Context) -> (bool, bool) {
@@ -1671,6 +1811,11 @@ impl WaweFxApp {
                 && let Some(target) = self.midi_learn_armed
             {
                 if ev.is_learnable_trigger() {
+                    if let Some(prev_target_on_key) = self.config.midi_mappings.get(&key).copied() {
+                        sync_dirty |= self.release_midi_hold_for_target(prev_target_on_key);
+                    }
+                    sync_dirty |= self.release_midi_hold_for_target(target);
+                    self.midi_cc_button_down.remove(&key);
                     self.config.bind_midi(key, target);
                     self.midi.reset_takeover_target(target);
                     self.midi_learn_armed = None;
@@ -1679,6 +1824,16 @@ impl WaweFxApp {
                         format!("Mapped {} -> {}", key.short_label(), target.display_name()),
                         Instant::now(),
                     ));
+                    continue;
+                }
+                // Do not swallow NoteOff for currently mapped momentary controls while armed,
+                // so releasing a held Nudge or Loop Roll button never leaves it stuck.
+                if let Some(mapped) = self.config.midi_mappings.get(&key).copied()
+                    && mapped.is_momentary()
+                {
+                    let (d_cfg, d_sync) = self.apply_midi_target(mapped, false, true, 0);
+                    config_dirty |= d_cfg;
+                    sync_dirty |= d_sync;
                 }
                 continue;
             }
@@ -1828,11 +1983,17 @@ impl WaweFxApp {
                         self.audio.deck_cancel_delay_play(deck);
                         self.audio.deck_seek(deck, cue_secs);
                         self.audio.deck_play(deck);
-                    } else {
-                        let clamped = if item.duration_secs > 0.0 {
-                            snap.position_secs.clamp(0.0, item.duration_secs)
+                    } else if snap.position_secs.is_finite() {
+                        let max_dur = if item.duration_secs.is_finite() && item.duration_secs > 0.0 {
+                            Some(item.duration_secs)
+                        } else if snap.duration_secs.is_finite() && snap.duration_secs > 0.0 {
+                            Some(snap.duration_secs)
                         } else {
-                            snap.position_secs.max(0.0)
+                            None
+                        };
+                        let clamped = match max_dur {
+                            Some(dur) => snap.position_secs.clamp(0.0, dur),
+                            None => snap.position_secs.max(0.0),
                         };
                         item.hot_cues[slot_idx] = Some(clamped);
                         config_dirty = true;
@@ -1867,6 +2028,7 @@ impl WaweFxApp {
                     FxEffectType::Echo => FxEffectType::Reverb,
                 };
                 self.audio.fx_set_effect(unit, next);
+                self.midi.reset_takeover_target(MidiTarget::FxParam2(u));
                 sync_dirty = true;
             }
             MidiTarget::FxRouteA(u) if pressed_edge => {
@@ -2144,7 +2306,11 @@ impl WaweFxApp {
                     && dropped.bytes.is_none()
                     && decode_cover_image(path).is_some()
                 {
-                    draft.image_path = Some(path.clone());
+                    if let Some(prev_img) = draft.image_path.replace(path.clone())
+                        && prev_img != *path
+                    {
+                        self.config.cleanup_managed_path(&prev_img);
+                    }
                     draft.error_message = None;
                     self.status_toast =
                         Some(("Assigned dropped cover image".to_string(), Instant::now()));
@@ -2152,7 +2318,9 @@ impl WaweFxApp {
                 }
                 match import_and_decode_dropped_cover(dropped) {
                     Ok((managed_cover, _)) => {
-                        draft.image_path = Some(managed_cover);
+                        if let Some(prev_img) = draft.image_path.replace(managed_cover) {
+                            self.config.cleanup_managed_path(&prev_img);
+                        }
                         draft.error_message = None;
                         self.status_toast =
                             Some(("Assigned dropped cover image".to_string(), Instant::now()));
@@ -2172,13 +2340,16 @@ impl WaweFxApp {
                 && !draft.youtube_downloading
                 && is_audio_file(path)
             {
-                if draft.title.trim().is_empty()
-                    && let Some(stem) = path.file_stem()
-                {
-                    draft.title = stem.to_string_lossy().to_string();
-                }
                 match self.audio.probe_audio_with_peaks(path) {
                     Ok((secs, peaks)) => {
+                        if self.audio.active_sound_id().as_deref() == Some(PREVIEW_SOUND_ID) {
+                            self.audio.stop();
+                        }
+                        if draft.title.trim().is_empty()
+                            && let Some(stem) = path.file_stem()
+                        {
+                            draft.title = stem.to_string_lossy().to_string();
+                        }
                         if let Some(prev_audio) = draft.audio_path.take()
                             && prev_audio != *path
                         {
@@ -2459,6 +2630,50 @@ impl WaweFxApp {
         }
 
         changed
+    }
+}
+
+fn release_midi_hold_for_target_state(
+    midi_nudge_held: &mut [[bool; 2]; 2],
+    midi_roll_held: &mut [[bool; 4]; 2],
+    audio: &AudioEngine,
+    target: MidiTarget,
+) -> bool {
+    const ROLL_BEATS: [f32; 4] = [0.25, 0.5, 1.0, 4.0];
+    match target {
+        MidiTarget::DeckNudgeDown(d) | MidiTarget::DeckNudgeUp(d) => {
+            let deck = midi_deck_to_deck_id(d);
+            let idx = deck.index();
+            let btn = usize::from(matches!(target, MidiTarget::DeckNudgeUp(_)));
+            if !midi_nudge_held[idx][btn] {
+                return false;
+            }
+            midi_nudge_held[idx][btn] = false;
+            let mult = match (midi_nudge_held[idx][0], midi_nudge_held[idx][1]) {
+                (true, false) => DECK_NUDGE_DOWN_MULTIPLIER,
+                (false, true) => DECK_NUDGE_UP_MULTIPLIER,
+                _ => 1.0,
+            };
+            audio.deck_set_nudge_multiplier(deck, mult);
+            true
+        }
+        MidiTarget::DeckLoopRoll { deck: d, slot } if (slot as usize) < 4 => {
+            let deck = midi_deck_to_deck_id(d);
+            let idx = deck.index();
+            let slot_idx = slot as usize;
+            if !midi_roll_held[idx][slot_idx] {
+                return false;
+            }
+            midi_roll_held[idx][slot_idx] = false;
+            let active_beats = midi_roll_held[idx]
+                .iter()
+                .enumerate()
+                .rev()
+                .find_map(|(i, &down)| down.then_some(ROLL_BEATS[i]));
+            audio.deck_set_loop_roll(deck, active_beats);
+            true
+        }
+        _ => false,
     }
 }
 
@@ -3421,5 +3636,181 @@ mod tests {
         let (next, removed) = resolve_edited_image_path(&existing, Some(new_img.clone()));
         assert_eq!(next, new_img);
         assert_eq!(removed, existing);
+    }
+
+    #[test]
+    fn thumbnail_loader_records_failed_decode_and_drops_stale_invalidated_results() {
+        use std::path::PathBuf;
+        use std::sync::mpsc;
+
+        use super::{DecodedCover, DecodedThumbnail, ThumbnailLoader};
+        use eframe::egui;
+
+        let ctx = egui::Context::default();
+        let (req_tx, _req_rx) = mpsc::channel();
+        let (res_tx, res_rx) = mpsc::channel();
+        let mut loader = ThumbnailLoader {
+            req_tx,
+            res_rx,
+            textures: std::collections::HashMap::new(),
+            pending: std::collections::HashSet::new(),
+            failed: std::collections::HashSet::new(),
+            generation: 0,
+        };
+
+        // 1. Failed decode moves key from `pending` to `failed` instead of leaking in `pending`.
+        let bad_path = PathBuf::from("covers/corrupt.png");
+        loader.pending.insert(("pad-bad".to_string(), bad_path.clone()));
+        res_tx
+            .send(DecodedThumbnail {
+                sound_id: "pad-bad".to_string(),
+                path: bad_path.clone(),
+                cover: None,
+            })
+            .unwrap();
+        loader.poll(&ctx);
+        assert!(!loader.pending.contains(&("pad-bad".to_string(), bad_path.clone())));
+        assert!(loader.failed.contains(&("pad-bad".to_string(), bad_path)));
+        assert!(!loader.textures.contains_key("pad-bad"));
+
+        // 2. Stale result for an invalidated sound is ignored without uploading textures.
+        let stale_path = PathBuf::from("covers/old.png");
+        loader
+            .pending
+            .insert(("pad-stale".to_string(), stale_path.clone()));
+        loader.invalidate("pad-stale");
+        res_tx
+            .send(DecodedThumbnail {
+                sound_id: "pad-stale".to_string(),
+                path: stale_path,
+                cover: Some(DecodedCover::Static(egui::ColorImage::new(
+                    [4, 4],
+                    egui::Color32::RED,
+                ))),
+            })
+            .unwrap();
+        loader.poll(&ctx);
+        assert!(!loader.textures.contains_key("pad-stale"));
+        assert_eq!(loader.generation, 0);
+    }
+
+    #[test]
+    fn release_midi_hold_for_target_clears_stuck_nudge_and_loop_roll_cleanly() {
+        use super::release_midi_hold_for_target_state;
+        use crate::audio::{
+            AudioEngine, DECK_NUDGE_DOWN_MULTIPLIER, DECK_NUDGE_UP_MULTIPLIER, DeckId,
+        };
+        use crate::config::{AppConfig, MidiDeck, MidiTarget};
+
+        let cfg = AppConfig::default();
+        let audio = AudioEngine::new(&cfg.audio);
+        let item = bpm_test_track();
+        let dir = item.audio_path.parent().unwrap().to_path_buf();
+        audio.load_deck_track(DeckId::A, &item).unwrap();
+
+        let mut nudge_held = [[false; 2]; 2];
+        let mut roll_held = [[false; 4]; 2];
+
+        // Hold Nudge+ and verify releasing its target restores 1.0x.
+        nudge_held[0][1] = true;
+        audio.deck_set_nudge_multiplier(DeckId::A, DECK_NUDGE_UP_MULTIPLIER);
+        assert!(release_midi_hold_for_target_state(
+            &mut nudge_held,
+            &mut roll_held,
+            &audio,
+            MidiTarget::DeckNudgeUp(MidiDeck::A),
+        ));
+        assert!(!nudge_held[0][1]);
+        assert!((audio.deck_snapshot(DeckId::A).nudge_multiplier - 1.0).abs() < 1e-4);
+
+        // If both Nudge- and Nudge+ are held, releasing Nudge+ falls back cleanly to Nudge-.
+        nudge_held[0] = [true, true];
+        assert!(release_midi_hold_for_target_state(
+            &mut nudge_held,
+            &mut roll_held,
+            &audio,
+            MidiTarget::DeckNudgeUp(MidiDeck::A),
+        ));
+        assert!(
+            (audio.deck_snapshot(DeckId::A).nudge_multiplier - DECK_NUDGE_DOWN_MULTIPLIER).abs()
+                < 1e-4
+        );
+        assert!(release_midi_hold_for_target_state(
+            &mut nudge_held,
+            &mut roll_held,
+            &audio,
+            MidiTarget::DeckNudgeDown(MidiDeck::A),
+        ));
+        assert!((audio.deck_snapshot(DeckId::A).nudge_multiplier - 1.0).abs() < 1e-4);
+
+        // Hold two Loop Roll slots (0 = 1/4, 2 = 1); releasing slot 2 falls back to slot 0 (0.25),
+        // then releasing slot 0 exits Loop Roll cleanly.
+        roll_held[0][0] = true;
+        roll_held[0][2] = true;
+        audio.deck_set_loop_roll(DeckId::A, Some(1.0));
+        assert!(release_midi_hold_for_target_state(
+            &mut nudge_held,
+            &mut roll_held,
+            &audio,
+            MidiTarget::DeckLoopRoll {
+                deck: MidiDeck::A,
+                slot: 2,
+            },
+        ));
+        assert_eq!(audio.deck_snapshot(DeckId::A).loop_roll_beats, Some(0.25));
+        assert!(release_midi_hold_for_target_state(
+            &mut nudge_held,
+            &mut roll_held,
+            &audio,
+            MidiTarget::DeckLoopRoll {
+                deck: MidiDeck::A,
+                slot: 0,
+            },
+        ));
+        assert_eq!(audio.deck_snapshot(DeckId::A).loop_roll_beats, None);
+        assert!(!release_midi_hold_for_target_state(
+            &mut nudge_held,
+            &mut roll_held,
+            &audio,
+            MidiTarget::DeckLoopRoll {
+                deck: MidiDeck::A,
+                slot: 0,
+            },
+        ));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn bpm_analysis_missing_item_clears_analyzing_flag() {
+        use super::{BpmAnalysisResult, apply_bpm_analysis_result_to_state};
+        use crate::audio::{AudioEngine, DeckId};
+        use crate::config::AppConfig;
+
+        let mut cfg = AppConfig::default();
+        let item = bpm_test_track();
+        let dir = item.audio_path.parent().unwrap().to_path_buf();
+        let audio = AudioEngine::new(&cfg.audio);
+        audio.load_deck_track(DeckId::A, &item).unwrap();
+        assert!(audio.deck_snapshot(DeckId::A).bpm_analyzing);
+
+        // Track is no longer in config.sounds when analysis returns -> must clear bpm_analyzing.
+        let (cfg_dirty, sync_dirty) = apply_bpm_analysis_result_to_state(
+            &mut cfg,
+            &audio,
+            BpmAnalysisResult {
+                deck: DeckId::A,
+                sound_id: item.id.clone(),
+                path: item.audio_path.clone(),
+                previous: (None, None),
+                grid: crate::audio::bpm::BeatGrid::new(128.0, 0.0),
+                force: false,
+            },
+        );
+        assert!(!cfg_dirty);
+        assert!(sync_dirty);
+        assert!(!audio.deck_snapshot(DeckId::A).bpm_analyzing);
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

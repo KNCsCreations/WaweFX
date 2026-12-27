@@ -50,6 +50,30 @@ pub fn tick_delay_play_timers(ctx: &egui::Context, audio: &AudioEngine) {
     }
 }
 
+/// Releases any local mouse-held DJ Nudge or Loop Roll states (e.g. when leaving DJ Mode,
+/// opening a modal, or activating MIDI Learn) so decks never stay stuck nudging or rolling.
+pub fn release_local_hold_states(ctx: &egui::Context, audio: &AudioEngine) -> bool {
+    let mut released = false;
+    for deck in [DeckId::A, DeckId::B] {
+        let roll_key = Id::new(("dj_local_roll_held", deck.index()));
+        let prev_roll: Option<f32> = ctx.data(|d| d.get_temp(roll_key)).unwrap_or(None);
+        if prev_roll.is_some() {
+            ctx.data_mut(|d| d.insert_temp(roll_key, Option::<f32>::None));
+            audio.deck_set_loop_roll(deck, None);
+            released = true;
+        }
+
+        let nudge_key = Id::new(("dj_local_nudge_held", deck.index()));
+        let prev_nudge: f32 = ctx.data(|d| d.get_temp(nudge_key)).unwrap_or(1.0);
+        if (prev_nudge - 1.0).abs() > 1e-4 {
+            ctx.data_mut(|d| d.insert_temp(nudge_key, 1.0_f32));
+            audio.deck_set_nudge_multiplier(deck, 1.0);
+            released = true;
+        }
+    }
+    released
+}
+
 #[derive(Clone, Default)]
 struct DjPadDragState {
     sound_id: String,
@@ -131,7 +155,12 @@ pub fn render_dj_mode(
     let drop_b_rects = [wf_b_rect, deck_b_rect];
 
     let drag_key = Id::new("wawefx_dj_pad_drag");
-    let current_drag: Option<DjPadDragState> = ui.data(|d| d.get_temp(drag_key));
+    let allow_drag = ui.is_enabled() && !midi_learn.active;
+    let current_drag: Option<DjPadDragState> = if allow_drag {
+        ui.data(|d| d.get_temp(drag_key))
+    } else {
+        None
+    };
     let pointer_pos = ui.input(|i| i.pointer.interact_pos().or(i.pointer.latest_pos()));
 
     let drop_hover_a = current_drag.as_ref().is_some_and(|d| {
@@ -1159,13 +1188,13 @@ fn paint_stepped_beat_knob(
 
     let mut next_idx = cur_idx;
     let learn_active = midi.as_ref().is_some_and(|(_, ctx, _)| ctx.active);
+    let accum_key = resp.id.with("dj_fx_beat_drag_accum");
     if !learn_active {
         if resp.double_clicked() {
             next_idx = 1; // 1/2 beat default
         } else if resp.clicked() {
             next_idx = (cur_idx + 1) % FX_ECHO_BEAT_DIVISIONS.len();
-        } else if resp.dragged() {
-            let accum_key = ui.id().with("dj_fx_beat_drag_accum");
+        } else if resp.dragged_by(egui::PointerButton::Primary) {
             let mut accum: f32 = ui.data(|d| d.get_temp(accum_key)).unwrap_or(0.0);
             accum -= resp.drag_delta().y;
             if accum > 18.0 {
@@ -1176,7 +1205,11 @@ fn paint_stepped_beat_knob(
                 accum = 0.0;
             }
             ui.data_mut(|d| d.insert_temp(accum_key, accum));
+        } else {
+            ui.data_mut(|d| d.remove::<f32>(accum_key));
         }
+    } else {
+        ui.data_mut(|d| d.remove::<f32>(accum_key));
     }
 
     let start_ang = std::f32::consts::FRAC_PI_2 + std::f32::consts::FRAC_PI_4;
@@ -1889,6 +1922,21 @@ fn render_waveform_scrubber(
         return (rect, false);
     }
 
+    let loop_sel_id = egui::Id::new(("dj_wf_loop_sel", deck.index()));
+    let drag_id = egui::Id::new(("dj_wf_drag", deck.index()));
+    let track_id_key = egui::Id::new(("dj_wf_track_id", deck.index()));
+    let prev_track_id: Option<String> = ui.ctx().data(|d| d.get_temp(track_id_key));
+    if prev_track_id != snap.sound_id {
+        ui.ctx().data_mut(|d| {
+            d.remove::<(f32, f32)>(loop_sel_id);
+            d.remove::<(f32, f32)>(drag_id);
+            match snap.sound_id.clone() {
+                Some(id) => d.insert_temp(track_id_key, id),
+                None => d.remove::<String>(track_id_key),
+            }
+        });
+    }
+
     if !has_track {
         painter.rect_filled(rect, CornerRadius::same(7), wf_bg);
         painter.line_segment(
@@ -1909,9 +1957,17 @@ fn render_waveform_scrubber(
     }
 
     let dur = snap.duration_secs.max(1e-4);
-    let play_pos = snap.position_secs.clamp(0.0, dur);
+    let play_pos = if snap.position_secs.is_finite() {
+        snap.position_secs.clamp(0.0, dur)
+    } else {
+        0.0
+    };
     let play_frac = (play_pos / dur).clamp(0.0, 1.0);
-    let cue_pos = snap.cue_secs.clamp(0.0, dur);
+    let cue_pos = if snap.cue_secs.is_finite() {
+        snap.cue_secs.clamp(0.0, dur)
+    } else {
+        0.0
+    };
     let cue_frac = (cue_pos / dur).clamp(0.0, 1.0);
 
     // Split waveform region into thin Overview Bar + main Zoomed Scrolling Waveform.
@@ -2393,7 +2449,6 @@ fn render_waveform_scrubber(
     }
 
     // Custom loop region & live Shift+Drag beat-quantized preview on zoomed waveform
-    let loop_sel_id = egui::Id::new(("dj_wf_loop_sel", deck.index()));
     let active_loop_sel: Option<(f32, f32)> = ui.ctx().data(|d| d.get_temp(loop_sel_id));
     if let (Some(ls), Some(le)) = (snap.loop_start_secs, snap.loop_end_secs) {
         let lx0 = time_to_x(ls.clamp(0.0, dur));
@@ -2608,7 +2663,7 @@ fn render_waveform_scrubber(
     );
 
     // ---- 4. Pointer Scrub Interactions ----
-    if (overview_resp.clicked() || overview_resp.dragged())
+    if (overview_resp.clicked() || overview_resp.dragged_by(egui::PointerButton::Primary))
         && let Some(pos) = overview_resp.interact_pointer_pos()
     {
         let target_frac = ((pos.x - overview_rect.min.x) / overview_rect.width().max(1.0)).clamp(0.0, 1.0);
@@ -2616,38 +2671,42 @@ fn render_waveform_scrubber(
         ui.ctx().request_repaint();
     }
 
-    let drag_id = egui::Id::new(("dj_wf_drag", deck.index()));
     let shift_down = ui.input(|i| i.modifiers.shift);
+    let primary_down = ui.input(|i| i.pointer.primary_down());
+    let primary_dragged = zoom_resp.dragged_by(egui::PointerButton::Primary);
     let time_at_x = |x: f32| {
         (view_start + ((x - zoom_rect.min.x) / zoom_rect.width().max(1.0)) * view_span)
             .clamp(0.0, dur)
     };
-    if !pill_interacted {
-        if zoom_resp.drag_started()
+    // Always continue/finalize an already-started Shift+Drag loop selection even if the pointer
+    // crosses over the top-right zoom pill.
+    if let Some((anchor, prev_cur)) = active_loop_sel {
+        let cur = zoom_resp
+            .interact_pointer_pos()
+            .or_else(|| ui.input(|i| i.pointer.latest_pos()))
+            .map(|p| time_at_x(p.x))
+            .unwrap_or(prev_cur);
+        if primary_dragged && primary_down {
+            ui.ctx().data_mut(|d| d.insert_temp(loop_sel_id, (anchor, cur)));
+            ui.ctx().request_repaint();
+        } else if zoom_resp.drag_stopped() || !primary_down {
+            let min_span_px = ((cur - anchor).abs() / view_span) * zoom_rect.width();
+            if (cur - anchor).abs() >= 0.05 || min_span_px >= 6.0 {
+                audio.deck_set_custom_loop_range(deck, anchor, cur);
+            }
+            ui.ctx().data_mut(|d| d.remove::<(f32, f32)>(loop_sel_id));
+            ui.ctx().request_repaint();
+        }
+    } else if !pill_interacted {
+        if zoom_resp.drag_started_by(egui::PointerButton::Primary)
             && shift_down
             && let Some(pos) = zoom_resp.interact_pointer_pos()
         {
             let t = time_at_x(pos.x);
             ui.ctx().data_mut(|d| d.insert_temp(loop_sel_id, (t, t)));
             ui.ctx().request_repaint();
-        } else if let Some((anchor, prev_cur)) = active_loop_sel {
-            let cur = zoom_resp
-                .interact_pointer_pos()
-                .map(|p| time_at_x(p.x))
-                .unwrap_or(prev_cur);
-            if zoom_resp.dragged() {
-                ui.ctx().data_mut(|d| d.insert_temp(loop_sel_id, (anchor, cur)));
-                ui.ctx().request_repaint();
-            } else if zoom_resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down()) {
-                let min_span_px = ((cur - anchor).abs() / view_span) * zoom_rect.width();
-                if (cur - anchor).abs() >= 0.05 || min_span_px >= 6.0 {
-                    audio.deck_set_custom_loop_range(deck, anchor, cur);
-                }
-                ui.ctx().data_mut(|d| d.remove::<(f32, f32)>(loop_sel_id));
-                ui.ctx().request_repaint();
-            }
         } else if is_fit {
-            if (zoom_resp.clicked() || zoom_resp.dragged())
+            if (zoom_resp.clicked() || primary_dragged)
                 && let Some(pos) = zoom_resp.interact_pointer_pos()
             {
                 let target_frac =
@@ -2656,12 +2715,12 @@ fn render_waveform_scrubber(
                 ui.ctx().request_repaint();
             }
         } else {
-            if zoom_resp.drag_started()
+            if zoom_resp.drag_started_by(egui::PointerButton::Primary)
                 && let Some(pos) = zoom_resp.interact_pointer_pos()
             {
                 ui.ctx().data_mut(|d| d.insert_temp(drag_id, (pos.x, play_pos)));
             }
-            if zoom_resp.dragged()
+            if primary_dragged
                 && let Some(pos) = zoom_resp.interact_pointer_pos()
                 && let Some((start_x, start_pos)) =
                     ui.ctx().data(|d| d.get_temp::<(f32, f32)>(drag_id))
@@ -2671,14 +2730,21 @@ fn render_waveform_scrubber(
                     .clamp(0.0, dur);
                 audio.deck_seek(deck, target);
                 ui.ctx().request_repaint();
-            } else if zoom_resp.clicked()
-                && let Some(pos) = zoom_resp.interact_pointer_pos()
-            {
-                let target = time_at_x(pos.x);
-                audio.deck_seek(deck, target);
-                ui.ctx().request_repaint();
+            } else {
+                if !primary_down {
+                    ui.ctx().data_mut(|d| d.remove::<(f32, f32)>(drag_id));
+                }
+                if zoom_resp.clicked()
+                    && let Some(pos) = zoom_resp.interact_pointer_pos()
+                {
+                    let target = time_at_x(pos.x);
+                    audio.deck_seek(deck, target);
+                    ui.ctx().request_repaint();
+                }
             }
         }
+    } else if !primary_down {
+        ui.ctx().data_mut(|d| d.remove::<(f32, f32)>(drag_id));
     }
 
     overview_resp
@@ -2955,9 +3021,14 @@ fn render_performance_pads(
             ui.id().with(("dj_roll_btn", deck.index(), slot_idx)),
             Sense::click_and_drag(),
         );
-        let held = !midi_learn.active && loaded && resp.is_pointer_button_down_on();
+        let held = ui.is_enabled()
+            && !midi_learn.active
+            && loaded
+            && resp.is_pointer_button_down_on()
+            && ui.input(|i| i.pointer.primary_down());
         if held {
             held_roll = Some(beats);
+            ui.ctx().request_repaint();
         }
         let remote_active = loaded
             && snap
@@ -3589,7 +3660,11 @@ fn paint_momentary_nudge_button(
     } else {
         resp
     };
-    let held = !midi_learn.active && enabled && resp.is_pointer_button_down_on();
+    let held = ui.is_enabled()
+        && !midi_learn.active
+        && enabled
+        && resp.is_pointer_button_down_on()
+        && ui.input(|i| i.pointer.primary_down());
     if held {
         ui.ctx().request_repaint();
     }
@@ -4449,8 +4524,10 @@ fn render_library_dock(
     });
 
     // Manage active drag overlay and drop-to-deck completion
-    let mut drag_state: Option<DjPadDragState> = ui.data(|d| d.get_temp(drag_key));
-    if let Some(ref mut drag) = drag_state {
+    let allow_drag = ui.is_enabled() && !midi_learn.active;
+    if !allow_drag {
+        ui.data_mut(|d| d.remove::<DjPadDragState>(drag_key));
+    } else if let Some(ref mut drag) = ui.data(|d| d.get_temp::<DjPadDragState>(drag_key)) {
         if primary_down {
             if !drag.active
                 && let Some(pos) = pointer_pos
@@ -4538,12 +4615,19 @@ fn render_dock_tile(
 ) {
     let (rect, tile_resp) = ui.allocate_exact_size(Vec2::new(tile_w, tile_h), Sense::click_and_drag());
     let hovered = tile_resp.hovered();
+    let is_visible = rect.intersects(ui.clip_rect());
 
     let bg = if hovered { card_hover } else { card_bg };
     let painter = ui.painter();
     painter.rect_filled(rect, CornerRadius::same(7), bg);
 
-    if let Some(tex) = thumbnails.texture_for(ui.ctx(), sound) {
+    let cover_tex = if is_visible {
+        thumbnails.texture_for(ui.ctx(), sound)
+    } else {
+        None
+    };
+    let has_cover = cover_tex.is_some();
+    if let Some(tex) = cover_tex {
         let img_rect = rect.shrink(1.0);
         painter.image(
             tex.id(),
@@ -4577,7 +4661,7 @@ fn render_dock_tile(
     };
     painter.rect_stroke(rect, CornerRadius::same(7), stroke, StrokeKind::Inside);
 
-    // Compact A / B load pills at top corners
+    // Compact A / B load pills at top corners (disabled during MIDI Learn so they don't steal clicks)
     let pill_sz = Vec2::new(20.0, 16.0);
     let btn_a_rect = Rect::from_min_size(rect.min + Vec2::splat(4.0), pill_sz);
     let btn_b_rect = Rect::from_min_size(
@@ -4585,21 +4669,46 @@ fn render_dock_tile(
         pill_sz,
     );
 
-    let a_resp = ui
-        .interact(btn_a_rect, ui.id().with(("dj_load_a", &sound.id)), Sense::click())
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(format!("Load '{}' onto Deck A", sound.title));
-    let b_resp = ui
-        .interact(btn_b_rect, ui.id().with(("dj_load_b", &sound.id)), Sense::click())
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(format!("Load '{}' onto Deck B", sound.title));
+    let (a_resp, b_resp) = if midi_learn.active {
+        (None, None)
+    } else {
+        let a = ui
+            .interact(btn_a_rect, ui.id().with(("dj_load_a", &sound.id)), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(format!("Load '{}' onto Deck A", sound.title));
+        let b = ui
+            .interact(btn_b_rect, ui.id().with(("dj_load_b", &sound.id)), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(format!("Load '{}' onto Deck B", sound.title));
+        (Some(a), Some(b))
+    };
 
-    let show_pills = hovered || loaded_a || loaded_b || a_resp.hovered() || b_resp.hovered();
+    let show_pills = !midi_learn.active
+        && (hovered
+            || loaded_a
+            || loaded_b
+            || a_resp.as_ref().is_some_and(|r| r.hovered())
+            || b_resp.as_ref().is_some_and(|r| r.hovered()));
     if show_pills {
-        paint_deck_pill(ui.painter(), btn_a_rect, "A", accent_a, loaded_a || a_resp.hovered(), text_col);
-        paint_deck_pill(ui.painter(), btn_b_rect, "B", accent_b, loaded_b || b_resp.hovered(), text_col);
+        paint_deck_pill(
+            ui.painter(),
+            btn_a_rect,
+            "A",
+            accent_a,
+            loaded_a || a_resp.as_ref().is_some_and(|r| r.hovered()),
+            text_col,
+        );
+        paint_deck_pill(
+            ui.painter(),
+            btn_b_rect,
+            "B",
+            accent_b,
+            loaded_b || b_resp.as_ref().is_some_and(|r| r.hovered()),
+            text_col,
+        );
     }
 
+    let caption_fg = if has_cover { Color32::WHITE } else { text_col };
     let caption_rect = Rect::from_min_max(
         Pos2::new(rect.min.x + 5.0, rect.max.y - 24.0),
         Pos2::new(rect.max.x - 5.0, rect.max.y - 3.0),
@@ -4612,7 +4721,7 @@ fn render_dock_tile(
                     egui::RichText::new(&sound.title)
                         .size(10.5)
                         .strong()
-                        .color(Color32::WHITE),
+                        .color(caption_fg),
                 )
                 .truncate(),
             );
@@ -4620,7 +4729,7 @@ fn render_dock_tile(
                 egui::RichText::new(sound.formatted_duration())
                     .size(9.0)
                     .monospace()
-                    .color(dim_color(Color32::WHITE, 0.72)),
+                    .color(dim_color(caption_fg, 0.72)),
             );
         });
     });
@@ -4636,11 +4745,11 @@ fn render_dock_tile(
         return;
     }
 
-    if a_resp.clicked() {
+    if a_resp.as_ref().is_some_and(|r| r.clicked()) {
         action.load_deck = Some((DeckId::A, sound.id.clone()));
-    } else if b_resp.clicked() {
+    } else if b_resp.as_ref().is_some_and(|r| r.clicked()) {
         action.load_deck = Some((DeckId::B, sound.id.clone()));
-    } else if tile_resp.drag_started()
+    } else if tile_resp.drag_started_by(egui::PointerButton::Primary)
         && let Some(pos) = ui.input(|i| i.pointer.interact_pos())
     {
         ui.data_mut(|d| {
@@ -4762,5 +4871,61 @@ mod tests {
         assert_eq!(zoom_toggle_fit(WaveformZoom::Fit, 180.0), WaveformZoom::Seconds(WF_DEFAULT_ZOOM_SECS));
         assert_eq!(clamp_zoom_window(1.0, 8.0), Some(WF_MIN_ZOOM_SECS));
         assert_eq!(clamp_zoom_window(7.9, 8.0), None);
+    }
+
+    #[test]
+    fn release_local_hold_states_clears_stuck_nudge_and_loop_roll() {
+        use crate::audio::AudioEngine;
+        use crate::config::AudioRoutingConfig;
+
+        let ctx = egui::Context::default();
+        let audio = AudioEngine::new(&AudioRoutingConfig::default());
+        let dir = std::env::temp_dir().join(format!("wawefx_dj_hold_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav_path = dir.join("t.wav");
+        let frames = 48_000u32;
+        let data_bytes = frames * 4;
+        let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&48_000u32.to_le_bytes());
+        wav.extend_from_slice(&(48_000u32 * 4).to_le_bytes());
+        wav.extend_from_slice(&4u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_bytes.to_le_bytes());
+        wav.resize(44 + data_bytes as usize, 0);
+        std::fs::write(&wav_path, &wav).unwrap();
+
+        let item = SoundItem::new("Track", wav_path, None, 1.0);
+        audio.load_deck_track(DeckId::A, &item).unwrap();
+        audio.load_deck_track(DeckId::B, &item).unwrap();
+
+        // Simulate held local UI Nudge on Deck A and Loop Roll on Deck B.
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                Id::new(("dj_local_nudge_held", DeckId::A.index())),
+                DECK_NUDGE_UP_MULTIPLIER,
+            );
+            d.insert_temp(
+                Id::new(("dj_local_roll_held", DeckId::B.index())),
+                Some(0.5_f32),
+            );
+        });
+        audio.deck_set_nudge_multiplier(DeckId::A, DECK_NUDGE_UP_MULTIPLIER);
+        audio.deck_set_loop_roll(DeckId::B, Some(0.5));
+
+        assert!(release_local_hold_states(&ctx, &audio));
+        assert!((audio.deck_snapshot(DeckId::A).nudge_multiplier - 1.0).abs() < 1e-4);
+        assert_eq!(audio.deck_snapshot(DeckId::B).loop_roll_beats, None);
+        // Second call is a no-op returning false.
+        assert!(!release_local_hold_states(&ctx, &audio));
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

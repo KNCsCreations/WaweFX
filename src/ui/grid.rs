@@ -72,12 +72,13 @@ pub fn render_sound_grid(
 
     let drag_key = Id::new("wawefx_pad_drag_state");
     let grid_enabled = ui.is_enabled();
-    let mut drag_state: PadDragState = if grid_enabled {
+    let allow_drag = grid_enabled && !midi_learn.active;
+    let mut drag_state: PadDragState = if allow_drag {
         ui.data_mut(|d| d.get_temp(drag_key)).unwrap_or_default()
     } else {
         PadDragState::default()
     };
-    let (pointer_pos, press_origin, primary_down, primary_pressed) = if grid_enabled {
+    let (pointer_pos, press_origin, primary_down, primary_pressed) = if allow_drag {
         ui.input(|i| {
             (
                 i.pointer.latest_pos().or(i.pointer.interact_pos()),
@@ -137,10 +138,9 @@ pub fn render_sound_grid(
                         let pointer_over_card = grid_enabled
                             && visible_rect.is_positive()
                             && pointer_pos.is_some_and(|p| visible_rect.contains(p));
-                        if grid_enabled
-                            && !midi_learn.active
+                        if allow_drag
                             && drag_state.active_id.is_none()
-                            && ((primary_pressed && pointer_over_card)
+                            && ((primary_pressed && resp.is_pointer_button_down_on())
                                 || resp.drag_started_by(egui::PointerButton::Primary))
                             && drag_state.candidate_id.as_deref() != Some(sound.id.as_str())
                         {
@@ -331,7 +331,9 @@ pub fn render_sound_grid(
                                 badge_rect.center().x - galley.size().x * 0.5,
                                 badge_rect.center().y - galley.size().y * 0.5,
                             );
-                            painter.galley(text_pos, galley, Color32::WHITE);
+                            painter
+                                .with_clip_rect(badge_rect)
+                                .galley(text_pos, galley, Color32::WHITE);
                         }
 
                         // Insertion indicator bar when dragging another pad over this pad
@@ -400,7 +402,7 @@ pub fn render_sound_grid(
                                 // Skip normal pad playback/context menu while MIDI Learn is active.
                             } else {
                                 // Left-click (without drag): select AND play immediately
-                                if resp.clicked() {
+                                if resp.clicked() && drag_state.active_id.is_none() {
                                     config.selected_sound_id = Some(sound.id.clone());
                                     action.play_sound_id = Some(sound.id.clone());
                                     action.config_dirty = true;
@@ -454,7 +456,7 @@ pub fn render_sound_grid(
         });
 
     // Finalize drag ghost preview or drop-to-reorder (requiring > 6.0 px movement)
-    if !grid_enabled {
+    if !allow_drag {
         ui.data_mut(|d| d.remove::<PadDragState>(drag_key));
     } else if primary_down {
         if let (Some(pos), Some(src_idx)) = (pointer_pos, dragging_src_idx) {

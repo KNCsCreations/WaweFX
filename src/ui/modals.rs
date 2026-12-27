@@ -400,7 +400,7 @@ fn keep_modal_on_top(
     }
 }
 
-fn poll_youtube_download(draft: &mut SoundModalDraft, config: &AppConfig) {
+fn poll_youtube_download(draft: &mut SoundModalDraft, config: &AppConfig, audio: &AudioEngine) {
     let Some(rx_arc) = draft.youtube_rx.clone() else {
         return;
     };
@@ -420,6 +420,9 @@ fn poll_youtube_download(draft: &mut SoundModalDraft, config: &AppConfig) {
                         duration_secs,
                         waveform_peaks,
                     }) => {
+                        if audio.active_sound_id().as_deref() == Some(PREVIEW_SOUND_ID) {
+                            audio.stop();
+                        }
                         if let Some(prev_audio) = draft.audio_path.take() {
                             config.cleanup_managed_path(&prev_audio);
                         }
@@ -521,7 +524,7 @@ fn render_sound_editor_modal(
     outcome: &mut ModalOutcome,
 ) {
     let is_new = draft.editing_id.is_none();
-    poll_youtube_download(draft, config);
+    poll_youtube_download(draft, config, audio);
 
     if draft.audio_path.as_ref() != draft.waveform_loaded_for.as_ref() {
         if let Some(ref path) = draft.audio_path {
@@ -590,13 +593,18 @@ fn render_sound_editor_modal(
                             if yt_downloader::is_video_file(&path) {
                                 start_video_audio_extraction(ctx, draft, audio, path);
                             } else {
-                                if draft.title.trim().is_empty()
-                                    && let Some(stem) = path.file_stem()
-                                {
-                                    draft.title = stem.to_string_lossy().to_string();
-                                }
                                 match audio.probe_audio_with_peaks(&path) {
                                     Ok((secs, peaks)) => {
+                                        if audio.active_sound_id().as_deref()
+                                            == Some(PREVIEW_SOUND_ID)
+                                        {
+                                            audio.stop();
+                                        }
+                                        if draft.title.trim().is_empty()
+                                            && let Some(stem) = path.file_stem()
+                                        {
+                                            draft.title = stem.to_string_lossy().to_string();
+                                        }
                                         if let Some(prev_audio) = draft.audio_path.take()
                                             && prev_audio != path
                                         {
@@ -682,10 +690,14 @@ fn render_sound_editor_modal(
                                 )
                                 .pick_file()
                         {
-                            draft.image_path = Some(path);
+                            if let Some(prev_img) = draft.image_path.replace(path) {
+                                config.cleanup_managed_path(&prev_img);
+                            }
                         }
                         if draft.image_path.is_some() && ui.button("Clear").clicked() {
-                            draft.image_path = None;
+                            if let Some(prev_img) = draft.image_path.take() {
+                                config.cleanup_managed_path(&prev_img);
+                            }
                         }
                     });
                     ui.end_row();
@@ -722,6 +734,7 @@ fn render_sound_editor_modal(
                     );
                     if let Some(err) = sc_err {
                         draft.error_message = Some(err);
+                        draft.shortcut_conflict_notice = None;
                     } else if shortcut_changed {
                         draft.error_message = None;
                         draft.shortcut_conflict_notice = draft.shortcut.as_deref().and_then(|sc| {
@@ -858,7 +871,7 @@ fn render_waveform_trim_editor(
         .or(resp.hover_pos())
         .map(|p| p.x);
 
-    if (resp.drag_started() || resp.clicked())
+    if (resp.drag_started_by(egui::PointerButton::Primary) || resp.clicked())
         && let Some(px) = resp.interact_pointer_pos().map(|p| p.x)
     {
         let dist_start = (px - start_x).abs();
@@ -870,22 +883,26 @@ fn render_waveform_trim_editor(
         };
     }
 
-    if active_handle != TrimDragHandle::None && (resp.dragged() || resp.clicked()) {
+    let primary_dragged = resp.dragged_by(egui::PointerButton::Primary);
+    if active_handle != TrimDragHandle::None && (primary_dragged || resp.clicked()) {
         if let Some(px) = resp.interact_pointer_pos().map(|p| p.x) {
             let norm = ((px - inner_rect.min.x) / inner_rect.width().max(1.0)).clamp(0.0, 1.0);
             match active_handle {
                 TrimDragHandle::Start => {
-                    trim_start = norm.clamp(0.0, trim_end - MIN_TRIM_GAP);
+                    let max_start = (trim_end - MIN_TRIM_GAP).max(0.0);
+                    trim_start = norm.clamp(0.0, max_start);
                 }
                 TrimDragHandle::End => {
-                    trim_end = norm.clamp(trim_start + MIN_TRIM_GAP, 1.0);
+                    let min_end = (trim_start + MIN_TRIM_GAP).min(1.0);
+                    trim_end = norm.clamp(min_end, 1.0);
                 }
                 TrimDragHandle::None => {}
             }
             draft.trim_start = trim_start;
             draft.trim_end = trim_end;
         }
-    } else if !resp.dragged() {
+    }
+    if !primary_dragged {
         active_handle = TrimDragHandle::None;
     }
 
@@ -1062,18 +1079,24 @@ fn render_shortcut_picker(
     let mut changed = false;
 
     if *recording {
-        match hotkeys::capture_egui_shortcut(ctx) {
-            ShortcutCapture::Captured(captured) => {
-                *recording = false;
-                *shortcut_input = captured.clone();
-                *shortcut_value = Some(captured);
-                *validation_error = None;
-                changed = true;
+        if ctx.wants_keyboard_input() {
+            // User focused another TextEdit (e.g. Title, URL, or Theme Preset); stop recording
+            // so typing is not hijacked as a global shortcut.
+            *recording = false;
+        } else {
+            match hotkeys::capture_egui_shortcut(ctx) {
+                ShortcutCapture::Captured(captured) => {
+                    *recording = false;
+                    *shortcut_input = captured.clone();
+                    *shortcut_value = Some(captured);
+                    *validation_error = None;
+                    changed = true;
+                }
+                ShortcutCapture::Cancelled => {
+                    *recording = false;
+                }
+                ShortcutCapture::Idle => {}
             }
-            ShortcutCapture::Cancelled => {
-                *recording = false;
-            }
-            ShortcutCapture::Idle => {}
         }
     }
 
@@ -1769,6 +1792,22 @@ fn render_settings_modal(
     if !open {
         outcome.close_modal = true;
     }
+
+    if outcome.close_modal || outcome.toggle_midi_learn {
+        clear_settings_temp_state(ctx);
+    }
+}
+
+fn clear_settings_temp_state(ctx: &egui::Context) {
+    ctx.data_mut(|d| {
+        d.remove::<Option<GlobalHotkeySlot>>(egui::Id::new("wawefx_settings_hotkey_rec_slot"));
+        d.remove::<Option<String>>(egui::Id::new("wawefx_settings_hotkey_note"));
+        d.remove::<Option<String>>(egui::Id::new("wawefx_open_data_dir_err"));
+        for tag in ["stop", "pitch_up", "pitch_down", "pitch_reset"] {
+            d.remove::<String>(egui::Id::new(("wawefx_ghk_input", tag)));
+            d.remove::<Option<String>>(egui::Id::new(("wawefx_ghk_err", tag)));
+        }
+    });
 }
 
 fn virtual_mic_output_tip() -> &'static str {
@@ -2455,5 +2494,62 @@ mod tests {
             find_preferred_virtual_mic_output(&mac_list).as_deref(),
             Some("BlackHole 2ch")
         );
+    }
+
+    #[test]
+    fn clear_settings_temp_state_removes_stale_hotkey_recording_and_errors() {
+        use super::{GlobalHotkeySlot, clear_settings_temp_state};
+        use eframe::egui;
+
+        let ctx = egui::Context::default();
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                egui::Id::new("wawefx_settings_hotkey_rec_slot"),
+                Some(GlobalHotkeySlot::StopAll),
+            );
+            d.insert_temp(
+                egui::Id::new("wawefx_settings_hotkey_note"),
+                Some("Unbound".to_string()),
+            );
+            d.insert_temp(
+                egui::Id::new("wawefx_open_data_dir_err"),
+                Some("io error".to_string()),
+            );
+            d.insert_temp(
+                egui::Id::new(("wawefx_ghk_input", "stop")),
+                "Ctrl+Bogus".to_string(),
+            );
+            d.insert_temp(
+                egui::Id::new(("wawefx_ghk_err", "stop")),
+                Some("Unsupported key".to_string()),
+            );
+        });
+
+        clear_settings_temp_state(&ctx);
+
+        ctx.data(|d| {
+            assert!(
+                d.get_temp::<Option<GlobalHotkeySlot>>(egui::Id::new(
+                    "wawefx_settings_hotkey_rec_slot"
+                ))
+                .is_none()
+            );
+            assert!(
+                d.get_temp::<Option<String>>(egui::Id::new("wawefx_settings_hotkey_note"))
+                    .is_none()
+            );
+            assert!(
+                d.get_temp::<Option<String>>(egui::Id::new("wawefx_open_data_dir_err"))
+                    .is_none()
+            );
+            assert!(
+                d.get_temp::<String>(egui::Id::new(("wawefx_ghk_input", "stop")))
+                    .is_none()
+            );
+            assert!(
+                d.get_temp::<Option<String>>(egui::Id::new(("wawefx_ghk_err", "stop")))
+                    .is_none()
+            );
+        });
     }
 }

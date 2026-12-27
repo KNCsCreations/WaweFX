@@ -157,5 +157,7 @@ fn paint_badge_pill(
         pill_rect.center().x - galley.size().x * 0.5,
         pill_rect.center().y - galley.size().y * 0.5,
     );
-    painter.galley(text_pos, galley, fg);
+    painter
+        .with_clip_rect(pill_rect)
+        .galley(text_pos, galley, fg);
 }

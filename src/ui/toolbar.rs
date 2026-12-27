@@ -58,7 +58,10 @@ pub fn render_toolbar(
 
     let x0 = bar_rect.min.x;
     let y0 = bar_rect.min.y;
-    let has_selection = config.selected_sound_id.is_some();
+    let has_selection = config
+        .selected_sound_id
+        .as_deref()
+        .is_some_and(|id| config.sounds.iter().any(|s| s.id == id));
     let is_playing = audio.is_playing();
     let is_dj_mode = config.active_mode == AppMode::DjMode;
 
@@ -322,6 +325,8 @@ pub fn render_toolbar(
         ) {
             action.seeked = true;
         }
+    } else {
+        clear_timeline_scrub_state(ui, audio);
     }
 
     // --- Left Volume Gauge Knob (Mic Stream Volume) ---
@@ -730,6 +735,27 @@ fn format_mm_ss(secs: f32) -> String {
     format!("{:02}:{:02}", total / 60, total % 60)
 }
 
+#[derive(Clone, Copy, Default)]
+struct TimelineScrubState {
+    active: bool,
+    was_playing: bool,
+    target_progress: f32,
+}
+
+fn timeline_scrub_key() -> egui::Id {
+    egui::Id::new("tb_timeline_scrub_state")
+}
+
+/// Ensures soundboard playback is never left paused if the timeline seek bar is hidden or disabled mid-drag.
+fn clear_timeline_scrub_state(ui: &egui::Ui, audio: &AudioEngine) {
+    let key = timeline_scrub_key();
+    let scrub: TimelineScrubState = ui.data(|d| d.get_temp(key)).unwrap_or_default();
+    if scrub.active {
+        audio.set_scrub_paused(false);
+        ui.data_mut(|d| d.insert_temp(key, TimelineScrubState::default()));
+    }
+}
+
 fn paint_timeline_seek_bar(
     ui: &mut egui::Ui,
     rect: Rect,
@@ -765,25 +791,24 @@ fn paint_timeline_seek_bar(
     let track_max_x = (rect.max.x - thumb_r).max(track_min_x + 1.0);
     let cy = rect.center().y;
 
-    #[derive(Clone, Copy, Default)]
-    struct TimelineScrubState {
-        active: bool,
-        was_playing: bool,
-        target_progress: f32,
-    }
-
-    let scrub_key = egui::Id::new("tb_timeline_scrub_state");
+    let scrub_key = timeline_scrub_key();
     let mut scrub: TimelineScrubState = ui.data(|d| d.get_temp(scrub_key)).unwrap_or_default();
     let pointer_to_progress = |px: f32| ((px - track_min_x) / (track_max_x - track_min_x)).clamp(0.0, 1.0);
 
     let live_progress = if is_playing {
-        audio.playback_progress().clamp(0.0, 1.0)
+        let p = audio.playback_progress();
+        if p.is_finite() { p.clamp(0.0, 1.0) } else { 0.0 }
     } else {
         0.0
     };
     let mut progress = live_progress;
 
-    if resp.drag_started() {
+    if !ui.is_enabled() {
+        if scrub.active {
+            audio.set_scrub_paused(false);
+            scrub = TimelineScrubState::default();
+        }
+    } else if resp.drag_started_by(egui::PointerButton::Primary) {
         let t = resp
             .interact_pointer_pos()
             .map(|p| pointer_to_progress(p.x))
@@ -797,14 +822,14 @@ fn paint_timeline_seek_bar(
             audio.set_scrub_paused(true);
             progress = t;
         }
-    } else if scrub.active && resp.dragged() {
+    } else if scrub.active && resp.dragged_by(egui::PointerButton::Primary) {
         if let Some(pointer) = resp.interact_pointer_pos() {
             scrub.target_progress = pointer_to_progress(pointer.x);
         }
         if scrub.was_playing {
             progress = scrub.target_progress;
         }
-    } else if scrub.active && (resp.drag_stopped() || !resp.dragged()) {
+    } else if scrub.active && (resp.drag_stopped() || !resp.dragged_by(egui::PointerButton::Primary)) {
         if let Some(pointer) = resp.interact_pointer_pos() {
             scrub.target_progress = pointer_to_progress(pointer.x);
         }
@@ -914,20 +939,11 @@ pub fn render_vertical_pitch_panel(
     let min_y = slider_top + thumb_r;
     let max_y = (slider_bottom - thumb_r).max(min_y + 1.0);
 
-    let learn_handled = midi_learn::handle_learn_response(
-        ui,
-        track_rect.expand(4.0),
-        &resp,
-        MidiTarget::MasterPitch,
-        midi_learn,
-        &mut learn_out,
-    );
-
-    if !learn_handled {
+    if !midi_learn.active {
         if resp.double_clicked() || resp.secondary_clicked() {
             config.audio.playback_speed = 1.0;
             changed = true;
-        } else if (resp.dragged() || resp.clicked())
+        } else if (resp.dragged_by(egui::PointerButton::Primary) || resp.clicked())
             && let Some(pointer) = resp.interact_pointer_pos()
         {
             // Bottom = 0.5x (norm 0.0), Top = 2.0x (norm 1.0)
@@ -1007,6 +1023,16 @@ pub fn render_vertical_pitch_panel(
         );
     }
     painter.circle_filled(thumb_center, thumb_r, accent);
+
+    // Paint MIDI Learn overlay & badge on top of the slider track and thumb.
+    midi_learn::handle_learn_response(
+        ui,
+        track_rect.expand(4.0),
+        &resp,
+        MidiTarget::MasterPitch,
+        midi_learn,
+        &mut learn_out,
+    );
 
     // Speed label (clickable to reset 1.0x)
     let label_rect = Rect::from_center_size(Pos2::new(cx, bottom_label_y), Vec2::new(40.0, 18.0));
@@ -1382,4 +1408,39 @@ fn brighten_color(color: Color32, amount: u8) -> Color32 {
 #[allow(dead_code)]
 fn _unused_stroke_kind_check() -> StrokeKind {
     StrokeKind::Inside
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::AudioRoutingConfig;
+
+    #[test]
+    fn clear_timeline_scrub_state_resets_active_drag_state() {
+        let ctx = egui::Context::default();
+        let audio = AudioEngine::new(&AudioRoutingConfig::default());
+        let key = timeline_scrub_key();
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                key,
+                TimelineScrubState {
+                    active: true,
+                    was_playing: true,
+                    target_progress: 0.42,
+                },
+            );
+        });
+        audio.set_scrub_paused(true);
+
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                clear_timeline_scrub_state(ui, &audio);
+            });
+        });
+
+        let after: TimelineScrubState = ctx.data(|d| d.get_temp(key)).unwrap_or_default();
+        assert!(!after.active);
+        assert!(!after.was_playing);
+        assert_eq!(after.target_progress, 0.0);
+    }
 }
