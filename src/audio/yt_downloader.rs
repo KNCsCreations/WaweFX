@@ -575,7 +575,7 @@ fn run_yt_dlp_cmd(
     args: &[&OsStr],
     child_path: &OsString,
 ) -> Result<Output, String> {
-    let resolved_yt_dlp = fs::canonicalize(yt_dlp).unwrap_or_else(|_| yt_dlp.to_path_buf());
+    let resolved_yt_dlp = std::path::absolute(yt_dlp).unwrap_or_else(|_| yt_dlp.to_path_buf());
     let mut cmd = Command::new(&resolved_yt_dlp);
     cmd.args(args)
         .current_dir(work_dir)
@@ -595,7 +595,7 @@ fn run_yt_dlp_mp3(
     url: &str,
     child_path: &OsString,
 ) -> Result<Output, String> {
-    let resolved_ffmpeg = fs::canonicalize(ffmpeg_bin).unwrap_or_else(|_| ffmpeg_bin.to_path_buf());
+    let resolved_ffmpeg = std::path::absolute(ffmpeg_bin).unwrap_or_else(|_| ffmpeg_bin.to_path_buf());
     let ffmpeg_loc = resolve_ffmpeg_location(&resolved_ffmpeg);
     run_yt_dlp_cmd(
         yt_dlp,
@@ -1507,6 +1507,15 @@ mod tests {
         assert_eq!(
             super::resolve_ffmpeg_location(std::path::Path::new("C:/tools/ffmpeg.exe")),
             std::path::Path::new("C:/tools")
+        );
+
+        let rel_ffmpeg = std::path::Path::new("tools/ffmpeg.exe");
+        let abs_ffmpeg = std::path::absolute(rel_ffmpeg).expect("absolute path");
+        let abs_loc = super::resolve_ffmpeg_location(&abs_ffmpeg);
+        assert!(abs_loc.is_absolute(), "expected absolute dir: {abs_loc:?}");
+        assert!(
+            !abs_loc.to_string_lossy().starts_with(r"\\?\"),
+            "must not emit verbatim Windows prefix: {abs_loc:?}"
         );
 
         let bin_dir = PathBuf::from("C:/WaweFX/bin");

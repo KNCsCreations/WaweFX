@@ -382,7 +382,11 @@ impl StereoBiquad {
 
     #[inline]
     fn flush_denormal(x: f64) -> f64 {
-        if x.abs() < 1e-18 { 0.0 } else { x }
+        if !x.is_finite() || x.abs() < 1e-18 {
+            0.0
+        } else {
+            x
+        }
     }
 
     #[inline]
@@ -439,6 +443,15 @@ impl StereoBiquad {
         self.y1_r = out_r;
 
         (out_l, out_r)
+    }
+}
+
+#[inline]
+fn flush_f32(x: f32) -> f32 {
+    if !x.is_finite() || x.abs() < 1e-15 {
+        0.0
+    } else {
+        x
     }
 }
 
@@ -514,6 +527,8 @@ impl StereoEchoOut {
 
     #[inline]
     fn process(&mut self, in_l: f32, in_r: f32, echo_out: bool, delay_secs: f32) -> (f32, f32) {
+        let in_l = if in_l.is_finite() { in_l } else { 0.0 };
+        let in_r = if in_r.is_finite() { in_r } else { 0.0 };
         // Fast pass-through while inactive, keeping the circular buffer primed for Echo Out.
         if !echo_out && self.wet_gain <= 1e-5 && (self.dry_gain - 1.0).abs() <= 1e-5 {
             self.dry_gain = 1.0;
@@ -533,23 +548,24 @@ impl StereoEchoOut {
         self.dry_gain += (target_dry - self.dry_gain).clamp(-self.smooth_step, self.smooth_step);
         self.wet_gain += (target_wet - self.wet_gain).clamp(-self.smooth_step, self.smooth_step);
 
+        let delay_secs = if delay_secs.is_finite() {
+            delay_secs
+        } else {
+            ECHO_DEFAULT_SECS
+        };
         let delay_frames = (delay_secs.clamp(0.05, ECHO_MAX_SECS - 0.05) as f64) * self.sample_rate;
         let (dl, dr) = self.read_interpolated(delay_frames);
+        let dl = flush_f32(dl);
+        let dr = flush_f32(dr);
 
-        self.damp_l += self.damp_alpha * (dl - self.damp_l);
-        self.damp_r += self.damp_alpha * (dr - self.damp_r);
-        if self.damp_l.abs() < 1e-15 {
-            self.damp_l = 0.0;
-        }
-        if self.damp_r.abs() < 1e-15 {
-            self.damp_r = 0.0;
-        }
+        self.damp_l = flush_f32(self.damp_l + self.damp_alpha * (dl - self.damp_l));
+        self.damp_r = flush_f32(self.damp_r + self.damp_alpha * (dr - self.damp_r));
 
         // When Echo Out is active, mute incoming dry send into the delay buffer while recirculating tail.
         let dry_feed_l = in_l * self.dry_gain;
         let dry_feed_r = in_r * self.dry_gain;
-        let fb_l = (dry_feed_l + self.damp_l * ECHO_FEEDBACK).clamp(-2.0, 2.0);
-        let fb_r = (dry_feed_r + self.damp_r * ECHO_FEEDBACK).clamp(-2.0, 2.0);
+        let fb_l = flush_f32((dry_feed_l + self.damp_l * ECHO_FEEDBACK).clamp(-2.0, 2.0));
+        let fb_r = flush_f32((dry_feed_r + self.damp_r * ECHO_FEEDBACK).clamp(-2.0, 2.0));
 
         let wbase = self.write_idx * 2;
         self.buffer[wbase] = fb_l;
@@ -559,14 +575,11 @@ impl StereoEchoOut {
         let wet_l = dl * self.wet_gain;
         let wet_r = dr * self.wet_gain;
         let peak = wet_l.abs().max(wet_r.abs());
-        self.tail_peak = if peak >= self.tail_peak {
+        self.tail_peak = flush_f32(if peak >= self.tail_peak {
             peak
         } else {
             self.tail_peak * 0.999 + peak * 0.001
-        };
-        if self.tail_peak < 1e-15 {
-            self.tail_peak = 0.0;
-        }
+        });
 
         (in_l * self.dry_gain + wet_l, in_r * self.dry_gain + wet_r)
     }
@@ -624,20 +637,21 @@ impl DeckDspChain {
 
     /// Updates biquad target coefficients only when EQ or Filter parameters change.
     pub fn update_targets(&mut self, params: &DeckDspParams) {
+        let safe_db = |db: f32| if db.is_finite() { db.clamp(EQ_MIN_DB, EQ_MAX_DB) } else { 0.0 };
         let eff_high = if params.kill_high {
             EQ_KILL_DB
         } else {
-            params.eq_high_db.clamp(EQ_MIN_DB, EQ_MAX_DB)
+            safe_db(params.eq_high_db)
         };
         let eff_mid = if params.kill_mid {
             EQ_KILL_DB
         } else {
-            params.eq_mid_db.clamp(EQ_MIN_DB, EQ_MAX_DB)
+            safe_db(params.eq_mid_db)
         };
         let eff_low = if params.kill_low {
             EQ_KILL_DB
         } else {
-            params.eq_low_db.clamp(EQ_MIN_DB, EQ_MAX_DB)
+            safe_db(params.eq_low_db)
         };
 
         if (eff_low - self.last_eq_low).abs() > 0.01 {
@@ -663,7 +677,11 @@ impl DeckDspChain {
             ));
         }
 
-        let f = params.filter.clamp(-1.0, 1.0);
+        let f = if params.filter.is_finite() {
+            params.filter.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
         self.filter_val = f;
         if (f - self.last_filter).abs() > 0.002 {
             self.last_filter = f;
@@ -691,6 +709,8 @@ impl DeckDspChain {
     /// Runs the pre-fader 3-band EQ + bi-directional LPF/HPF filter.
     #[inline]
     pub fn process_pre_fader(&mut self, l: f32, r: f32) -> (f32, f32) {
+        let l = if l.is_finite() { l } else { 0.0 };
+        let r = if r.is_finite() { r } else { 0.0 };
         let (mut xl, mut xr) = self.eq_low.process(l as f64, r as f64);
         (xl, xr) = self.eq_mid.process(xl, xr);
         (xl, xr) = self.eq_high.process(xl, xr);
@@ -748,13 +768,11 @@ impl CombFilter {
 
     #[inline]
     fn process(&mut self, input: f32, feedback: f32, damp: f32) -> f32 {
-        let out = self.buffer[self.idx];
-        self.filter_store = out * (1.0 - damp) + self.filter_store * damp;
-        if self.filter_store.abs() < 1e-15 {
-            self.filter_store = 0.0;
-        }
-        let next = (input + self.filter_store * feedback).clamp(-4.0, 4.0);
-        self.buffer[self.idx] = if next.abs() < 1e-15 { 0.0 } else { next };
+        let input = if input.is_finite() { input } else { 0.0 };
+        let out = flush_f32(self.buffer[self.idx]);
+        self.filter_store = flush_f32(out * (1.0 - damp) + self.filter_store * damp);
+        let next = flush_f32((input + self.filter_store * feedback).clamp(-4.0, 4.0));
+        self.buffer[self.idx] = next;
         self.idx += 1;
         if self.idx >= self.buffer.len() {
             self.idx = 0;
@@ -785,10 +803,11 @@ impl AllpassFilter {
     #[inline]
     fn process(&mut self, input: f32) -> f32 {
         const ALLPASS_FEEDBACK: f32 = 0.5;
-        let buf_out = self.buffer[self.idx];
+        let input = if input.is_finite() { input } else { 0.0 };
+        let buf_out = flush_f32(self.buffer[self.idx]);
         let out = -input + buf_out;
-        let next = (input + buf_out * ALLPASS_FEEDBACK).clamp(-4.0, 4.0);
-        self.buffer[self.idx] = if next.abs() < 1e-15 { 0.0 } else { next };
+        let next = flush_f32((input + buf_out * ALLPASS_FEEDBACK).clamp(-4.0, 4.0));
+        self.buffer[self.idx] = next;
         self.idx += 1;
         if self.idx >= self.buffer.len() {
             self.idx = 0;
@@ -930,6 +949,8 @@ impl StereoBeatEcho {
     /// Processes one stereo frame synced to `delay_secs`, returning the wet-only echo signal.
     #[inline]
     pub fn process_sample(&mut self, in_l: f32, in_r: f32, delay_secs: f32) -> (f32, f32) {
+        let in_l = if in_l.is_finite() { in_l } else { 0.0 };
+        let in_r = if in_r.is_finite() { in_r } else { 0.0 };
         let min_frames = (self.sample_rate * 0.04).max(1.0);
         let max_frames = (self.capacity_frames - 2) as f64;
         let target_frames = (delay_secs as f64 * self.sample_rate).clamp(min_frames, max_frames);
@@ -955,23 +976,17 @@ impl StereoBeatEcho {
 
         let b0 = i0 * 2;
         let b1 = i1 * 2;
-        let dl = self.buffer[b0] + frac * (self.buffer[b1] - self.buffer[b0]);
-        let dr = self.buffer[b0 + 1] + frac * (self.buffer[b1 + 1] - self.buffer[b0 + 1]);
+        let dl = flush_f32(self.buffer[b0] + frac * (self.buffer[b1] - self.buffer[b0]));
+        let dr = flush_f32(self.buffer[b0 + 1] + frac * (self.buffer[b1 + 1] - self.buffer[b0 + 1]));
 
-        self.damp_l += self.damp_alpha * (dl - self.damp_l);
-        self.damp_r += self.damp_alpha * (dr - self.damp_r);
-        if self.damp_l.abs() < 1e-15 {
-            self.damp_l = 0.0;
-        }
-        if self.damp_r.abs() < 1e-15 {
-            self.damp_r = 0.0;
-        }
+        self.damp_l = flush_f32(self.damp_l + self.damp_alpha * (dl - self.damp_l));
+        self.damp_r = flush_f32(self.damp_r + self.damp_alpha * (dr - self.damp_r));
 
-        let fb_l = (in_l + self.damp_l * ECHO_FEEDBACK).clamp(-2.0, 2.0);
-        let fb_r = (in_r + self.damp_r * ECHO_FEEDBACK).clamp(-2.0, 2.0);
+        let fb_l = flush_f32((in_l + self.damp_l * ECHO_FEEDBACK).clamp(-2.0, 2.0));
+        let fb_r = flush_f32((in_r + self.damp_r * ECHO_FEEDBACK).clamp(-2.0, 2.0));
         let wbase = self.write_idx * 2;
-        self.buffer[wbase] = if fb_l.abs() < 1e-15 { 0.0 } else { fb_l };
-        self.buffer[wbase + 1] = if fb_r.abs() < 1e-15 { 0.0 } else { fb_r };
+        self.buffer[wbase] = fb_l;
+        self.buffer[wbase + 1] = fb_r;
         self.write_idx += 1;
         if self.write_idx >= self.capacity_frames {
             self.write_idx = 0;
@@ -1040,6 +1055,8 @@ impl StereoFxUnit {
     /// Processes one stereo frame with zero heap allocations.
     #[inline]
     pub fn process(&mut self, in_l: f32, in_r: f32, params: &FxUnitParams, bpm: f32) -> (f32, f32) {
+        let in_l = if in_l.is_finite() { in_l } else { 0.0 };
+        let in_r = if in_r.is_finite() { in_r } else { 0.0 };
         if params.effect != self.last_effect {
             self.reverb.reset();
             self.echo.reset();
@@ -1047,7 +1064,11 @@ impl StereoFxUnit {
             self.last_effect = params.effect;
         }
 
-        let target_wet = params.wet.clamp(0.0, 1.0);
+        let target_wet = if params.wet.is_finite() {
+            params.wet.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         if !params.enabled && self.engage_gain <= 1e-5 && self.tail_peak <= 1e-4 {
             self.engage_gain = 0.0;
             self.tail_peak = 0.0;
@@ -1066,7 +1087,14 @@ impl StereoFxUnit {
         let send_r = in_r * self.engage_gain;
 
         let (wet_l, wet_r) = match params.effect {
-            FxEffectType::Reverb => self.reverb.process_sample(send_l, send_r, params.decay),
+            FxEffectType::Reverb => {
+                let safe_decay = if params.decay.is_finite() {
+                    params.decay
+                } else {
+                    0.5
+                };
+                self.reverb.process_sample(send_l, send_r, safe_decay)
+            }
             FxEffectType::Echo => {
                 let delay_secs = Self::echo_delay_secs(bpm, params.echo_beats);
                 self.echo.process_sample(send_l, send_r, delay_secs)
@@ -1074,14 +1102,11 @@ impl StereoFxUnit {
         };
 
         let peak = wet_l.abs().max(wet_r.abs());
-        self.tail_peak = if peak >= self.tail_peak {
+        self.tail_peak = flush_f32(if peak >= self.tail_peak {
             peak
         } else {
             self.tail_peak * 0.999 + peak * 0.001
-        };
-        if self.tail_peak < 1e-15 {
-            self.tail_peak = 0.0;
-        }
+        });
 
         let w = self.wet_smooth;
         let dry_scale = 1.0 - 0.35 * w * self.engage_gain;
@@ -1303,5 +1328,39 @@ mod tests {
             prev = l;
         }
         assert!(max_delta < 0.12, "FX engage toggle should ramp smoothly, max_delta={max_delta}");
+    }
+
+    #[test]
+    fn dsp_and_fx_units_recover_cleanly_from_non_finite_inputs() {
+        let mut dsp = DeckDspChain::new(48_000.0);
+        dsp.update_targets(&DeckDspParams {
+            eq_high_db: f32::NAN,
+            eq_mid_db: f32::INFINITY,
+            eq_low_db: f32::NEG_INFINITY,
+            filter: f32::NAN,
+            echo_out: true,
+            echo_delay_secs: f32::NAN,
+            ..Default::default()
+        });
+        let (pl, pr) = dsp.process_pre_fader(f32::NAN, f32::INFINITY);
+        assert!(pl.is_finite() && pr.is_finite());
+        let (el, er) = dsp.process_post_fader(f32::NAN, f32::NEG_INFINITY, true, f32::NAN);
+        assert!(el.is_finite() && er.is_finite());
+
+        for effect in [FxEffectType::Reverb, FxEffectType::Echo] {
+            let mut fx = StereoFxUnit::new(48_000.0);
+            let params = FxUnitParams {
+                enabled: true,
+                effect,
+                wet: f32::NAN,
+                decay: f32::NAN,
+                echo_beats: f32::NAN,
+                ..FxUnitParams::default_for(FxUnitId::Fx1)
+            };
+            let (l, r) = fx.process(f32::NAN, f32::INFINITY, &params, f32::NAN);
+            assert!(l.is_finite() && r.is_finite());
+            let (l2, r2) = fx.process(0.25, -0.25, &params, 128.0);
+            assert!(l2.is_finite() && r2.is_finite());
+        }
     }
 }

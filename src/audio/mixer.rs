@@ -1555,6 +1555,15 @@ impl StreamDeckState {
         let slip_step = effective_rate * base_rate_step;
         if self.launch_wait_frames > slip_step * 0.5 {
             self.launch_wait_frames -= slip_step;
+            if echo_active {
+                let master = self.dsp.process_post_fader(
+                    0.0,
+                    0.0,
+                    dsp_params.echo_out,
+                    dsp_params.echo_delay_secs,
+                );
+                return ((0.0, 0.0), master, 0.0);
+            }
             return ((0.0, 0.0), (0.0, 0.0), 0.0);
         }
         self.launch_wait_frames = 0.0;
@@ -2262,6 +2271,9 @@ impl AudioBackend for SoftwareMixerBackend {
     }
 
     fn seek_relative_secs(&self, delta_secs: f32) {
+        if !delta_secs.is_finite() {
+            return;
+        }
         let frame_count = self.shared.active_frame_count.load(Ordering::Acquire);
         if frame_count == 0 || !self.shared.is_playing.load(Ordering::Acquire) {
             return;
@@ -2286,6 +2298,9 @@ impl AudioBackend for SoftwareMixerBackend {
     }
 
     fn seek_to_progress(&self, progress: f32) {
+        if !progress.is_finite() {
+            return;
+        }
         let frame_count = self.shared.active_frame_count.load(Ordering::Acquire);
         if frame_count == 0 || !self.shared.is_playing.load(Ordering::Acquire) {
             return;
@@ -2312,6 +2327,9 @@ impl AudioBackend for SoftwareMixerBackend {
     }
 
     fn set_speed(&self, speed: f32) {
+        if !speed.is_finite() {
+            return;
+        }
         let clamped = speed.clamp(MIN_PLAYBACK_SPEED, MAX_PLAYBACK_SPEED);
         self.shared
             .speed_bits
@@ -2323,6 +2341,9 @@ impl AudioBackend for SoftwareMixerBackend {
     }
 
     fn set_mic_volume(&self, volume: f32) {
+        if !volume.is_finite() {
+            return;
+        }
         let clamped = volume.clamp(MIN_STREAM_VOLUME, MAX_STREAM_VOLUME);
         self.shared
             .mic_volume_bits
@@ -2334,6 +2355,9 @@ impl AudioBackend for SoftwareMixerBackend {
     }
 
     fn set_headphones_volume(&self, volume: f32) {
+        if !volume.is_finite() {
+            return;
+        }
         let clamped = volume.clamp(MIN_STREAM_VOLUME, MAX_STREAM_VOLUME);
         self.shared
             .headphones_volume_bits
@@ -2472,6 +2496,7 @@ impl AudioBackend for SoftwareMixerBackend {
         self.shared.sync_follower.store(SYNC_OFF, Ordering::Release);
         let state = &self.shared.decks[deck.index()];
         state.is_playing.store(false, Ordering::Release);
+        state.loop_enabled.store(false, Ordering::Release);
         state.total_frames.store(0, Ordering::Release);
         state.trim_start_frame.store(0, Ordering::Release);
         state.trim_end_frame.store(0, Ordering::Release);
@@ -2510,6 +2535,9 @@ impl AudioBackend for SoftwareMixerBackend {
         if let Ok(mut guard) = state.loaded_sound.write() {
             *guard = None;
         }
+        state
+            .load_seek_epoch
+            .store(state.seek_epoch.load(Ordering::Acquire), Ordering::Release);
         state.load_epoch.fetch_add(1, Ordering::AcqRel);
     }
 
@@ -2586,6 +2614,9 @@ impl AudioBackend for SoftwareMixerBackend {
     }
 
     fn deck_seek(&self, deck: DeckId, seconds: f32) {
+        if !seconds.is_finite() {
+            return;
+        }
         let state = &self.shared.decks[deck.index()];
         let total = state.total_frames.load(Ordering::Acquire);
         if total == 0 {
@@ -2877,6 +2908,9 @@ impl AudioBackend for SoftwareMixerBackend {
     }
 
     fn deck_set_gain(&self, deck: DeckId, gain: f32) {
+        if !gain.is_finite() {
+            return;
+        }
         let clamped = gain.clamp(DECK_MIN_GAIN, DECK_MAX_GAIN);
         self.shared.decks[deck.index()]
             .gain_bits
@@ -2941,6 +2975,9 @@ impl AudioBackend for SoftwareMixerBackend {
     }
 
     fn deck_set_eq(&self, deck: DeckId, band: EqBand, db: f32) {
+        if !db.is_finite() {
+            return;
+        }
         let clamped = db.clamp(EQ_MIN_DB, EQ_MAX_DB);
         let state = &self.shared.decks[deck.index()];
         match band {
@@ -2962,6 +2999,9 @@ impl AudioBackend for SoftwareMixerBackend {
     }
 
     fn deck_set_filter(&self, deck: DeckId, value: f32) {
+        if !value.is_finite() {
+            return;
+        }
         let clamped = value.clamp(-1.0, 1.0);
         self.shared.decks[deck.index()]
             .filter_bits
@@ -3092,6 +3132,9 @@ impl AudioBackend for SoftwareMixerBackend {
     }
 
     fn set_crossfader(&self, value: f32) {
+        if !value.is_finite() {
+            return;
+        }
         let clamped = value.clamp(-1.0, 1.0);
         self.shared
             .crossfader_bits
@@ -5771,6 +5814,55 @@ mod tests {
         assert_eq!(resolve_fx_bpm(FxRoute::DeckB, [Some(140.0), Some(128.0)], [true, false]), 128.0);
         assert_eq!(resolve_fx_bpm(FxRoute::Master, [Some(140.0), Some(128.0)], [false, true]), 128.0);
         assert_eq!(resolve_fx_bpm(FxRoute::Master, [None, None], [false, false]), 120.0);
+    }
+
+    #[test]
+    fn non_finite_mixer_setters_are_ignored_and_unload_resets_loop() {
+        let backend = SoftwareMixerBackend::new(&AudioRoutingConfig::default());
+        backend.set_speed(1.25);
+        backend.set_mic_volume(0.8);
+        backend.set_headphones_volume(0.9);
+        backend.set_crossfader(-0.5);
+        backend.deck_set_gain(DeckId::A, 0.7);
+        backend.deck_set_eq(DeckId::A, EqBand::High, -6.0);
+        backend.deck_set_filter(DeckId::A, 0.35);
+
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            backend.set_speed(bad);
+            backend.set_mic_volume(bad);
+            backend.set_headphones_volume(bad);
+            backend.set_crossfader(bad);
+            backend.deck_set_gain(DeckId::A, bad);
+            backend.deck_set_eq(DeckId::A, EqBand::High, bad);
+            backend.deck_set_filter(DeckId::A, bad);
+            backend.deck_seek(DeckId::A, bad);
+            backend.seek_relative_secs(bad);
+            backend.seek_to_progress(bad);
+        }
+
+        assert_eq!(backend.speed(), 1.25);
+        assert_eq!(backend.mic_volume(), 0.8);
+        assert_eq!(backend.headphones_volume(), 0.9);
+        assert_eq!(backend.crossfader(), -0.5);
+        let snap = backend.deck_snapshot(DeckId::A);
+        assert_eq!(snap.gain, 0.7);
+        assert_eq!(snap.eq_high_db, -6.0);
+        assert_eq!(snap.filter, 0.35);
+
+        let sound = Arc::new(ActiveSoundData {
+            id: "u1".to_string(),
+            title: "Unload".to_string(),
+            samples: Arc::new(vec![0.1; 4_800]),
+            frame_count: 2_400,
+            trim_start_frame: 0,
+            trim_end_frame: 2_400,
+            volume_trim: 1.0,
+        });
+        backend.deck_load(DeckId::A, sound);
+        backend.deck_toggle_loop(DeckId::A);
+        assert!(backend.deck_snapshot(DeckId::A).loop_enabled);
+        backend.deck_unload(DeckId::A);
+        assert!(!backend.deck_snapshot(DeckId::A).loop_enabled);
     }
 }
 

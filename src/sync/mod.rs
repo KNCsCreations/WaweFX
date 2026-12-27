@@ -1004,6 +1004,13 @@ impl SyncServerHandle {
         if let Ok(mut wf) = self.shared.dj_waveform_cache.write() {
             wf.remove(sound_id);
         }
+        if let Ok(mut sent) = self.shared.last_sent_deck_tracks.lock() {
+            for slot in sent.iter_mut() {
+                if slot.as_deref() == Some(sound_id) {
+                    *slot = None;
+                }
+            }
+        }
     }
 
     /// Drains queued remote changes so the desktop UI can sync `AppConfig` and save to disk.
@@ -1395,6 +1402,11 @@ async fn handle_ws_client(mut socket: WebSocket, shared: Arc<SyncShared>) {
                         {
                             break;
                         }
+                        if let Some(dj_latest) = shared.latest_dj_event_json()
+                            && socket.send(Message::Text(Utf8Bytes::from(dj_latest))).await.is_err()
+                        {
+                            break;
+                        }
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
@@ -1511,11 +1523,17 @@ fn handle_ws_command_with_holds(
             shared.broadcast_playback_tick();
         }
         RemoteCommand::Seek { progress } => {
+            if !progress.is_finite() {
+                return;
+            }
             shared.audio.seek_to_progress(progress);
             shared.request_desktop_repaint();
             shared.broadcast_playback_tick();
         }
         RemoteCommand::SetPitch { speed } => {
+            if !speed.is_finite() {
+                return;
+            }
             let clamped = speed.clamp(MIN_PLAYBACK_SPEED, MAX_PLAYBACK_SPEED);
             shared.audio.set_speed(clamped);
             shared.push_desktop_notice(DesktopSyncNotice::SetPitch(clamped));
@@ -1683,6 +1701,9 @@ fn handle_ws_command_with_holds(
             }
         }
         RemoteCommand::DjSeek { deck, position_sec } => {
+            if !position_sec.is_finite() {
+                return;
+            }
             if let Some(deck_id) = parse_deck(&deck) {
                 shared.audio.deck_seek(deck_id, position_sec);
                 shared.broadcast_dj_state();
@@ -1690,6 +1711,9 @@ fn handle_ws_command_with_holds(
             }
         }
         RemoteCommand::DjSetPitch { deck, pitch } => {
+            if !pitch.is_finite() {
+                return;
+            }
             if let Some(deck_id) = parse_deck(&deck) {
                 shared.audio.deck_set_pitch(deck_id, pitch);
                 shared.broadcast_dj_state();
@@ -1829,15 +1853,19 @@ fn handle_ws_command_with_holds(
         }
         RemoteCommand::DjLoopRoll { deck, beats } => {
             if let Some(deck_id) = parse_deck(&deck) {
+                let sanitized = beats.filter(|b| b.is_finite() && *b > 0.0);
                 if let Some(h) = holds {
-                    h.held_roll[deck_id.index()] = beats.is_some();
+                    h.held_roll[deck_id.index()] = sanitized.is_some();
                 }
-                shared.audio.deck_set_loop_roll(deck_id, beats);
+                shared.audio.deck_set_loop_roll(deck_id, sanitized);
                 shared.broadcast_dj_state();
                 shared.request_desktop_repaint();
             }
         }
         RemoteCommand::DjSetEq { deck, band, db } => {
+            if !db.is_finite() {
+                return;
+            }
             if let (Some(deck_id), Some(eq_band)) = (parse_deck(&deck), parse_eq_band(&band)) {
                 shared
                     .audio
@@ -1854,6 +1882,9 @@ fn handle_ws_command_with_holds(
             }
         }
         RemoteCommand::DjSetFilter { deck, value } => {
+            if !value.is_finite() {
+                return;
+            }
             if let Some(deck_id) = parse_deck(&deck) {
                 shared
                     .audio
@@ -1863,6 +1894,9 @@ fn handle_ws_command_with_holds(
             }
         }
         RemoteCommand::DjSetVolume { deck, volume } => {
+            if !volume.is_finite() {
+                return;
+            }
             if let Some(deck_id) = parse_deck(&deck) {
                 shared
                     .audio
@@ -1872,6 +1906,9 @@ fn handle_ws_command_with_holds(
             }
         }
         RemoteCommand::DjSetCrossfader { value } => {
+            if !value.is_finite() {
+                return;
+            }
             shared.audio.set_crossfader(value.clamp(-1.0, 1.0));
             shared.broadcast_dj_state();
             shared.request_desktop_repaint();
@@ -2333,5 +2370,66 @@ mod tests {
         assert_eq!(shared.audio.deck_snapshot(DeckId::A).loop_roll_beats, None);
         assert!(shared.audio.deck_snapshot(DeckId::B).nudge_multiplier > 1.01);
         assert_eq!(shared.audio.deck_snapshot(DeckId::B).loop_roll_beats, Some(0.5));
+    }
+
+    #[test]
+    fn invalidate_thumbnail_clears_last_sent_deck_tracks_and_caches() {
+        let cfg = AppConfig::default();
+        let audio = AudioEngine::new(&cfg.audio);
+        let shared = Arc::new(SyncShared::new(&cfg, audio));
+        let handle = SyncServerHandle {
+            shared: Arc::clone(&shared),
+        };
+        shared.thumb_cache.write().unwrap().insert(
+            "t1".to_string(),
+            CachedThumbBytes {
+                source_path: PathBuf::from("a.png"),
+                content_type: "image/png",
+                bytes: Bytes::from_static(b"png"),
+            },
+        );
+        shared.dj_waveform_cache.write().unwrap().insert(
+            "t1".to_string(),
+            CompactRgbWaveform {
+                bins: 1,
+                data: "AAAA".to_string(),
+            },
+        );
+        {
+            let mut sent = shared.last_sent_deck_tracks.lock().unwrap();
+            sent[0] = Some("t1".to_string());
+            sent[1] = Some("t2".to_string());
+        }
+
+        handle.invalidate_thumbnail("t1");
+        assert!(!shared.thumb_cache.read().unwrap().contains_key("t1"));
+        assert!(!shared.dj_waveform_cache.read().unwrap().contains_key("t1"));
+        let sent = shared.last_sent_deck_tracks.lock().unwrap();
+        assert_eq!(sent[0], None);
+        assert_eq!(sent[1].as_deref(), Some("t2"));
+    }
+
+    #[test]
+    fn invalid_loop_roll_does_not_arm_client_hold_state() {
+        let cfg = AppConfig::default();
+        let audio = AudioEngine::new(&cfg.audio);
+        let shared = Arc::new(SyncShared::new(&cfg, audio));
+        let mut guard = ClientGuard::enter(Arc::clone(&shared));
+
+        handle_ws_command_with_holds(
+            &shared,
+            r#"{"cmd":"dj_loop_roll","deck":"A","beats":0.0}"#,
+            Some(&mut guard.holds),
+        );
+        assert!(!guard.has_active_holds());
+        assert_eq!(shared.audio.deck_snapshot(DeckId::A).loop_roll_beats, None);
+
+        handle_ws_command_with_holds(
+            &shared,
+            r#"{"cmd":"dj_loop_roll","deck":"A","beats":-1.0}"#,
+            Some(&mut guard.holds),
+        );
+        assert!(!guard.has_active_holds());
+        assert_eq!(shared.audio.deck_snapshot(DeckId::A).loop_roll_beats, None);
     }
 }

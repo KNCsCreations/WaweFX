@@ -509,7 +509,7 @@ impl AudioEngine {
             mixer::WAVEFORM_BAR_COUNT,
         ));
         if let Ok(mut wf_guard) = self.waveform_cache.write() {
-            wf_guard.entry(resolved_path).or_insert(peaks);
+            wf_guard.insert(resolved_path, peaks);
         }
         Ok(decoded)
     }

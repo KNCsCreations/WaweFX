@@ -1699,7 +1699,8 @@
     if (!Number.isNaN(val)) sendCmd({ cmd: 'SetPitch', speed: val });
   }
   pitchTrackArea.addEventListener('pointerup', finishPitchDrag);
-  pitchTrackArea.addEventListener('pointercancel', () => { isDraggingPitch = false; pitchDragRect = null; });
+  pitchTrackArea.addEventListener('pointercancel', finishPitchDrag);
+  pitchTrackArea.addEventListener('lostpointercapture', finishPitchDrag);
   bindFastTap(pitchReadout, () => { updatePitchVisual(1.0); sendCmd({ cmd: 'SetPitch', speed: 1.0 }); });
 
   // ---- Multi-Touch DJ Control Bindings ----
@@ -1762,6 +1763,7 @@
     }
     el.addEventListener('pointerup', endDrag);
     el.addEventListener('pointercancel', endDrag);
+    el.addEventListener('lostpointercapture', endDrag);
   }
 
   function bindMomentaryHold(el, onDown, onUp) {
@@ -1929,17 +1931,27 @@
     });
 
     // Cue: tap = jump, long-press >= 420ms = set cue
-    let cueTimer = null, cueHeld = false;
+    let cueTimer = null, cueHeld = false, cuePtr = null;
     refs.cueBtn.addEventListener('pointerdown', (ev) => {
-      ev.preventDefault(); cueHeld = false;
+      if (cuePtr !== null) return;
+      ev.preventDefault(); cueHeld = false; cuePtr = ev.pointerId;
+      try { refs.cueBtn.setPointerCapture(ev.pointerId); } catch (_) {}
       cueTimer = setTimeout(() => { cueHeld = true; sendCmd({ cmd: 'dj_cue', deck, set: true }); }, 420);
     });
-    function endCue() {
+    function endCue(ev) {
+      if (ev.pointerId !== cuePtr) return;
+      cuePtr = null;
       if (cueTimer) { clearTimeout(cueTimer); cueTimer = null; }
       if (!cueHeld) sendCmd({ cmd: 'dj_cue', deck, set: false });
     }
+    function cancelCue(ev) {
+      if (ev.pointerId !== cuePtr) return;
+      cuePtr = null;
+      if (cueTimer) { clearTimeout(cueTimer); cueTimer = null; }
+    }
     refs.cueBtn.addEventListener('pointerup', endCue);
-    refs.cueBtn.addEventListener('pointercancel', () => { if (cueTimer) { clearTimeout(cueTimer); cueTimer = null; } });
+    refs.cueBtn.addEventListener('pointercancel', cancelCue);
+    refs.cueBtn.addEventListener('lostpointercapture', cancelCue);
 
     refs.hcClearBtn.addEventListener('click', () => {
       hotCueClearMode[deck] = !hotCueClearMode[deck];
@@ -1948,21 +1960,31 @@
 
     refs.hcBtns.forEach((btn) => {
       const slot = Number(btn.dataset.slot);
-      let hcTimer = null, hcLong = false;
+      let hcTimer = null, hcLong = false, hcPtr = null;
       btn.addEventListener('pointerdown', (ev) => {
-        ev.preventDefault(); hcLong = false;
+        if (hcPtr !== null) return;
+        ev.preventDefault(); hcLong = false; hcPtr = ev.pointerId;
+        try { btn.setPointerCapture(ev.pointerId); } catch (_) {}
         hcTimer = setTimeout(() => {
           hcLong = true;
           sendCmd({ cmd: 'dj_hot_cue', deck, slot, action: 'clear' });
         }, 460);
       });
-      btn.addEventListener('pointerup', () => {
+      btn.addEventListener('pointerup', (ev) => {
+        if (ev.pointerId !== hcPtr) return;
+        hcPtr = null;
         if (hcTimer) { clearTimeout(hcTimer); hcTimer = null; }
         if (hcLong) return;
         const action = hotCueClearMode[deck] ? 'clear' : 'trigger';
         sendCmd({ cmd: 'dj_hot_cue', deck, slot, action });
       });
-      btn.addEventListener('pointercancel', () => { if (hcTimer) { clearTimeout(hcTimer); hcTimer = null; } });
+      function cancelHc(ev) {
+        if (ev.pointerId !== hcPtr) return;
+        hcPtr = null;
+        if (hcTimer) { clearTimeout(hcTimer); hcTimer = null; }
+      }
+      btn.addEventListener('pointercancel', cancelHc);
+      btn.addEventListener('lostpointercapture', cancelHc);
     });
 
     refs.rollBtns.forEach((btn) => {
@@ -2067,6 +2089,7 @@
     }
     refs.wfOverviewWrap.addEventListener('pointerup', finishOv);
     refs.wfOverviewWrap.addEventListener('pointercancel', finishOv);
+    refs.wfOverviewWrap.addEventListener('lostpointercapture', finishOv);
 
     // Zoomed Waveform: 1-finger scrub / tap-to-jump, 2-finger pinch-to-zoom, wheel zoom (cached rect, rAF-coalesced)
     const activePtrs = new Map();
@@ -2184,6 +2207,7 @@
     }
     refs.wfZoomWrap.addEventListener('pointerup', finishZoomPtr);
     refs.wfZoomWrap.addEventListener('pointercancel', finishZoomPtr);
+    refs.wfZoomWrap.addEventListener('lostpointercapture', finishZoomPtr);
   }
 
   function buildMixerStripDom(deck) {
@@ -2946,6 +2970,34 @@
     if (uiMode === 'dj') { scheduleWaveformDraw('A'); scheduleWaveformDraw('B'); }
   });
 
+  function releaseAllLocalHolds(sendRelease) {
+    for (const deck of ['A', 'B']) {
+      const refs = deckRefs[deck];
+      if (!refs) continue;
+      let nudgeWasHeld = false;
+      if (refs.nudgeMinus && refs.nudgeMinus.dataset.localHold === '1') {
+        refs.nudgeMinus.dataset.localHold = '0';
+        refs.nudgeMinus.classList.remove('held');
+        nudgeWasHeld = true;
+      }
+      if (refs.nudgePlus && refs.nudgePlus.dataset.localHold === '1') {
+        refs.nudgePlus.dataset.localHold = '0';
+        refs.nudgePlus.classList.remove('held');
+        nudgeWasHeld = true;
+      }
+      if (sendRelease && nudgeWasHeld) sendCmd({ cmd: 'dj_nudge', deck, dir: 0 });
+      let rollWasHeld = false;
+      (refs.rollBtns || []).forEach((btn) => {
+        if (btn.dataset.localHold === '1') {
+          btn.dataset.localHold = '0';
+          btn.classList.remove('active');
+          rollWasHeld = true;
+        }
+      });
+      if (sendRelease && rollWasHeld) sendCmd({ cmd: 'dj_loop_roll', deck, beats: null });
+    }
+  }
+
   function scheduleReconnect() {
     if (reconnectTimer) return;
     reconnectTimer = setTimeout(() => { reconnectTimer = null; connect(); }, 1200);
@@ -2975,6 +3027,8 @@
           applyPlaybackTick(msg.payload);
         } else if (msg.type === 'DjWaveform') {
           if (storeWaveformData(msg.payload)) {
+            lastWfSig.A = '';
+            lastWfSig.B = '';
             if (uiMode === 'dj') scheduleWaveformDraw(msg.payload.deck === 'B' ? 'B' : 'A');
           }
         } else if (msg.type === 'DjState') {
@@ -2983,11 +3037,15 @@
         }
       } catch (_) {}
     };
-    ws.onclose = () => { connDot.classList.remove('online'); connDot.title = 'Reconnecting...'; scheduleReconnect(); };
+    ws.onclose = () => { connDot.classList.remove('online'); connDot.title = 'Reconnecting...'; releaseAllLocalHolds(false); scheduleReconnect(); };
     ws.onerror = () => { try { ws.close(); } catch (_) {} };
   }
 
-  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') connect(); });
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') releaseAllLocalHolds(true);
+    else if (document.visibilityState === 'visible') connect();
+  });
+  window.addEventListener('pagehide', () => releaseAllLocalHolds(true));
   window.addEventListener('pageshow', connect);
   window.addEventListener('online', connect);
   connect();
